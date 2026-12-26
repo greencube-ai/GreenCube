@@ -1861,5 +1861,5 @@
   "It will stop at what fits.": "Se quedará en lo que quepa.",
   "Automatic: {value}": "Automático: {value}",
   "Seed": "Semilla",
-  "The same number and the same question give the same answer. Empty is a new one each time.": "El mismo número y la misma pregunta dan la misma respuesta. Vacío es uno nuevo cada vez."
+  "The same number and the same question give nearly the same answer. Empty is a new one each time.": "El mismo número y la misma pregunta dan casi la misma respuesta. Vacío es uno nuevo cada vez."
 }

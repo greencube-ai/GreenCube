@@ -545,7 +545,7 @@ function SeedRow({ value, onChange }: { value: number | undefined; onChange: (va
   }
 
   return (
-    <Row label={t("Seed")} sub={t("The same number and the same question give the same answer. Empty is a new one each time.")}>
+    <Row label={t("Seed")} sub={t("The same number and the same question give nearly the same answer. Empty is a new one each time.")}>
       <input
         aria-label={t("Seed")}
         inputMode="numeric"

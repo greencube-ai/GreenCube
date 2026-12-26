@@ -244,6 +244,17 @@ export default function EnginePage({
         {problem && <Problem detail={problem.detail}>{problem.text}</Problem>}
       </Card>
 
+      {answering && (
+        <Card>
+          <Row
+            label={t("Tune")}
+            sub={t("Set the style, context length, KV cache, layers and more yourself.")}
+          >
+            <Btn onClick={() => setTuning(true)}>{t("Open")}</Btn>
+          </Row>
+        </Card>
+      )}
+
       {yours.length > 0 && (
         <Card>
           <div className="mb-2 text-[14px] font-semibold text-ink">{t("Your engines")}</div>
@@ -307,14 +318,6 @@ export default function EnginePage({
       )}
 
       <Card>
-        {answering && (
-          <Row
-            label={t("Tune")}
-            sub={t("Set the style, context length, KV cache, layers and more yourself.")}
-          >
-            <Btn onClick={() => setTuning(true)}>{t("Open")}</Btn>
-          </Row>
-        )}
         <Row
           label={t("More engines")}
           sub={t("Others that run on this PC, and ones that need a stronger one.")}
