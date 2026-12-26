@@ -3351,9 +3351,16 @@ fn client_sampler(model: &LlamaModel, turn: &ClientTurn) -> TokenPicker {
         return TokenPicker { plain, enough_scores, with_grammar: None };
     };
     let built = if grammar.lazy {
-        LlamaSampler::grammar_lazy_patterns(model, &grammar.grammar, "root", &grammar.trigger_patterns, &grammar.trigger_tokens)
+        LlamaSampler::grammar_lazy_patterns(model, &grammar.grammar, "root", &grammar.trigger_patterns, &grammar.trigger_tokens).map_err(|e| e.to_string())
     } else {
-        LlamaSampler::grammar(model, &grammar.grammar, "root")
+        LlamaSampler::grammar(model, &grammar.grammar, "root").map_err(|e| e.to_string()).and_then(|mut built| {
+            // As llama.cpp's own server does. Without it the engine has to write the opening a second time, and the
+            // reply cannot be read (Muse Glimmer, 26 Dec 2026: every tool call came back as raw text).
+            for token in model.str_to_token(&grammar.opening, AddBos::Never).map_err(|e| e.to_string())? {
+                built.try_accept(token).map_err(|e| format!("it does not take the reply's opening: {e}"))?;
+            }
+            Ok(built)
+        })
     };
     match built {
         Ok(g) => {
@@ -4135,6 +4142,9 @@ pub struct ClientGrammar {
     pub lazy: bool,
     pub trigger_patterns: Vec<String>,
     pub trigger_tokens: Vec<LlamaToken>,
+    /// The start of the reply that the prompt already holds ("<|start|>assistant"). A grammar that is not lazy covers
+    /// the reply from there, so it has to read this first.
+    pub opening: String,
 }
 
 /// One turn asked by another app over the local server (a coding agent): the

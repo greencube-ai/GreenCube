@@ -637,6 +637,7 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
             .and_then(Value::as_array)
             .map(|tokens| tokens.iter().filter_map(Value::as_i64).map(|t| llama_cpp_2::token::LlamaToken::new(t as i32)).collect())
             .unwrap_or_default(),
+        opening: rendered.get("generation_prompt").and_then(Value::as_str).unwrap_or_default().to_string(),
     });
     let turn = ClientTurn { sampling: sampling_asked(&request), grammar };
     let max_tokens = request
