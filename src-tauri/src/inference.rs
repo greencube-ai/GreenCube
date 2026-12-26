@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
-use crate::draft_depth::DraftDepth;
+use crate::draft_depth::{BlockDraftGate, DraftDepth};
 use crate::routing::Route;
 use llama_cpp_2::{
     context::{
@@ -210,6 +210,7 @@ struct MtpDraftSlot {
     target_model_sig: (u64, i32),
     draft_model: Box<LlamaModel>,
     on_gpu: bool,
+    kind: llama_cpp_2::speculative::SpeculativeKind,
 }
 
 // SAFETY: `LlamaModel` is immutable once loaded; guarded by Mutex and always
@@ -222,56 +223,182 @@ fn mtp_draft_slot() -> &'static Mutex<Option<MtpDraftSlot>> {
     MTP_DRAFT_MODEL.get_or_init(|| Mutex::new(None))
 }
 
-fn mtp_enabled() -> bool {
+pub(crate) fn mtp_enabled() -> bool {
     !cfg!(test)
         && !is_force_processor_only()
         && !std::env::var("GREENCUBE_MTP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
 }
 
-/// Find a companion Gemma 4 MTP drafter GGUF beside `model_path` (or inside an `MTP/` subfolder).
-pub(crate) fn mtp_companion_path(model_path: &str) -> Option<std::path::PathBuf> {
+/// Normalize a GGUF filename into lowercase alphanumeric tokens for general
+/// family + size companion matching (works for Gemma 4, Qwen 3.5/3.6/3.8/4,
+/// Llama 3.x, LFM 2.5, and any user-brought GGUF without hardcoded model lists).
+fn model_identity_tokens(filename: &str) -> (Option<&'static str>, Option<String>) {
+    let lower = filename.to_ascii_lowercase();
+    let family = if lower.contains("gemma-4") || lower.contains("gemma4") {
+        Some("gemma4")
+    } else if lower.contains("gemma-3") || lower.contains("gemma3") {
+        Some("gemma3")
+    } else if lower.contains("qwen4") || lower.contains("qwen-4") {
+        Some("qwen4")
+    } else if lower.contains("qwen3.8")
+        || lower.contains("qwen-3.8")
+        || lower.contains("qwen38")
+        || lower.contains("qwen-38")
+    {
+        Some("qwen3.8")
+    } else if lower.contains("qwen3.6")
+        || lower.contains("qwen-3.6")
+        || lower.contains("qwen36")
+        || lower.contains("qwen-36")
+    {
+        Some("qwen3.6")
+    } else if lower.contains("qwen3.5")
+        || lower.contains("qwen-3.5")
+        || lower.contains("qwen35")
+        || lower.contains("qwen-35")
+    {
+        Some("qwen3.5")
+    } else if lower.contains("qwen3") || lower.contains("qwen-3") {
+        Some("qwen3")
+    } else if lower.contains("llama-3.3")
+        || lower.contains("llama3.3")
+        || lower.contains("llama33")
+    {
+        Some("llama3.3")
+    } else if lower.contains("llama-3.2")
+        || lower.contains("llama3.2")
+        || lower.contains("llama32")
+    {
+        Some("llama3.2")
+    } else if lower.contains("llama-3.1")
+        || lower.contains("llama3.1")
+        || lower.contains("llama31")
+    {
+        Some("llama3.1")
+    } else if lower.contains("lfm3") || lower.contains("lfm-3") {
+        Some("lfm3")
+    } else if lower.contains("lfm2.5")
+        || lower.contains("lfm-2.5")
+        || lower.contains("lfm25")
+        || lower.contains("lfm-25")
+    {
+        Some("lfm2.5")
+    } else if lower.contains("muse-glimmer") || lower.contains("muse_glimmer") || lower.contains("glimmer") {
+        Some("muse-glimmer")
+    } else if lower.contains("inkling-2") || lower.contains("inkling2") {
+        Some("inkling2")
+    } else if lower.contains("ornith") {
+        Some("ornith")
+    } else if lower.contains("deepseek") {
+        Some("deepseek")
+    } else if lower.contains("glm-5") || lower.contains("glm5") {
+        Some("glm5")
+    } else {
+        None
+    };
+
+    // Extract parameter-size token such as "e2b", "e4b", "4b", "9b", "12b", "26b", "27b", "31b", "35b".
+    let size = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .find(|tok| {
+            let bytes = tok.as_bytes();
+            if bytes.len() < 2 || *bytes.last().unwrap_or(&0) != b'b' {
+                return false;
+            }
+            let body = &tok[..tok.len() - 1];
+            let digits = body.strip_prefix('e').unwrap_or(body);
+            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
+        .map(str::to_string);
+
+    (family, size)
+}
+
+/// Companion drafter preference rank (lower = preferred).
+/// On discrete GPUs, block-diffusion DFlash2/DFlash and EAGLE-3 outpace sequential MTP;
+/// on CPUs, only MTP is enabled by default until CPU block-diffusion wins are measured.
+fn companion_kind_rank(lower_name: &str, prefer_gpu_drafters: bool) -> Option<u8> {
+    if lower_name.contains("dflash2") {
+        return prefer_gpu_drafters.then_some(0);
+    }
+    if lower_name.contains("dflash") || lower_name.contains("dspark") || lower_name.contains("lilicorr") {
+        return prefer_gpu_drafters.then_some(1);
+    }
+    if lower_name.contains("eagle3") || lower_name.contains("eagle-3") {
+        return prefer_gpu_drafters.then_some(2);
+    }
+    if lower_name.contains("mtp") {
+        return Some(if prefer_gpu_drafters { 3 } else { 0 });
+    }
+    None
+}
+
+/// Find a companion speculative drafter GGUF (DFlash, DFlash2, EAGLE-3, or MTP)
+/// beside `model_path` or in `MTP/`, `dflash/`, `eagle3/`, `draft/` subfolders.
+pub(crate) fn speculative_companion_path(
+    model_path: &str,
+    prefer_gpu_drafters: bool,
+) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(model_path);
     let fname = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    if !fname.contains("gemma-4") && !fname.contains("gemma4") {
-        return None;
-    }
-    let variant = if fname.contains("e2b") {
-        "e2b"
-    } else if fname.contains("e4b") {
-        "e4b"
-    } else if fname.contains("12b") {
-        "12b"
-    } else if fname.contains("26b") {
-        "26b"
-    } else {
+    let (target_family, target_size) = model_identity_tokens(&fname);
+    let (Some(target_family), Some(target_size)) = (target_family, target_size) else {
         return None;
     };
+
     let dir = path.parent()?;
-    let mut candidates: Vec<(u8, std::path::PathBuf)> = Vec::new();
-    for search_dir in [dir.to_path_buf(), dir.join("MTP"), dir.join("mtp")] {
+    // Windows NTFS is case-insensitive: scanning both `dflash` and `DFlash` (or `MTP` and `mtp`)
+    // walks the same folder twice and lets ASCII uppercase sort ahead of the real folder name.
+    let subdirs: &[&str] = if cfg!(windows) {
+        &["dflash", "MTP", "eagle3", "draft"]
+    } else {
+        &["dflash", "DFlash", "MTP", "mtp", "eagle3", "draft"]
+    };
+    let mut search_dirs = Vec::with_capacity(1 + subdirs.len());
+    search_dirs.push(dir.to_path_buf());
+    for sub in subdirs {
+        search_dirs.push(dir.join(sub));
+    }
+    let mut candidates: Vec<(u8, u8, std::path::PathBuf)> = Vec::new();
+    for search_dir in search_dirs {
         let Ok(entries) = std::fs::read_dir(&search_dir) else { continue };
         for entry in entries.flatten() {
             let p = entry.path();
-            if !p.is_file() {
+            if !p.is_file() || p == path {
                 continue;
             }
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !lower.ends_with(".gguf") || !lower.contains("mtp") || !lower.contains("gemma") || !lower.contains(variant) {
+            if !lower.ends_with(".gguf") {
                 continue;
             }
-            // Prefer compact default / Q4_0 / Q8_0 over bulky F16/BF16 when several exist.
-            let rank = if lower.contains("q4_0") || (!lower.contains("bf16") && !lower.contains("f16") && !lower.contains("q8")) {
+            let Some(kind_rank) = companion_kind_rank(&lower, prefer_gpu_drafters) else {
+                continue;
+            };
+            let (cand_family, cand_size) = model_identity_tokens(&lower);
+            if cand_family != Some(target_family) || cand_size.as_deref() != Some(target_size.as_str()) {
+                continue;
+            }
+            // Prefer compact Q4_0 / Q4_K / Q8_0 over bulky F16/BF16 when several exist.
+            let quant_rank = if lower.contains("q4_0")
+                || lower.contains("q4_k")
+                || (!lower.contains("bf16") && !lower.contains("f16") && !lower.contains("q8"))
+            {
                 0
             } else if lower.contains("q8") {
                 1
             } else {
                 2
             };
-            candidates.push((rank, p));
+            candidates.push((kind_rank, quant_rank, p));
         }
     }
-    candidates.sort_by_key(|(rank, p)| (*rank, p.clone()));
-    candidates.into_iter().next().map(|(_, p)| p)
+    candidates.sort_by_key(|(kr, qr, p)| (*kr, *qr, p.clone()));
+    candidates.into_iter().next().map(|(_, _, p)| p)
+}
+
+/// Find a companion speculative drafter GGUF beside `model_path` (backwards-compatible entry point).
+pub(crate) fn mtp_companion_path(model_path: &str) -> Option<std::path::PathBuf> {
+    speculative_companion_path(model_path, true)
 }
 
 /// Drop any cached resident context and any loaded MTP companion draft model (safe drop order).
@@ -283,12 +410,17 @@ pub(crate) fn clear_mtp_draft_model() {
     if let Ok(mut learned) = DRAFT_DEPTH.lock() {
         *learned = None;
     }
+    if let Ok(mut gate) = BLOCK_DRAFT_GATE.lock() {
+        *gate = None;
+    }
 }
 
 /// What the loaded engine and its helper have taught `DraftDepth` so far, kept
 /// from one answer to the next: for the helper's guesses, and for the words copied
 /// from the text so far.
 static DRAFT_DEPTH: Mutex<Option<(DraftDepth, DraftDepth)>> = Mutex::new(None);
+/// Learned `OFF` vs `FULL_BLOCK` timings for parallel block drafters (DFlash/DFlash2).
+static BLOCK_DRAFT_GATE: Mutex<Option<BlockDraftGate>> = Mutex::new(None);
 
 /// Where to place the companion MTP speculative drafter relative to the target model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,9 +463,18 @@ pub fn load_mtp_companion(
     if !mtp_enabled() {
         return;
     }
-    let Some(draft_path) = mtp_companion_path(model_path) else {
+    let Some(draft_path) = speculative_companion_path(model_path, use_gpu) else {
         return;
     };
+    let draft_kind = llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&draft_path);
+    if !use_gpu && !draft_kind.needs_mtp_context() {
+        log::info!(
+            "Skipping GPU-oriented speculative drafter {} ({}) on processor-only run",
+            draft_path.file_name().unwrap_or_default().to_string_lossy(),
+            draft_kind.label()
+        );
+        return;
+    }
     let draft_str = draft_path.to_string_lossy();
     let placement = decide_mtp_placement(
         use_gpu,
@@ -369,10 +510,19 @@ pub fn load_mtp_companion(
         }
     };
     if let Some((draft_model, on_gpu)) = loaded {
+        if !llama_cpp_2::speculative::SpeculativeKind::is_compatible(target_model, &draft_model) {
+            log::warn!(
+                "Skipping speculative drafter {} ({}): vocabulary does not match loaded target model",
+                draft_path.file_name().unwrap_or_default().to_string_lossy(),
+                draft_kind.label()
+            );
+            return;
+        }
         let target_model_sig = (target_model.size(), target_model.n_vocab());
         log::info!(
-            "MTP speculative drafter loaded: {} (gpu={on_gpu}, sig={:?})",
+            "Speculative drafter loaded: {} (kind={}, gpu={on_gpu}, sig={:?})",
             draft_path.file_name().unwrap_or_default().to_string_lossy(),
+            draft_kind.label(),
             target_model_sig
         );
         if let Ok(mut slot) = mtp_draft_slot().lock() {
@@ -380,6 +530,7 @@ pub fn load_mtp_companion(
                 target_model_sig,
                 draft_model: Box::new(draft_model),
                 on_gpu,
+                kind: draft_kind,
             });
         }
     }
@@ -677,6 +828,7 @@ fn prime_instructions_with(backend: &LlamaBackend, model: &LlamaModel, prompts: 
         }
         // Only here: a state restored from disk never ran on the card.
         crate::cuda_check::engine_worked();
+        crate::hip_check::engine_worked();
         save_disk_instr(&ctx, model, quantized_kv, instr_slice);
     }
     let state = ctx
@@ -1452,13 +1604,34 @@ fn prepare_helper_first(backend: &LlamaBackend, model: &LlamaModel) -> bool {
     true
 }
 
-/// The helper's context: the engine's own settings, in small batches.
-fn helper_params(params: LlamaContextParams, window: u32, on_card: bool) -> LlamaContextParams {
-    let params = params
+/// The helper's context: the engine's own settings, in small batches, configured for the
+/// exact speculative kind (Gemma MTP vs DFlash/DFlash2/DSpark/LiliCorr vs EAGLE-3).
+fn helper_params_for_kind(
+    params: LlamaContextParams,
+    window: u32,
+    on_card: bool,
+    kind: llama_cpp_2::speculative::SpeculativeKind,
+    n_max: i32,
+) -> LlamaContextParams {
+    let ctx_type = if kind.needs_mtp_context() {
+        llama_cpp_2::context::params::LlamaContextType::Mtp
+    } else {
+        llama_cpp_2::context::params::LlamaContextType::Default
+    };
+    let mut params = params
         .with_n_ctx(NonZeroU32::new(window))
-        .with_context_type(llama_cpp_2::context::params::LlamaContextType::Mtp)
+        .with_context_type(ctx_type)
+        .with_n_rs_seq(0)
         .with_n_batch(64)
         .with_n_ubatch(64);
+    if kind.is_block_drafter() {
+        // DFlash/DFlash2/DSpark/LiliCorr decode anchor + n_max masks in one pass
+        // and attach a backend sampler that needs n_max + 1 outputs per sequence.
+        let per_seq = (n_max + 1).max(1) as u32;
+        params = params
+            .with_n_outputs_max(per_seq)
+            .with_n_outputs_max_per_seq(per_seq);
+    }
     if on_card { params } else { params.with_op_offload(false) }
 }
 
@@ -1475,11 +1648,13 @@ fn prepare_helper(backend: &LlamaBackend, model: &LlamaModel) -> Result<()> {
     let Some(helper) = slot.as_ref().filter(|h| h.on_gpu && h.target_model_sig == (model.size(), model.n_vocab())) else {
         return Ok(());
     };
+    let n_max = if helper.kind.is_block_drafter() { DEEPEST_DRAFT } else { 1 };
     let params = || context_params_at(WINDOW, should_use_quantized_kv(model)).with_n_batch(64).with_n_ubatch(64);
     let ctx = model.new_context(backend, params())?;
-    let draft_ctx = helper.draft_model.new_context_with_ctx_other(backend, helper_params(params(), WINDOW, true), &ctx)?;
-    let settings = llama_cpp_2::speculative::MtpSpeculativeParams { n_max: 1, n_min: 0, p_min: 0.0 };
-    let mut mtp = llama_cpp_2::speculative::MtpSpeculative::new(ctx, draft_ctx, settings)?;
+    let draft_params = helper_params_for_kind(params(), WINDOW, true, helper.kind, n_max);
+    let draft_ctx = helper.draft_model.new_context_with_ctx_other(backend, draft_params, &ctx)?;
+    let settings = llama_cpp_2::speculative::MtpSpeculativeParams { n_max, n_min: 0, p_min: 0.0 };
+    let mut mtp = llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, helper.kind, settings)?;
 
     let word = *model.str_to_token("ok", AddBos::Always)?.first().context("no words")?;
     let mut read = vec![word; 24];
@@ -1492,7 +1667,11 @@ fn prepare_helper(backend: &LlamaBackend, model: &LlamaModel) -> Result<()> {
     mtp.process(&batch)?;
     for _ in 0..2 {
         let at = read.len() as i32;
-        let Some(guess) = mtp.draft(at, word, &read, 1)?.first().copied() else { break };
+        let drafted = mtp.draft(at, word, &read, n_max as usize)?;
+        if helper.kind.is_block_drafter() {
+            let _ = mtp.draft_context_mut().clear_kv_cache_seq(Some(0), Some(at as u32), None);
+        }
+        let Some(guess) = drafted.first().copied() else { break };
         batch.clear();
         batch.add(word, at, &[0], true)?;
         batch.add(guess, at + 1, &[0], true)?;
@@ -1538,18 +1717,26 @@ pub(crate) fn step_back_room() -> u32 {
 
 /// The room to take back a guess may cost this share of the engine's own size.
 const STEP_BACK_SHARE: u64 = 100;
+/// Full block_size=16 rewind room for hybrid models paired with DFlash/DFlash2 drafters
+/// (up to 15 rejected draft tokens in one verification batch).
+const DFLASH_STEP_BACK_ROOM: u32 = 16;
+const BLOCK_DRAFTER_STEP_BACK_SHARE: u64 = 50;
 
 fn step_back_is_cheap(extra: u64, engine: u64) -> bool {
     extra <= engine / STEP_BACK_SHARE
 }
 
+fn block_drafter_step_back_is_cheap(extra: u64, engine: u64) -> bool {
+    extra <= engine / BLOCK_DRAFTER_STEP_BACK_SHARE
+}
+
 /// Decide whether this engine's conversations keep room to take back wrong guesses.
-/// Only models with a running state (Qwen3.5, LFM2, Nemotron-H...) need it asked for.
+/// Only models with a running state (Qwen3.5, LFM2, LFM3, Nemotron-H...) need it asked for.
 /// Some keep a few numbers per word, others a whole copy of the state (Nemotron 3 Nano
 /// 4B: 81 MB grew to 568), so the difference is measured on two tiny conversations.
 /// Compared with the engine's size, not with free memory: the answer must stay the same
 /// between two starts, or the conversations saved on disk would no longer load.
-pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel) {
+pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel, model_path: &str) {
     let bytes = |room: u32| -> Option<u64> {
         let params = context_params_at(256, should_use_quantized_kv(model))
             .with_n_batch(32)
@@ -1558,19 +1745,46 @@ pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel) 
         // llama.cpp gives no room to a model that cannot step back whatever it is asked.
         model.new_context(backend, params).ok().filter(|context| context.n_rs_seq() == room).map(|context| context.context_bytes() as u64)
     };
-    let wanted = PROMPT_LOOKUP_DRAFT as u32;
+    let has_block_drafter = mtp_enabled()
+        && speculative_companion_path(model_path, true).is_some_and(|p| {
+            llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&p).is_block_drafter()
+        });
     let copies = prompt_lookup_enabled() && copying_pays_with_running_state(crate::runtime::gpu_layers_in_use(), crate::runtime::experts_run_from_memory());
-    let room = if !copies || can_rewind(model) {
+    let needs_room = (copies || (has_block_drafter && copying_pays_with_running_state(crate::runtime::gpu_layers_in_use(), crate::runtime::experts_run_from_memory()))) && !can_rewind(model);
+    let room = if !needs_room {
         0
-    } else if let (Some(without), Some(with)) = (bytes(0), bytes(wanted)) {
-        let extra = with.saturating_sub(without);
-        let cheap = step_back_is_cheap(extra, model.size());
-        log::info!(
-            "Room to take back {wanted} words: {} KB more per conversation, {}",
-            extra / 1024,
-            if cheap { "kept" } else { "too much for this engine, so no guessing from the text" }
-        );
-        if cheap { wanted } else { 0 }
+    } else if let Some(without) = bytes(0) {
+        let mut chosen = 0u32;
+        if has_block_drafter {
+            if let Some(with_block) = bytes(DFLASH_STEP_BACK_ROOM) {
+                let extra = with_block.saturating_sub(without);
+                let cheap = block_drafter_step_back_is_cheap(extra, model.size());
+                log::info!(
+                    "Room to take back {DFLASH_STEP_BACK_ROOM} words (block drafter): {} KB more per conversation, {}",
+                    extra / 1024,
+                    if cheap { "kept" } else { "too much for this engine, checking 6-word room" }
+                );
+                if cheap {
+                    chosen = DFLASH_STEP_BACK_ROOM;
+                }
+            }
+        }
+        if chosen == 0 && copies {
+            let wanted = PROMPT_LOOKUP_DRAFT as u32;
+            if let Some(with) = bytes(wanted) {
+                let extra = with.saturating_sub(without);
+                let cheap = step_back_is_cheap(extra, model.size());
+                log::info!(
+                    "Room to take back {wanted} words: {} KB more per conversation, {}",
+                    extra / 1024,
+                    if cheap { "kept" } else { "too much for this engine, so no guessing from the text" }
+                );
+                if cheap {
+                    chosen = wanted;
+                }
+            }
+        }
+        chosen
     } else {
         0
     };
@@ -1689,6 +1903,7 @@ fn pass_failed(pass: &str, error: impl std::fmt::Display) -> anyhow::Error {
     forget_prefix_cache();
     if !is_processor_only_context() {
         crate::cuda_check::engine_failed();
+        crate::hip_check::engine_failed();
     }
     anyhow::anyhow!("Failed to run {pass}: {error}")
 }
@@ -2025,12 +2240,11 @@ pub(crate) fn use_compact_swa() -> bool {
 }
 
 /// Device LRFU MoE expert cache size in bytes when routed experts live in system
-/// RAM (`experts_run_from_memory() == true`). Overridable via
-/// `GREENCUBE_MOE_CACHE_MIB` (0 = disabled). Automatically allocates a safe
-/// Optional LRFU MoE expert cache size in bytes. Kept strictly opt-in via
-/// `GREENCUBE_MOE_CACHE_MIB` until dedicated-GPU 3-run medians prove a gain.
+/// RAM (`experts_run_from_memory() == true`). Explicit `GREENCUBE_MOE_CACHE_MIB`
+/// (`0` = disabled) takes precedence over the runtime auto-sized cache.
 fn moe_cache_bytes_for(
     env_mib: Option<&str>,
+    auto_cache_mib: u32,
     _experts_in_memory: bool,
     _processor_only: bool,
     _integrated: bool,
@@ -2040,6 +2254,9 @@ fn moe_cache_bytes_for(
         if let Ok(mib) = raw.trim().parse::<usize>() {
             return mib.saturating_mul(1024 * 1024);
         }
+    }
+    if auto_cache_mib > 0 {
+        return (auto_cache_mib as usize).saturating_mul(1024 * 1024);
     }
     0
 }
@@ -2194,7 +2411,26 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
         }
     }
 
-    (context_params_at(safe_ctx, quantized_kv), safe_ctx)
+    let mut params = context_params_at(safe_ctx, quantized_kv);
+    // Attach the dynamic LRFU MoE expert cache ONLY on the real persistent conversation
+    // context, never on throwaway warmup/probe/helper contexts.
+    let moe_cache = moe_cache_bytes_for(
+        std::env::var("GREENCUBE_MOE_CACHE_MIB").ok().as_deref(),
+        crate::runtime::auto_moe_cache_mib(),
+        crate::runtime::experts_run_from_memory(),
+        is_processor_only_context(),
+        graphics_is_integrated(),
+        crate::runtime::fit_margin_mib(),
+    );
+    if moe_cache > 0 {
+        params = params.with_moe_cache_size(moe_cache);
+        if std::env::var_os("GREENCUBE_UBATCH").is_none() {
+            params = params
+                .with_n_batch(safe_ctx.min(4096))
+                .with_n_ubatch(safe_ctx.min(2048));
+        }
+    }
+    (params, safe_ctx)
 }
 
 /// The answer's own context settings for a window of `window` tokens: threads, batch,
@@ -2215,17 +2451,6 @@ pub(crate) fn context_params_at(window: u32, quantized_kv: bool) -> LlamaContext
     // Measuring only: a smaller micro-batch for the card's compute buffer.
     if let Some(ubatch) = std::env::var("GREENCUBE_UBATCH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         params = params.with_n_ubatch(ubatch);
-    }
-
-    let moe_cache = moe_cache_bytes_for(
-        std::env::var("GREENCUBE_MOE_CACHE_MIB").ok().as_deref(),
-        crate::runtime::experts_run_from_memory(),
-        is_processor_only_context(),
-        graphics_is_integrated(),
-        crate::runtime::fit_margin_mib(),
-    );
-    if moe_cache > 0 {
-        params = params.with_moe_cache_size(moe_cache);
     }
 
     if quantized_kv {
@@ -2573,6 +2798,18 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                     return Ok((ctx, q_window, true));
                 }
                 Err(err) => {
+                    if crate::runtime::auto_moe_cache_mib() > 0 {
+                        log::warn!(
+                            "Quantized KV context failed at window {q_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                        );
+                        crate::runtime::disable_auto_moe_cache();
+                        let (retry_params, retry_window) = build_ctx_params(requested, true);
+                        if let Ok(ctx) = model.new_context(backend, retry_params) {
+                            log::info!("Inference context: Q8_0 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                            note_answer_window(n_ctx, retry_window);
+                            return Ok((ctx, retry_window, true));
+                        }
+                    }
                     log::warn!("Quantized KV context failed at window {q_window} ({err}); stepping down");
                 }
             }
@@ -2623,6 +2860,18 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                 return Ok((ctx, f_window, false));
             }
             Err(err) => {
+                if crate::runtime::auto_moe_cache_mib() > 0 {
+                    log::warn!(
+                        "F16 context failed at window {f_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                    );
+                    crate::runtime::disable_auto_moe_cache();
+                    let (retry_params, retry_window) = build_ctx_params(requested, false);
+                    if let Ok(ctx) = model.new_context(backend, retry_params) {
+                        log::info!("Inference context: F16 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                        note_answer_window(n_ctx, retry_window);
+                        return Ok((ctx, retry_window, false));
+                    }
+                }
                 log::warn!("Context creation failed at window {requested} ({err}); halving");
                 last_error = Some(err);
             }
@@ -4347,40 +4596,50 @@ where
             let handle = if has_matching_mtp {
                 // SAFETY: `MTP_DRAFT_MODEL` stores a boxed LlamaModel whose heap address
                 // stays fixed until `clear_mtp_draft_model()`, which drops `RESIDENT_CONTEXT` first.
-                let draft_info: Option<(*const LlamaModel, bool)> = mtp_draft_slot()
+                let draft_info: Option<(*const LlamaModel, bool, llama_cpp_2::speculative::SpeculativeKind)> = mtp_draft_slot()
                     .lock()
                     .ok()
                     .and_then(|s| {
                         s.as_ref()
                             .filter(|d| d.target_model_sig == model_sig)
-                            .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu))
+                            .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
                     });
-                if let Some((ptr, draft_on_gpu)) = draft_info {
+                if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
                     let static_draft: &'static LlamaModel = unsafe { &*ptr };
                     let target_ctx_len = ctx.n_ctx();
+                    // Only the ceiling, the same for every computer: `DraftDepth`
+                    // finds the best depth below it while writing (block drafters
+                    // run their full trained block in one parallel pass).
+                    let n_max = std::env::var("GREENCUBE_MTP_N_MAX")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
+                        .unwrap_or(DEEPEST_DRAFT);
                     let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
-                    let draft_params = helper_params(draft_params, target_ctx_len, draft_on_gpu);
+                    let draft_params = helper_params_for_kind(
+                        draft_params,
+                        target_ctx_len,
+                        draft_on_gpu,
+                        draft_kind,
+                        n_max,
+                    );
+                    // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
+                    // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
+                    // all read target layer state or shared tensors from `ctx_other`.
                     match static_draft.new_context_with_ctx_other(backend, draft_params, &ctx) {
                         Ok(draft_ctx) => {
-                            // Only the ceiling, the same for every computer: `DraftDepth`
-                            // finds the best depth below it while writing.
-                            let n_max = std::env::var("GREENCUBE_MTP_N_MAX")
-                                .ok()
-                                .and_then(|v| v.trim().parse::<i32>().ok())
-                                .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
-                                .unwrap_or(DEEPEST_DRAFT);
                             let mtp_params = llama_cpp_2::speculative::MtpSpeculativeParams {
                                 n_max,
                                 n_min: 0,
                                 p_min: 0.0,
                             };
-                            match llama_cpp_2::speculative::MtpSpeculative::new(ctx, draft_ctx, mtp_params) {
+                            match llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, draft_kind, mtp_params) {
                                 Ok(mtp) => {
-                                    log::info!("MTP speculative context initialized (n_max={n_max}, window={w})");
+                                    log::info!("Speculative context initialized (kind={}, n_max={n_max}, window={w})", draft_kind.label());
                                     ResidentHandle::Mtp(mtp)
                                 }
                                 Err(e) => {
-                                    log::warn!("MTP speculative init failed ({e}); using plain decode");
+                                    log::warn!("Speculative init failed (kind={}, err={e}); using plain decode", draft_kind.label());
                                     let (fallback_ctx, fb_w, fb_qkv) =
                                         new_context_with_fallback_ex(backend, static_model, w)?;
                                     w = fb_w;
@@ -4436,6 +4695,7 @@ where
     // Try live in-place KV reuse on the resident context first (0 ms memcpy!),
     // then fall back to PREFIX_CACHE / CHECKPOINT snapshots.
     let mut reused = 0usize;
+    let mut reused_from_live = false;
     let use_way_points = use_resident && !can_rewind(model);
     if let Some(live_tokens) = live_tokens_opt.as_ref() {
         let candidate = reusable_prefix_len(live_tokens, &tokens, can_rewind(model));
@@ -4447,6 +4707,7 @@ where
         if let Some(at) = way_point {
             if return_to_way_point(handle.target_ctx_mut(), &way_points, at) {
                 reused = at;
+                reused_from_live = true;
             } else {
                 log::warn!("Could not go back to a way point; reading it again");
                 handle.target_ctx_mut().clear_kv_cache();
@@ -4456,6 +4717,7 @@ where
                 let pos_min = handle.target_ctx().kv_cache_seq_pos_min(0);
                 if window_intact(pos_min, candidate, sliding_window(model)) {
                     reused = candidate;
+                    reused_from_live = true;
                 } else {
                     handle.target_ctx_mut().clear_kv_cache();
                 }
@@ -4472,6 +4734,7 @@ where
         // drafts accepted (laptop, 21 Dec); without the helper it made no difference.
         handle.target_ctx_mut().clear_kv_cache();
         reused = restore_checkpoint(handle.target_ctx_mut(), model_key, ctx_window, &tokens);
+        reused_from_live = false;
     }
     if reused == 0 {
         reused = reuse_prefix(handle.target_ctx_mut(), model, model_key, ctx_window, &tokens);
@@ -4503,6 +4766,24 @@ where
             checkpoint_at = Some(at);
         }
     }
+    // Keep standalone draft KV caches (DFlash, EAGLE-3, Simple) aligned with `target_ctx`
+    // across multi-turn resident reuse so new feature injections never collide with old positions.
+    if let Some(mtp) = handle.mtp_mut() {
+        if !mtp.kind().needs_mtp_context() {
+            if reused_from_live && reused > 0 {
+                if mtp
+                    .draft_context_mut()
+                    .clear_kv_cache_seq(Some(0), Some(reused as u32), None)
+                    .is_err()
+                {
+                    mtp.draft_context_mut().clear_kv_cache();
+                }
+            } else {
+                mtp.draft_context_mut().clear_kv_cache();
+            }
+        }
+    }
+
     // A state restored from elsewhere holds only its own start of the prompt.
     way_points.retain(|point| point.at <= reused);
     LAST_TOKENS_READ.store(n_tokens - reused, std::sync::atomic::Ordering::Relaxed);
@@ -4579,13 +4860,23 @@ where
         let mtp = handle.mtp_mut().expect("checked above");
         let _ = mtp.begin(&tokens);
         let mut next_token = sampler.pick_ith(mtp.target_context(), -1);
-        let deepest = mtp.n_max();
-        let mut verify_batch = LlamaBatch::new(deepest.max(PROMPT_LOOKUP_DRAFT) + 1, 1);
+        let raw_deepest = mtp.n_max();
+        let step_back_cap = if can_rewind(model) {
+            raw_deepest
+        } else {
+            mtp.target_context().n_rs_seq() as usize
+        };
+        let deepest = raw_deepest.min(step_back_cap);
+        let mut verify_batch = LlamaBatch::new(raw_deepest.max(PROMPT_LOOKUP_DRAFT) + 1, 1);
         let mut accepted_batch = LlamaBatch::new(PROMPT_LOOKUP_DRAFT + 1, 1);
         let mut drafted_total = 0usize;
         let mut accepted_total = 0usize;
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
+        // Parallel block drafters (DFlash/DFlash2/DSpark/LiliCorr) use `BlockDraftGate`
+        // (OFF vs FULL_BLOCK) instead of DraftDepth's sequential 1->2->3 ladder, unless
+        // `GREENCUBE_MTP_N_MAX` forces a fixed depth.
+        let is_block_drafter = mtp.kind().is_block_drafter();
         let fixed_depth = std::env::var_os("GREENCUBE_MTP_N_MAX").is_some();
         let learned = DRAFT_DEPTH.lock().ok().and_then(|mut learned| learned.take());
         let (mut depth, mut copied) = learned
@@ -4593,6 +4884,16 @@ where
             .unwrap_or_else(|| (DraftDepth::new(deepest), DraftDepth::copied(PROMPT_LOOKUP_DRAFT)));
         depth.begin_answer();
         copied.begin_answer();
+        let mut block_gate = is_block_drafter.then(|| {
+            let mut g = BLOCK_DRAFT_GATE
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .filter(|g| g.deepest() == deepest)
+                .unwrap_or_else(|| BlockDraftGate::new(deepest));
+            g.begin_answer();
+            g
+        });
         // The first step of an answer can include one-off work of the graphics driver.
         let mut first_step = true;
 
@@ -4628,12 +4929,15 @@ where
             // accidental 4-gram matches on general Q&A), copy the words that followed
             // there instead of running the MTP drafter, as long as that is the faster
             // of the two for this text.
-            let mut pld_draft = if pld_on && rem_after > 0 {
+            let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
+            let mut pld_draft = if pld_on && rem_after > 0 && !block_active {
                 prompt_lookup_draft(&read_tokens, next_token, 5, 6, rem_after.min(PROMPT_LOOKUP_DRAFT))
             } else {
                 Vec::new()
             };
-            let using_pld = !pld_draft.is_empty() && (fixed_depth || copied.preferred_to(&depth));
+            let using_pld = !pld_draft.is_empty()
+                && !block_active
+                && (fixed_depth || copied.preferred_to(&depth));
             if using_pld && !fixed_depth {
                 pld_draft.truncate(copied.next_copied());
             }
@@ -4641,12 +4945,35 @@ where
             let raw_draft = if using_pld {
                 pld_draft
             } else if rem_after > 0 {
-                let guesses = if fixed_depth { deepest } else { depth.next() };
-                if guesses == 0 && depth.wants_silent_guess() {
+                let guesses = if fixed_depth {
+                    deepest
+                } else if let Some(gate) = block_gate.as_mut() {
+                    gate.next()
+                } else {
+                    depth.next()
+                };
+                if guesses == 0 && !is_block_drafter && depth.wants_silent_guess() {
                     let guess = mtp.draft(n_cur, next_token, &read_tokens, 1).unwrap_or_default();
                     silent_guess = guess.first().copied();
                 }
-                mtp.draft(n_cur, next_token, &read_tokens, guesses.min(rem_after)).unwrap_or_default()
+                if guesses == 0 {
+                    Vec::new()
+                } else {
+                    let drafted = mtp
+                        .draft(n_cur, next_token, &read_tokens, guesses.min(rem_after))
+                        .unwrap_or_default();
+                    if is_block_drafter {
+                        // DFlash/DFlash2/DSpark/LiliCorr write their temporary noise block at
+                        // `n_cur..` into `ctx_dft`'s KV cache during `draft()`. Clear those
+                        // noise slots before `process(&verify_batch)` injects real target
+                        // features starting at `n_cur` (otherwise llama_batch_allocr rejects
+                        // non-consecutive positions).
+                        let _ = mtp
+                            .draft_context_mut()
+                            .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
+                    }
+                    drafted
+                }
             } else {
                 Vec::new()
             };
@@ -4736,6 +5063,15 @@ where
 
             if (n_accepted as usize) < draft.len() {
                 undo_guesses(mtp.target_context_mut(), n_cur)?;
+                if !mtp.kind().needs_mtp_context() {
+                    // `process(&verify_batch)` injected target features for every verified
+                    // position including rejected drafts; trim standalone draft KV caches
+                    // (DFlash, DFlash2, EAGLE-3, Simple) to `n_cur` so the next step stays
+                    // consecutive with `target_ctx`.
+                    let _ = mtp
+                        .draft_context_mut()
+                        .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
+                }
             }
             if mtp_draft_pending {
                 let _ = mtp.accept(n_accepted);
@@ -4759,6 +5095,11 @@ where
             }
             if using_pld {
                 copied.learn(draft.len(), n_accepted as usize, seconds);
+            } else if let Some(gate) = block_gate.as_mut() {
+                gate.learn(draft.len(), n_accepted as usize, seconds);
+                if draft.is_empty() {
+                    copied.learn(0, 0, seconds);
+                }
             } else {
                 depth.learn(draft.len(), n_accepted as usize, seconds);
                 if draft.is_empty() {
@@ -4770,6 +5111,16 @@ where
         let (best_depth, step_ms, copy_ms) = (depth.best(), depth.milliseconds(), copied.milliseconds());
         if let Ok(mut learned) = DRAFT_DEPTH.lock() {
             *learned = Some((depth, copied));
+        }
+        if let Some(gate) = block_gate {
+            let (off_ms, on_ms, mean_toks, rested) = gate.summary();
+            log::info!(
+                "Block drafter gate ({}): off={off_ms}ms, on={on_ms}ms, mean_toks={mean_toks:.2}, rested={rested}",
+                mtp.kind().label()
+            );
+            if let Ok(mut slot) = BLOCK_DRAFT_GATE.lock() {
+                *slot = Some(gate);
+            }
         }
 
         if drafted_total > 0 {
@@ -4954,6 +5305,7 @@ where
     };
 
     crate::cuda_check::engine_worked();
+    crate::hip_check::engine_worked();
 
     // Persist the active conversation's warmed KV state to SSD so reopening the app
     // resumes this chat without re-reading thousands of tokens.
@@ -5745,6 +6097,10 @@ mod forced_artifact_grammar_tests {
         assert!(step_back_is_cheap(9 * MB, 2_600 * MB));
         assert!(step_back_is_cheap(4 * MB, 1_000 * MB));
         assert!(!step_back_is_cheap(487 * MB, 2_700 * MB));
+        // Full 16-word DFlash/DFlash2 rewind room on Qwen 3.5 4B (~25 MB) & LFM3 1.7B (~10 MB).
+        assert!(super::block_drafter_step_back_is_cheap(26 * MB, 2_600 * MB));
+        assert!(super::block_drafter_step_back_is_cheap(10 * MB, 1_090 * MB));
+        assert!(!super::block_drafter_step_back_is_cheap(487 * MB, 2_700 * MB));
     }
 
     #[test]
@@ -5833,12 +6189,127 @@ mod forced_artifact_grammar_tests {
     fn moe_cache_is_opt_in_until_dedicated_gpu_benchmark() {
         use super::moe_cache_bytes_for;
         const MIB: usize = 1024 * 1024;
-        // Default OFF on every machine until dedicated-GPU medians verify a gain.
-        assert_eq!(moe_cache_bytes_for(None, true, false, false, 1_536), 0);
-        assert_eq!(moe_cache_bytes_for(None, true, false, false, 768), 0);
-        assert_eq!(moe_cache_bytes_for(Some("0"), true, false, false, 1_536), 0);
-        // Explicit opt-in via GREENCUBE_MOE_CACHE_MIB still works cleanly.
-        assert_eq!(moe_cache_bytes_for(Some("512"), true, false, false, 1_536), 512 * MIB);
-        assert_eq!(moe_cache_bytes_for(Some("1024"), false, false, false, 0), 1024 * MIB);
+        // Default OFF when neither env nor runtime auto-fit populated a budget.
+        assert_eq!(moe_cache_bytes_for(None, 0, true, false, false, 1_536), 0);
+        assert_eq!(moe_cache_bytes_for(None, 0, true, false, false, 768), 0);
+        assert_eq!(moe_cache_bytes_for(Some("0"), 4096, true, false, false, 1_536), 0);
+        // Runtime auto-fit cache budget applies cleanly when populated.
+        assert_eq!(moe_cache_bytes_for(None, 5151, true, false, false, 1_536), 5151 * MIB);
+        // Explicit opt-in via GREENCUBE_MOE_CACHE_MIB still overrides cleanly.
+        assert_eq!(moe_cache_bytes_for(Some("512"), 4096, true, false, false, 1_536), 512 * MIB);
+        assert_eq!(moe_cache_bytes_for(Some("1024"), 0, false, false, false, 0), 1024 * MIB);
+    }
+
+    #[test]
+    fn universal_companion_discovery_matches_family_size_and_prefers_dflash_on_gpu() {
+        use super::speculative_companion_path;
+        let root = std::env::temp_dir().join(format!("gc_spec_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("MTP")).unwrap();
+        std::fs::create_dir_all(root.join("dflash")).unwrap();
+
+        let qwen_target = root.join("Qwen3.5-4B-Q4_K_M.gguf");
+        let qwen_mtp = root.join("MTP").join("Qwen3.5-4B-MTP-Q4_K.gguf");
+        let qwen_dflash = root.join("dflash").join("Qwen3.5-4B-DFlash-Q8_0.gguf");
+        let wrong_size = root.join("MTP").join("mtp-Qwen4-35B-A3B-Q4_K.gguf");
+        let gemma_target = root.join("gemma-4-31B-it-Q4_K_M.gguf");
+        let gemma_dflash = root.join("gemma-4-31B-it-DFlash-Q8_0.gguf");
+        let lfm3_target = root.join("LFM3-1.7B-Q4_K_M.gguf");
+        let lfm3_dflash2 = root.join("dflash").join("LFM3-1.7B-DFlash2-Q8_0.gguf");
+
+        for f in [&qwen_target, &qwen_mtp, &qwen_dflash, &wrong_size, &gemma_target, &gemma_dflash, &lfm3_target, &lfm3_dflash2] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+
+        // GPU prefers DFlash over MTP for Qwen3.5 4B; CPU picks MTP only.
+        assert_eq!(
+            speculative_companion_path(&qwen_target.to_string_lossy(), true),
+            Some(qwen_dflash.clone())
+        );
+        assert_eq!(
+            speculative_companion_path(&qwen_target.to_string_lossy(), false),
+            Some(qwen_mtp.clone())
+        );
+        // Gemma 4 31B and LiquidAI LFM3 1.7B discover their DFlash/DFlash2 companions on GPU, skip on CPU.
+        assert_eq!(
+            speculative_companion_path(&gemma_target.to_string_lossy(), true),
+            Some(gemma_dflash.clone())
+        );
+        assert_eq!(
+            speculative_companion_path(&gemma_target.to_string_lossy(), false),
+            None
+        );
+        assert_eq!(
+            speculative_companion_path(&lfm3_target.to_string_lossy(), true),
+            Some(lfm3_dflash2.clone())
+        );
+        assert_eq!(
+            speculative_companion_path(&lfm3_target.to_string_lossy(), false),
+            None
+        );
+        // Unmatched size never steals a different model's drafter.
+        let orphan = root.join("Qwen3.5-9B-Q4_K_M.gguf");
+        std::fs::write(&orphan, b"stub").unwrap();
+        assert_eq!(speculative_companion_path(&orphan.to_string_lossy(), true), None);
+
+        // Dotless real Hugging Face filenames (e.g. `qwen35-4b-dflash-Q4_K_M.gguf`,
+        // `gemma4-26b-a4b-it-dflash-Q4_K_M.gguf`) match their dotted targets and prefer Q4 over Q8.
+        let qwen_dflash_q4 = root.join("dflash").join("qwen35-4b-dflash-Q4_K_M.gguf");
+        let gemma26_target = root.join("gemma-4-26B-A4B-it-UD-Q4_K_M.gguf");
+        let gemma26_dflash = root.join("dflash").join("gemma4-26b-a4b-it-dflash-Q4_K_M.gguf");
+        let lfm3_dflash2_q4 = root.join("dflash").join("LFM3-1.7B-DFlash2-Q4_0.gguf");
+        for f in [&qwen_dflash_q4, &gemma26_target, &gemma26_dflash, &lfm3_dflash2_q4] {
+            std::fs::write(f, b"stub").unwrap();
+        }
+        assert_eq!(
+            speculative_companion_path(&qwen_target.to_string_lossy(), true),
+            Some(qwen_dflash_q4)
+        );
+        assert_eq!(
+            speculative_companion_path(&gemma26_target.to_string_lossy(), true),
+            Some(gemma26_dflash)
+        );
+        assert_eq!(
+            speculative_companion_path(&lfm3_target.to_string_lossy(), true),
+            Some(lfm3_dflash2_q4)
+        );
+        // Muse Glimmer 1.5 30B matches its Unsloth DFlash helper on GPU.
+        let glimmer_target = root.join("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf");
+        let glimmer_dflash = root.join("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf");
+        std::fs::write(&glimmer_target, b"stub").unwrap();
+        std::fs::write(&glimmer_dflash, b"stub").unwrap();
+        assert_eq!(
+            speculative_companion_path(&glimmer_target.to_string_lossy(), true),
+            Some(glimmer_dflash)
+        );
+        assert_eq!(speculative_companion_path(&glimmer_target.to_string_lossy(), false), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn block_drafter_classification_and_output_limits_roundtrip() {
+        use llama_cpp_2::context::params::LlamaContextParams;
+        use llama_cpp_2::speculative::SpeculativeKind;
+
+        assert!(SpeculativeKind::DFlash.is_block_drafter());
+        assert!(SpeculativeKind::DFlash2.is_block_drafter());
+        assert!(SpeculativeKind::DSpark.is_block_drafter());
+        assert!(SpeculativeKind::LiliCorr.is_block_drafter());
+        assert!(!SpeculativeKind::Mtp.is_block_drafter());
+        assert!(!SpeculativeKind::Eagle3.is_block_drafter());
+        assert!(!SpeculativeKind::Simple.is_block_drafter());
+
+        assert!(SpeculativeKind::Mtp.needs_mtp_context());
+        assert!(!SpeculativeKind::DFlash.needs_mtp_context());
+        assert!(!SpeculativeKind::Eagle3.needs_mtp_context());
+
+        let params = LlamaContextParams::default()
+            .with_n_rs_seq(0)
+            .with_n_outputs_max(16)
+            .with_n_outputs_max_per_seq(16);
+        assert_eq!(params.n_rs_seq(), 0);
+        assert_eq!(params.n_outputs_max(), 16);
+        assert_eq!(params.n_outputs_max_per_seq(), 16);
     }
 }

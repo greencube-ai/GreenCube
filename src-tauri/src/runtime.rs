@@ -332,6 +332,142 @@ static FIT_KV_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 static FIT_RUNG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static FIT_MARGIN_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GPU_MTP_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static AUTO_MOE_CACHE_FIT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUTO_MOE_CACHE_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn auto_moe_cache_mib() -> u32 {
+    AUTO_MOE_CACHE_MIB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn disable_auto_moe_cache() {
+    AUTO_MOE_CACHE_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pure host-RAM gate for automatic `-cmoe` + LRFU MoE expert caching: keeping all
+/// routed experts in host memory is a large win (+32% to +67% decode, 3.4x faster
+/// long-document reading) when the full model fits comfortably in RAM, whereas a
+/// low-RAM machine (e.g. 16 GB RAM running a 22 GB MoE) would page-fault to SSD.
+fn has_enough_host_ram_for_moe_cache(model_bytes: u64, total_ram_bytes: u64) -> bool {
+    const HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    model_bytes > 0 && total_ram_bytes >= model_bytes.saturating_add(HEADROOM_BYTES)
+}
+
+/// Sum the total on-disk bytes for a single or split GGUF (`*-00001-of-0000N.gguf`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn total_gguf_bytes(model_path: &str) -> u64 {
+    let p = std::path::Path::new(model_path);
+    let single = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return single;
+    };
+    let Some(dir) = p.parent() else {
+        return single;
+    };
+    let Some(of_pos) = name.rfind("-00001-of-") else {
+        return single;
+    };
+    let prefix = &name[..of_pos];
+    let suffix_tail = &name[of_pos + "-00001-of-".len()..];
+    let Some(count_str) = suffix_tail.strip_suffix(".gguf") else {
+        return single;
+    };
+    let Ok(total_parts) = count_str.parse::<u32>() else {
+        return single;
+    };
+    if total_parts <= 1 || total_parts > 64 {
+        return single;
+    }
+    let mut sum: u64 = 0;
+    for part in 1..=total_parts {
+        let shard = dir.join(format!("{prefix}-{part:05}-of-{total_parts:05}.gguf"));
+        sum = sum.saturating_add(std::fs::metadata(shard).map(|m| m.len()).unwrap_or(0));
+    }
+    sum.max(single)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn moe_cache_fit_enabled_for(model_path: &str) -> bool {
+    if let Ok(v) = std::env::var("GREENCUBE_MOE_CACHE_FIT") {
+        let trimmed = v.trim();
+        if matches!(trimmed, "0" | "off" | "false") {
+            return false;
+        }
+        if matches!(trimmed, "1" | "on" | "true") {
+            return true;
+        }
+    }
+    let model_bytes = total_gguf_bytes(model_path);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_ram_bytes = sys.total_memory();
+    has_enough_host_ram_for_moe_cache(model_bytes, total_ram_bytes)
+}
+
+/// Pure VRAM budget formula for the dynamic LRFU MoE expert cache when routed
+/// experts are pinned to host RAM (`-cmoe`) on a discrete GPU.
+fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
+    const MIN_CACHE_MIB: u64 = 256;
+    const MAX_CACHE_MIB: u64 = 12_288;
+    if free_vram_mib < reserve_mib.saturating_add(MIN_CACHE_MIB) {
+        return 0;
+    }
+    (free_vram_mib - reserve_mib).clamp(MIN_CACHE_MIB, MAX_CACHE_MIB) as u32
+}
+
+/// Decide whether `-cmoe` freed enough VRAM after loading to run both a GPU
+/// speculative drafter and a meaningful LRFU MoE cache side-by-side.
+fn should_unlock_gpu_drafter_for_moe_cache(
+    free_vram_mib: u64,
+    base_reserve_mib: u64,
+    drafter_mib: u64,
+) -> bool {
+    const DRAFTER_EXTRA_MARGIN_MIB: u64 = 256;
+    const MIN_CACHE_WITH_DRAFTER_MIB: u64 = 512;
+    drafter_mib > 0
+        && free_vram_mib
+            >= base_reserve_mib
+                .saturating_add(drafter_mib)
+                .saturating_add(DRAFTER_EXTRA_MARGIN_MIB)
+                .saturating_add(MIN_CACHE_WITH_DRAFTER_MIB)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn size_auto_moe_cache_after_load(model_path: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !AUTO_MOE_CACHE_FIT_ACTIVE.load(Relaxed) {
+        return;
+    }
+    let free_vram_bytes: u64 = llama_cpp_2::list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|d| d.device_type == llama_cpp_2::LlamaBackendDeviceType::Gpu)
+        .map(|d| d.memory_free as u64)
+        .sum();
+    let free_vram_mib = free_vram_bytes / (1024 * 1024);
+    // Reserve ~2.5 GiB for KV cache + compute buffers + 1 GiB safety margin
+    // (plus drafter weights when a discrete-GPU speculative companion fits beside it).
+    const BASE_RESERVE_MIB: u64 = 2_560;
+    let mut reserve_mib: u64 = BASE_RESERVE_MIB;
+    let drafter_mib = crate::inference::speculative_companion_path(model_path, true)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len() / (1024 * 1024))
+        .unwrap_or(0);
+    if !gpu_mtp_allowed()
+        && should_unlock_gpu_drafter_for_moe_cache(free_vram_mib, BASE_RESERVE_MIB, drafter_mib)
+    {
+        GPU_MTP_ALLOWED.store(true, Relaxed);
+        log::info!(
+            "Auto MoE expert cache unlocked GPU speculative drafter ({drafter_mib} MiB weights, {free_vram_mib} MiB free VRAM)"
+        );
+    }
+    if gpu_mtp_allowed() && drafter_mib > 0 {
+        reserve_mib = reserve_mib.saturating_add(drafter_mib + 256);
+    }
+    let cache_mib = compute_auto_moe_cache_mib(free_vram_mib, reserve_mib);
+    AUTO_MOE_CACHE_MIB.store(cache_mib, Relaxed);
+    log::info!(
+        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {reserve_mib} MiB)"
+    );
+}
 
 pub fn fit_kv_mode() -> FitKvMode {
     FitKvMode::from_u8(FIT_KV_MODE.load(std::sync::atomic::Ordering::Relaxed))
@@ -369,6 +505,8 @@ fn reset_fit_state(allow_gpu_mtp: bool) {
     FIT_RUNG.store(FitRung::None as u8, Relaxed);
     FIT_MARGIN_MIB.store(0, Relaxed);
     GPU_MTP_ALLOWED.store(allow_gpu_mtp, Relaxed);
+    AUTO_MOE_CACHE_FIT_ACTIVE.store(false, Relaxed);
+    AUTO_MOE_CACHE_MIB.store(0, Relaxed);
 }
 
 #[allow(dead_code)]
@@ -1087,6 +1225,23 @@ fn gpu_mtp_fits_headroom(
             <= RUNG2_GPU_MTP_MAX_BYTES
 }
 
+/// Required VRAM margin on Rung 1 to prove a companion drafter larger than 512 MiB
+/// (for example Qwen 3.5 4B DFlash Q8_0 at 654 MiB) still fits alongside runtime
+/// compute overhead (256 MiB) and 768 MiB of OS headroom. Returns `None` when the
+/// drafter already fits inside `IDEAL_MARGIN_BYTES` or exceeds the 4 GiB sanity cap.
+fn roomy_drafter_margin_bytes(mtp_companion_bytes: u64) -> Option<usize> {
+    const MAX_DRAFTER_MARGIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    if mtp_companion_bytes == 0 {
+        return None;
+    }
+    let needed = mtp_companion_bytes.saturating_add(MTP_RUNTIME_OVERHEAD_BYTES);
+    if needed <= RUNG2_GPU_MTP_MAX_BYTES {
+        return None;
+    }
+    let total = (TIGHT_MARGIN_BYTES as u64).saturating_add(needed);
+    (total <= MAX_DRAFTER_MARGIN_BYTES).then_some(total as usize)
+}
+
 /// Pure 4-rung Auto-Fit Ladder priority engine (all layers on GPU beats every
 /// other knob by 3-6x):
 /// - Rung 1 (ideal): hardware-preferred KV (Q8_0 on iGPU / `GREENCUBE_KV=q8`,
@@ -1188,6 +1343,44 @@ where
                     outcome.experts_in_memory,
                     policy.mtp_companion_bytes,
                 );
+                // Drafters > 512 MiB (e.g. Qwen 3.5 4B DFlash Q8_0 at 654 MiB) do not
+                // fit inside the default 768 MiB headroom slice of Rung 1's 1536 MiB
+                // margin. Verify with one quick Rung 1 probe at the exact margin needed
+                // (`drafter + 256 MiB scratch + 768 MiB OS headroom`) so roomy cards
+                // enable GPU DFlash while tight cards keep `gpu_mtp_allowed = false`.
+                if !mtp_ok
+                    && !outcome.experts_in_memory
+                    && fit_window >= RUNG2_GPU_MTP_MIN_CTX
+                {
+                    if let Some(drafter_margin) = roomy_drafter_margin_bytes(policy.mtp_companion_bytes) {
+                        let drafter_spec = FitAttemptSpec {
+                            kv: r1_probe_kv,
+                            margin_bytes: drafter_margin,
+                            window: FitWindow::Roomy,
+                            yes_or_no: quick,
+                        };
+                        if let Ok(d_out) = probe(drafter_spec) {
+                            let d_window = normalize_fit_window(d_out.n_ctx);
+                            if d_out.every_layer_on_card
+                                && !d_out.experts_in_memory
+                                && d_window >= RUNG2_GPU_MTP_MIN_CTX
+                            {
+                                return Some(FitLadderResult {
+                                    params: d_out.params,
+                                    fitted_layers: fitted_layer_count(d_out.raw_n_gpu_layers),
+                                    fit_window: d_window,
+                                    experts_in_memory: d_out.experts_in_memory,
+                                    buft_override_count: d_out.buft_override_count,
+                                    rung: FitRung::Rung1Ideal,
+                                    kv_mode: r1_kv_mode,
+                                    margin_bytes: drafter_margin,
+                                    gpu_mtp_allowed: true,
+                                    winning_spec: drafter_spec,
+                                });
+                            }
+                        }
+                    }
+                }
                 return Some(FitLadderResult {
                     params: outcome.params,
                     fitted_layers: fitted_layer_count(outcome.raw_n_gpu_layers),
@@ -1528,7 +1721,19 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
     });
 
     match winner {
-        Some(win) => {
+        Some(mut win) => {
+            if win.experts_in_memory
+                && !crate::inference::graphics_is_integrated()
+                && moe_cache_fit_enabled_for(path)
+                && win.params.as_mut().set_cpu_moe_experts()
+            {
+                win.params.as_mut().set_n_gpu_layers(999);
+                win.fitted_layers = 999;
+                AUTO_MOE_CACHE_FIT_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+                log::info!(
+                    "Auto-Fit MoE Cache Fit active: routed experts pinned to host RAM (-cmoe), attention layers on GPU"
+                );
+            }
             if let Some(key) = cache_key {
                 save_cached_fit_hint(
                     key,
@@ -1657,7 +1862,7 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                 // "All of it" (u32::MAX) becomes the real number, and an engine
                 // trained for less than `GOOD_FIT_CONTEXT` keeps its own limit.
                 FIT_WINDOW.fetch_min(model.n_ctx_train(), std::sync::atomic::Ordering::Relaxed);
-                crate::inference::decide_step_back_room(backend, &model);
+                crate::inference::decide_step_back_room(backend, &model, path);
                 log::info!("Loaded model with Metal acceleration ({on_card}/{total} layers)");
                 return Ok(LoadedLlama {
                     _resident_guard: ResidentDropGuard(model.identity_key()),
@@ -1758,6 +1963,7 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
             };
             let private_before_load = process_private_bytes();
             crate::cuda_check::engine_going_on_card();
+            crate::hip_check::engine_going_on_card();
             match LlamaModel::load_from_file(&backend, path, &gpu_params) {
                 Ok(model) => {
                     // Record the real layer split and resolved FIT_WINDOW BEFORE
@@ -1769,7 +1975,7 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     // "All of it" (u32::MAX) becomes the real number, and an engine
                     // trained for less than `GOOD_FIT_CONTEXT` keeps its own limit.
                     FIT_WINDOW.fetch_min(model.n_ctx_train(), std::sync::atomic::Ordering::Relaxed);
-                    crate::inference::decide_step_back_room(backend, &model);
+                    crate::inference::decide_step_back_room(backend, &model, path);
                     // Loaded, and no room left beside it for even the smallest
                     // conversation: every answer would come back empty. LFM2.5
                     // 24B (14.5 GB) filled a laptop's built-in graphics this way
@@ -1784,6 +1990,9 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                         remember_gpu_layers((0, 0));
                         return load_on_cpu(backend, path, true, false);
                     }
+                    // Size the LRFU MoE expert cache AFTER the 1k fit probe so the
+                    // throwaway probe never pays an extra multi-GB warmup pass.
+                    size_auto_moe_cache_after_load(path);
                     // Built-in graphics keep the conversation in the PC's own memory, so its
                     // cost is measured as on the processor, within what the chip's share allows.
                     // The table of memory bands gave Cube 4B 4,096 tokens on a 16 GB laptop's Intel
@@ -1833,6 +2042,7 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     // Otherwise the file is to blame, not the card.
                     if loaded.is_ok() {
                         crate::cuda_check::engine_failed();
+                        crate::hip_check::engine_failed();
                     }
                     return loaded;
                 }
@@ -2141,7 +2351,7 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
             if resident {
                 reset_fit_state(false);
                 remember_gpu_layers((0, model.n_layer()));
-                crate::inference::decide_step_back_room(backend, &model);
+                crate::inference::decide_step_back_room(backend, &model, path);
                 give_back_file_pages();
                 measure_ram_cost(backend, &model, path, private_before_load, u32::MAX);
             }
@@ -2185,7 +2395,7 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
             if resident {
                 reset_fit_state(false);
                 remember_gpu_layers((0, model.n_layer()));
-                crate::inference::decide_step_back_room(backend, &model);
+                crate::inference::decide_step_back_room(backend, &model, path);
                 measure_ram_cost(backend, &model, path, private_before_load, u32::MAX);
             }
             Ok(LoadedLlama {
@@ -2313,12 +2523,31 @@ mod tests {
         assert_eq!(win_tight_r1.rung, FitRung::Rung1Ideal);
         assert!(!win_tight_r1.gpu_mtp_allowed, "tight 4k Rung 1 must not let GPU MTP erode margin");
 
+        // A >512 MiB drafter (e.g. DFlash Q8_0 at 654 MiB) stays OFF on Rung 1 when
+        // VRAM cannot absorb the wider drafter margin, and turns ON when the wider
+        // margin probe proves `drafter + 256 MiB overhead + 768 MiB OS headroom` fits.
         let bulky_r1_policy = FitLadderPolicy {
             mtp_companion_bytes: 600 * 1024 * 1024, // 600 + 256 MiB overhead = 856 MiB > 768 MiB
             ..amd_policy
         };
-        let win_bulky_r1 = run_fit_ladder(bulky_r1_policy, |_| Ok(outcome(-1, 32_768))).expect("Rung 1 win");
-        assert!(!win_bulky_r1.gpu_mtp_allowed, "bulky MTP + runtime overhead must stay off GPU on Rung 1");
+        let win_bulky_r1_tight = run_fit_ladder(bulky_r1_policy, |spec| {
+            if spec.margin_bytes == IDEAL_MARGIN_BYTES {
+                Ok(outcome(-1, 32_768))
+            } else {
+                Err(FitProbeError::NoFit)
+            }
+        })
+        .expect("Rung 1 win");
+        assert!(
+            !win_bulky_r1_tight.gpu_mtp_allowed,
+            "bulky drafter must stay off GPU on Rung 1 when wider margin probe does not fit"
+        );
+        let win_bulky_r1_roomy = run_fit_ladder(bulky_r1_policy, |_| Ok(outcome(-1, 32_768)))
+            .expect("Rung 1 roomy win");
+        assert!(
+            win_bulky_r1_roomy.gpu_mtp_allowed,
+            "bulky drafter is allowed on Rung 1 once wider margin probe proves VRAM headroom"
+        );
 
         // Non-AMD-Vulkan discrete GPU (e.g. CUDA) leaves KV mode as Auto on Rung 1.
         let other_policy = FitLadderPolicy {
@@ -3204,5 +3433,91 @@ mod launch_memory_tests {
         }];
         assert_eq!(super::find_fresh_fit_hint(&fresh, &key, now), Some(r3_hint));
         assert_eq!(super::find_fresh_fit_hint(&expired, &key, now), None);
+    }
+
+    #[test]
+    fn rung1_proves_headroom_for_large_dflash_drafters_and_falls_back_when_tight() {
+        use super::{
+            FitAttemptOutcome, FitLadderPolicy, FitProbeError, FitRung, IDEAL_MARGIN_BYTES,
+            run_fit_ladder,
+        };
+        let full_outcome = |n_ctx: u32| FitAttemptOutcome {
+            params: (),
+            every_layer_on_card: true,
+            raw_n_gpu_layers: -1,
+            n_ctx,
+            experts_in_memory: false,
+            buft_override_count: 0,
+        };
+
+        let dflash_bytes: u64 = 685_133_504; // Qwen 3.5 4B DFlash Q8_0 (~654 MiB)
+        let expected_margin = super::roomy_drafter_margin_bytes(dflash_bytes)
+            .expect("654 MiB drafter exceeds 512 MiB default Rung 1 slice");
+        assert!(expected_margin > IDEAL_MARGIN_BYTES);
+        assert_eq!(super::roomy_drafter_margin_bytes(444 * 1024 * 1024), None);
+
+        let policy = FitLadderPolicy {
+            prefer_f16_amd_vulkan: false,
+            allow_q8_kv: true,
+            prefer_q8_kv: false,
+            mtp_companion_bytes: dflash_bytes,
+            one_card: true,
+        };
+
+        // Roomy GPU (e.g. 8-24 GB): follow-up probe at `expected_margin` fits -> GPU DFlash allowed.
+        let mut roomy_margins = Vec::new();
+        let roomy = run_fit_ladder(policy, |spec| {
+            roomy_margins.push(spec.margin_bytes);
+            Ok(full_outcome(32_768))
+        })
+        .expect("roomy Rung 1 win");
+        assert_eq!(roomy_margins, vec![IDEAL_MARGIN_BYTES, expected_margin]);
+        assert_eq!(roomy.rung, FitRung::Rung1Ideal);
+        assert_eq!(roomy.margin_bytes, expected_margin);
+        assert!(roomy.gpu_mtp_allowed);
+
+        // Tight GPU: 1536 MiB fits, `expected_margin` does not -> still wins Rung 1 with GPU drafter OFF.
+        let tight = run_fit_ladder(policy, |spec| {
+            if spec.margin_bytes == IDEAL_MARGIN_BYTES {
+                Ok(full_outcome(16_384))
+            } else {
+                Err(FitProbeError::NoFit)
+            }
+        })
+        .expect("tight Rung 1 fallback");
+        assert_eq!(tight.rung, FitRung::Rung1Ideal);
+        assert_eq!(tight.margin_bytes, IDEAL_MARGIN_BYTES);
+        assert!(!tight.gpu_mtp_allowed);
+    }
+
+    #[test]
+    fn auto_moe_cache_budget_reserves_headroom_and_clamps_safely() {
+        use super::compute_auto_moe_cache_mib;
+        // Tight VRAM below reserve + 256 MiB floor disables cache safely.
+        assert_eq!(compute_auto_moe_cache_mib(2_048, 2_560), 0);
+        assert_eq!(compute_auto_moe_cache_mib(2_815, 2_560), 0);
+        // 12 GB card after -cmoe loads ~2.4 GB attention/shared -> ~8.7 GB free -> ~6.1 GB LRFU cache.
+        assert_eq!(compute_auto_moe_cache_mib(8_700, 2_560), 6_140);
+        // 8 GB card after -cmoe -> ~5.5 GB free -> ~2.9 GB LRFU cache.
+        assert_eq!(compute_auto_moe_cache_mib(5_500, 2_560), 2_940);
+        // Large card clamps at 12 GiB ceiling.
+        assert_eq!(compute_auto_moe_cache_mib(20_000, 2_560), 12_288);
+    }
+
+    #[test]
+    fn moe_cache_host_ram_gate_and_drafter_unlock_protect_low_ram_and_tight_vram() {
+        use super::{has_enough_host_ram_for_moe_cache, should_unlock_gpu_drafter_for_moe_cache};
+        let gib = 1024 * 1024 * 1024u64;
+        // 22 GiB MoE on 32 GiB RAM fits comfortably with >= 4 GiB OS headroom -> enabled.
+        assert!(has_enough_host_ram_for_moe_cache(22 * gib, 32 * gib));
+        // 22 GiB MoE on 16 GiB RAM would page-fault to SSD -> stays off.
+        assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib));
+        assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib));
+
+        // 12 GB GPU after -cmoe (~9.4 GiB free) easily fits 240 MiB DFlash2 + LRFU cache.
+        assert!(should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 240));
+        // Tight GPU (~3.0 GiB free) must not unlock drafter at the expense of KV/cache.
+        assert!(!should_unlock_gpu_drafter_for_moe_cache(3_000, 2_560, 240));
+        assert!(!should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 0));
     }
 }

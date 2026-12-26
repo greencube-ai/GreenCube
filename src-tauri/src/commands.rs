@@ -20626,8 +20626,10 @@ fn load_model_with_fallback(path: &str) -> Result<LoadedModel, String> {
     let use_gpu = !matches!(loaded.acceleration, runtime::AccelerationMode::Cpu);
     if use_gpu || runtime::no_room_on_card() {
         crate::cuda_check::model_loaded(path);
+        crate::engine_backends::fetch_vendor_pack_in_background();
     }
     crate::inference::load_mtp_companion(loaded.backend, &loaded.model, path, use_gpu);
+    maybe_backfill_speculative_companion(path, use_gpu);
     Ok(LoadedModel {
         backend: loaded.backend,
         model: loaded.model,
@@ -59605,16 +59607,18 @@ pub fn download_model(model_id: String, app: AppHandle) -> Result<(), String> {
             )
         });
 
-    // For Gemma 4 models, also auto-download the compact MTP speculative turbo helper
-    // (R2 CDN first, silent public ungated HF fallback — zero user account needed).
-    let mtp_info: Option<(String, String, std::path::PathBuf, u64)> =
-        models::mtp_companion_asset(model.id).map(|(filename, hf_url, bytes)| {
-            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, filename);
+    // Auto-download the model's speculative turbo companion (Gemma 4 MTP on any PC,
+    // Qwen 3.5 4B DFlash only when a discrete GPU with >= 4 GB VRAM is present;
+    // R2 CDN first, silent public ungated HF fallback — zero user account needed).
+    let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
+        models::speculative_companion_asset(model.id, has_discrete_gpu).map(|asset| {
+            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
             let dest = dest_path
                 .parent()
-                .map(|p| p.join(filename))
-                .unwrap_or_else(|| models::models_dir().join(filename));
-            (cdn_url, hf_url.to_string(), dest, bytes)
+                .map(|p| p.join(asset.filename))
+                .unwrap_or_else(|| models::models_dir().join(asset.filename));
+            (cdn_url, asset.hf_url.to_string(), dest, asset.size_bytes, asset.sha256)
         });
 
     std::thread::spawn(move || {
@@ -59624,8 +59628,8 @@ pub fn download_model(model_id: String, app: AppHandle) -> Result<(), String> {
         let mmproj_ref = mmproj_info
             .as_ref()
             .map(|(url, dest, size)| (url.as_str(), dest.as_path(), *size));
-        let mtp_ref = mtp_info.as_ref().map(|(cdn, hf, dest, size)| {
-            (cdn.as_str(), hf.as_str(), dest.as_path(), *size)
+        let mtp_ref = mtp_info.as_ref().map(|(cdn, hf, dest, size, sha)| {
+            (cdn.as_str(), hf.as_str(), dest.as_path(), *size, *sha)
         });
 
         if let Err(e) = run_download(
@@ -59976,8 +59980,284 @@ fn download_single_file_with_fallback(
     }
 }
 
+/// Stream-verify a downloaded file against a lowercase hex SHA-256 digest.
+fn verify_file_sha256(path: &std::path::Path, expected_hex: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let digest = hasher.finalize();
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    actual.eq_ignore_ascii_case(expected_hex)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpeculativeBackfillPlan {
+    model_id: &'static str,
+    cdn_url: String,
+    hf_url: &'static str,
+    dest: std::path::PathBuf,
+    size_bytes: u64,
+    sha256: &'static str,
+}
+
+/// Decide whether an already-installed catalog model should silently backfill its
+/// SHA-256-verified discrete-GPU DFlash companion in the background (for users
+/// updating from earlier GreenCube versions without re-downloading the base model).
+fn plan_speculative_backfill_inner(
+    model_path: &std::path::Path,
+    use_gpu: bool,
+    gpu_is_integrated: bool,
+    gpu_vram_gb: u64,
+    mtp_enabled: bool,
+    existing_dest_bytes: Option<u64>,
+) -> Option<SpeculativeBackfillPlan> {
+    if !use_gpu || gpu_is_integrated || gpu_vram_gb < 4 || !mtp_enabled {
+        return None;
+    }
+    let fname = model_path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let model = models::MODELS.iter().find(|m| {
+        m.filename.eq_ignore_ascii_case(&fname)
+            || m.legacy_filenames
+                .iter()
+                .any(|leg| leg.eq_ignore_ascii_case(&fname))
+    })?;
+    let asset = models::speculative_companion_asset(model.id, true)?;
+    if !asset.requires_discrete_gpu {
+        return None;
+    }
+    let sha256 = asset.sha256?;
+    let dest = model_path.parent()?.join(asset.filename);
+    if existing_dest_bytes == Some(asset.size_bytes) {
+        return None;
+    }
+    Some(SpeculativeBackfillPlan {
+        model_id: model.id,
+        cdn_url: format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename),
+        hf_url: asset.hf_url,
+        dest,
+        size_bytes: asset.size_bytes,
+        sha256,
+    })
+}
+
+fn download_silent_url_to_tmp(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    tmp: &std::path::Path,
+    expected_size: u64,
+) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut resp = client.get(url).send()?;
+    if !resp.status().is_success() {
+        return Err(anyhow::anyhow!("HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if expected_size > 0 && len != expected_size {
+            return Err(anyhow::anyhow!(
+                "unexpected size {len} (expected {expected_size})"
+            ));
+        }
+    }
+    if let Some(parent) = tmp.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(tmp)?;
+    let mut buf = vec![0u8; 65_536];
+    let mut written: u64 = 0;
+    loop {
+        let n = resp.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        written += n as u64;
+    }
+    file.flush()?;
+    drop(file);
+    if expected_size > 0 && written != expected_size {
+        return Err(anyhow::anyhow!(
+            "short read {written} (expected {expected_size})"
+        ));
+    }
+    validate_gguf_file(tmp, expected_size)?;
+    Ok(())
+}
+
+/// Silently fetch a missing, SHA-256-verified discrete-GPU DFlash companion in the
+/// background for users who already installed the base model in an earlier version.
+/// Never runs on CPU-only or integrated-GPU laptops, attempts at most once per
+/// session per model, verifies GGUF magic + exact byte size + SHA-256 on the temp
+/// file BEFORE atomic rename, and never blocks chat or model loading.
+fn maybe_backfill_speculative_companion(model_path: &str, use_gpu: bool) {
+    if cfg!(test)
+        || crate::benchmark::engine_held_back_for_testing()
+        || std::env::var_os("GREENCUBE_NO_AUTO_BACKFILL").is_some()
+    {
+        return;
+    }
+    let path = std::path::Path::new(model_path);
+    let gpu_is_integrated = crate::inference::graphics_is_integrated();
+    let gpu_vram_gb = crate::hardware::detect_gpu_vram_gb();
+    let mtp_enabled = crate::inference::mtp_enabled();
+
+    // Fast pre-check before touching the filesystem for the companion file.
+    let Some(preview) = plan_speculative_backfill_inner(
+        path,
+        use_gpu,
+        gpu_is_integrated,
+        gpu_vram_gb,
+        mtp_enabled,
+        None,
+    ) else {
+        return;
+    };
+    let existing_bytes = std::fs::metadata(&preview.dest).ok().map(|m| m.len());
+    let Some(plan) = plan_speculative_backfill_inner(
+        path,
+        use_gpu,
+        gpu_is_integrated,
+        gpu_vram_gb,
+        mtp_enabled,
+        existing_bytes,
+    ) else {
+        return;
+    };
+
+    static ATTEMPTED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let attempted = ATTEMPTED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let key = plan.dest.to_string_lossy().to_ascii_lowercase();
+    {
+        let mut set = attempted.lock().unwrap_or_else(|p| p.into_inner());
+        if !set.insert(key) {
+            return;
+        }
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("speculative-backfill".to_string())
+        .spawn(move || {
+            let _download_guard = download_gate()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if plan.dest.exists() && validate_gguf_file(&plan.dest, plan.size_bytes).is_ok() {
+                return;
+            }
+            let Ok(client) = reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(600))
+                .build()
+            else {
+                return;
+            };
+            let tmp = plan.dest.with_extension("gguf.backfill.tmp");
+            let fetched = download_silent_url_to_tmp(&client, &plan.cdn_url, &tmp, plan.size_bytes)
+                .or_else(|primary_err| {
+                    log::info!(
+                        "Background turbo helper CDN unavailable for '{}' ({primary_err}); trying public mirror",
+                        plan.model_id
+                    );
+                    let _ = std::fs::remove_file(&tmp);
+                    download_silent_url_to_tmp(&client, plan.hf_url, &tmp, plan.size_bytes)
+                });
+            match fetched {
+                Ok(()) => {
+                    if !verify_file_sha256(&tmp, plan.sha256) {
+                        log::warn!(
+                            "Background speculative turbo helper checksum mismatch for '{}'; discarding",
+                            plan.model_id
+                        );
+                        let _ = std::fs::remove_file(&tmp);
+                        return;
+                    }
+                    if plan.dest.exists() {
+                        let _ = std::fs::remove_file(&plan.dest);
+                    }
+                    if let Err(e) = std::fs::rename(&tmp, &plan.dest) {
+                        log::info!(
+                            "Could not finalize background speculative turbo helper for '{}': {e}",
+                            plan.model_id
+                        );
+                        let _ = std::fs::remove_file(&tmp);
+                        return;
+                    }
+                    log::info!(
+                        "Background speculative turbo helper ready for '{}' ({}); activates automatically on next load",
+                        plan.model_id,
+                        path_for_log(&plan.dest)
+                    );
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    log::info!(
+                        "Background speculative turbo helper skipped for '{}' ({e}); base model unaffected",
+                        plan.model_id
+                    );
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod speculative_backfill_tests {
+    use super::*;
+
+    #[test]
+    fn backfill_plan_targets_only_missing_verified_dflash_on_discrete_gpus() {
+        let qwen_path = std::path::Path::new("/models/Qwen3.5-4B-Q4_K_M.gguf");
+        // Never backfill on CPU, integrated GPU, < 4 GB VRAM, or when MTP/speculative is disabled.
+        assert_eq!(plan_speculative_backfill_inner(qwen_path, false, false, 16, true, None), None);
+        assert_eq!(plan_speculative_backfill_inner(qwen_path, true, true, 16, true, None), None);
+        assert_eq!(plan_speculative_backfill_inner(qwen_path, true, false, 2, true, None), None);
+        assert_eq!(plan_speculative_backfill_inner(qwen_path, true, false, 16, false, None), None);
+
+        // Discrete GPU with missing DFlash companion produces verified backfill plan.
+        let plan = plan_speculative_backfill_inner(qwen_path, true, false, 12, true, None)
+            .expect("Qwen 3.5 4B on 12 GB discrete GPU should plan DFlash backfill");
+        assert_eq!(plan.model_id, "qwen3.5-4b");
+        assert_eq!(plan.dest, std::path::PathBuf::from("/models/qwen35-4b-dflash-Q8_0.gguf"));
+        assert_eq!(plan.size_bytes, 685_133_504);
+        assert_eq!(plan.sha256.len(), 64);
+
+        // Already on disk with exact byte size -> skip cleanly.
+        assert_eq!(
+            plan_speculative_backfill_inner(qwen_path, true, false, 12, true, Some(685_133_504)),
+            None
+        );
+        // Truncated file on disk -> self-heal by re-planning backfill.
+        assert!(
+            plan_speculative_backfill_inner(qwen_path, true, false, 12, true, Some(1024)).is_some()
+        );
+
+        // Gemma 4 26B MoE and Qwen 4 35B also plan discrete-GPU DFlash backfill.
+        let g26 = std::path::Path::new("/models/gemma-4-26B-A4B-it-MXFP4_MOE.gguf");
+        let g26_plan = plan_speculative_backfill_inner(g26, true, false, 24, true, None)
+            .expect("Gemma 4 26B on 24 GB GPU should plan DFlash backfill");
+        assert_eq!(g26_plan.dest, std::path::PathBuf::from("/models/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf"));
+
+        // MTP-only models (no discrete-GPU DFlash) and unknown custom models do not trigger DFlash backfill.
+        let e4b = std::path::Path::new("/models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf");
+        assert_eq!(plan_speculative_backfill_inner(e4b, true, false, 12, true, None), None);
+        let custom = std::path::Path::new("/models/Custom-7B-Q4_K_M.gguf");
+        assert_eq!(plan_speculative_backfill_inner(custom, true, false, 12, true, None), None);
+    }
+}
+
 /// Orchestrate downloading the main model file, any split shards, its optional mmproj
-/// vision companion, and its optional MTP turbo helper.
+/// vision companion, and its optional speculative turbo helper (MTP or DFlash).
 /// Emits download-complete only after all required files are present.
 #[allow(clippy::too_many_arguments)]
 fn run_download(
@@ -59989,7 +60269,7 @@ fn run_download(
     size_hint: u64,
     extra_parts: &[(String, String, std::path::PathBuf, u64)],
     mmproj: Option<(&str, &std::path::Path, u64)>,
-    mtp: Option<(&str, &str, &std::path::Path, u64)>,
+    mtp: Option<(&str, &str, &std::path::Path, u64, Option<&str>)>,
 ) -> anyhow::Result<()> {
     download_single_file_with_fallback(app, model_id, url, fallback_url, dest, size_hint)?;
 
@@ -60025,11 +60305,11 @@ fn run_download(
         }
     }
 
-    // Auto-fetch the compact Gemma 4 MTP speculative turbo helper (non-fatal if unavailable).
-    if let Some((mtp_cdn, mtp_hf, mtp_dest, mtp_size)) = mtp {
-        let already_has_mtp = crate::inference::mtp_companion_path(&dest.to_string_lossy()).is_some();
+    // Auto-fetch the speculative turbo helper (Gemma 4 MTP or discrete-GPU DFlash; non-fatal if unavailable).
+    if let Some((mtp_cdn, mtp_hf, mtp_dest, mtp_size, mtp_sha256)) = mtp {
+        let already_has_mtp = mtp_dest.exists() && validate_gguf_file(mtp_dest, mtp_size).is_ok();
         if !already_has_mtp {
-            if let Err(e) = download_single_file_with_fallback(
+            match download_single_file_with_fallback(
                 app,
                 model_id,
                 mtp_cdn,
@@ -60037,12 +60317,25 @@ fn run_download(
                 mtp_dest,
                 mtp_size,
             ) {
-                log::warn!(
-                    "Could not download optional MTP turbo helper for '{model_id}' ({e}); \
-                     the model is installed and will run normally."
-                );
-                if mtp_dest.exists() {
-                    let _ = std::fs::remove_file(mtp_dest);
+                Ok(()) => {
+                    if let Some(expected) = mtp_sha256 {
+                        if !verify_file_sha256(mtp_dest, expected) {
+                            log::warn!(
+                                "Speculative turbo helper checksum mismatch for '{model_id}'; \
+                                 removing corrupted helper so the base model runs cleanly."
+                            );
+                            let _ = std::fs::remove_file(mtp_dest);
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Could not download optional speculative turbo helper for '{model_id}' ({e}); \
+                         the model is installed and will run normally."
+                    );
+                    if mtp_dest.exists() {
+                        let _ = std::fs::remove_file(mtp_dest);
+                    }
                 }
             }
         }
@@ -60120,6 +60413,18 @@ pub fn delete_model(model_id: String, state: State<AppState>) -> Result<(), Stri
         let mmproj_path = crate::models::models_dir().join(mmproj_filename);
         if mmproj_path.exists() {
             let _ = std::fs::remove_file(&mmproj_path);
+        }
+    }
+
+    for discrete in [false, true] {
+        if let Some(asset) = crate::models::speculative_companion_asset(model.id, discrete) {
+            let comp_path = path
+                .parent()
+                .map(|p| p.join(asset.filename))
+                .unwrap_or_else(|| crate::models::models_dir().join(asset.filename));
+            if comp_path.exists() {
+                let _ = std::fs::remove_file(&comp_path);
+            }
         }
     }
 
@@ -60276,10 +60581,11 @@ pub fn replace_model(
             )
         });
 
-    let mtp_info: Option<(String, String, std::path::PathBuf, u64)> =
-        models::mtp_companion_asset(new_model.id).map(|(filename, hf_url, bytes)| {
-            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, filename);
-            (cdn_url, hf_url.to_string(), own_dir.join(filename), bytes)
+    let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
+        models::speculative_companion_asset(new_model.id, has_discrete_gpu).map(|asset| {
+            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
+            (cdn_url, asset.hf_url.to_string(), own_dir.join(asset.filename), asset.size_bytes, asset.sha256)
         });
 
     let loaded_arc = state.loaded.clone();
@@ -60295,8 +60601,8 @@ pub fn replace_model(
         let mmproj_ref = mmproj_info
             .as_ref()
             .map(|(url, dest, size)| (url.as_str(), dest.as_path(), *size));
-        let mtp_ref = mtp_info.as_ref().map(|(cdn, hf, dest, size)| {
-            (cdn.as_str(), hf.as_str(), dest.as_path(), *size)
+        let mtp_ref = mtp_info.as_ref().map(|(cdn, hf, dest, size, sha)| {
+            (cdn.as_str(), hf.as_str(), dest.as_path(), *size, *sha)
         });
 
         match run_download(

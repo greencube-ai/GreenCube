@@ -791,33 +791,98 @@ pub fn mmproj_only_for(
     (!still_needed).then_some(file)
 }
 
-/// Companion MTP speculative decoding helper (local filename, public ungated HF URL, exact bytes).
-/// Auto-downloaded silently alongside Gemma 4 models (R2 CDN first, then public HF fallback)
-/// for +34% to +68% faster writing speed with zero quality loss.
-pub fn mtp_companion_asset(model_id: &str) -> Option<(&'static str, &'static str, u64)> {
-    match model_id {
-        "gemma4-e2b" => Some((
-            "mtp-gemma-4-E2B-it-Q8_0.gguf",
-            "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
-            97_817_664,
-        )),
-        "gemma4-e4b" => Some((
-            "mtp-gemma-4-E4B-it-Q8_0.gguf",
-            "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
-            98_653_248,
-        )),
-        "gemma4-12b-compact" | "gemma4-12b" => Some((
-            "mtp-gemma-4-12b-it-Q8_0.gguf",
-            "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/MTP/mtp-gemma-4-12b-it-Q8_0.gguf",
-            465_109_248,
-        )),
-        "gemma4-26b-moe" => Some((
-            "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
-            "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
-            461_766_816,
-        )),
-        _ => None,
+/// Verified companion speculative drafter asset (MTP or DFlash/DFlash2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeculativeCompanionAsset {
+    pub filename: &'static str,
+    pub hf_url: &'static str,
+    pub size_bytes: u64,
+    pub sha256: Option<&'static str>,
+    /// True for GPU-only block-diffusion drafters (DFlash/DFlash2) that should only be
+    /// auto-downloaded on PCs with a discrete GPU so CPU-only laptops save disk and bandwidth.
+    pub requires_discrete_gpu: bool,
+}
+
+/// Companion speculative decoding helper for a catalog model.
+///
+/// Gemma 4 MTP companions (`requires_discrete_gpu: false`) run on both CPU and GPU.
+/// Qwen 3.5 4B DFlash (`requires_discrete_gpu: true`) was measured on NVIDIA T4 at
+/// 4.25x faster than Ollama on code edits and 4.91x on JSON with byte-for-byte identical
+/// outputs, and is auto-downloaded only when `has_discrete_gpu` is true.
+pub fn speculative_companion_asset(
+    model_id: &str,
+    has_discrete_gpu: bool,
+) -> Option<SpeculativeCompanionAsset> {
+    let asset = match model_id {
+        "gemma4-e2b" => SpeculativeCompanionAsset {
+            filename: "mtp-gemma-4-E2B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
+            size_bytes: 97_817_664,
+            sha256: None,
+            requires_discrete_gpu: false,
+        },
+        "gemma4-e4b" => SpeculativeCompanionAsset {
+            filename: "mtp-gemma-4-E4B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+            size_bytes: 98_653_248,
+            sha256: None,
+            requires_discrete_gpu: false,
+        },
+        "gemma4-12b-compact" | "gemma4-12b" => SpeculativeCompanionAsset {
+            filename: "mtp-gemma-4-12b-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/MTP/mtp-gemma-4-12b-it-Q8_0.gguf",
+            size_bytes: 465_109_248,
+            sha256: None,
+            requires_discrete_gpu: false,
+        },
+        "gemma4-26b-moe" if has_discrete_gpu => SpeculativeCompanionAsset {
+            filename: "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF/resolve/main/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
+            size_bytes: 267_271_136,
+            sha256: Some("8fbc00b801a41cad25f1fd9e0edaef2258acd6eb16b9ff90dac8422cff076f39"),
+            requires_discrete_gpu: true,
+        },
+        "gemma4-26b-moe" => SpeculativeCompanionAsset {
+            filename: "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+            size_bytes: 461_766_816,
+            sha256: None,
+            requires_discrete_gpu: false,
+        },
+        "qwen3.5-4b" => SpeculativeCompanionAsset {
+            filename: "qwen35-4b-dflash-Q8_0.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q8_0.gguf",
+            size_bytes: 685_133_504,
+            sha256: Some("9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02"),
+            requires_discrete_gpu: true,
+        },
+        "qwen3.5-9b" => SpeculativeCompanionAsset {
+            filename: "qwen35-9b-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-9B-DFlash-GGUF/resolve/main/qwen35-9b-dflash-Q4_K_M.gguf",
+            size_bytes: 765_959_872,
+            sha256: Some("56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7"),
+            requires_discrete_gpu: true,
+        },
+        "qwen4-35b-a3b" => SpeculativeCompanionAsset {
+            filename: "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            size_bytes: 431_124_544,
+            sha256: Some("641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"),
+            requires_discrete_gpu: true,
+        },
+        _ => return None,
+    };
+    if asset.requires_discrete_gpu && !has_discrete_gpu {
+        return None;
     }
+    Some(asset)
+}
+
+/// Companion MTP speculative decoding helper (local filename, public ungated HF URL, exact bytes).
+/// Backwards-compatible wrapper returning CPU+GPU Gemma 4 MTP companions.
+pub fn mtp_companion_asset(model_id: &str) -> Option<(&'static str, &'static str, u64)> {
+    speculative_companion_asset(model_id, false)
+        .map(|a| (a.filename, a.hf_url, a.size_bytes))
 }
 
 /// Mixture-of-experts engines: most of the weights are asleep for any given
@@ -1714,8 +1779,10 @@ fn known_catalog_filenames_lower() -> std::collections::HashSet<String> {
         for (part, _, _) in extra_split_parts(m) {
             set.insert(part.to_ascii_lowercase());
         }
-        if let Some((mtp, _, _)) = mtp_companion_asset(m.id) {
-            set.insert(mtp.to_ascii_lowercase());
+        for discrete in [false, true] {
+            if let Some(comp) = speculative_companion_asset(m.id, discrete) {
+                set.insert(comp.filename.to_ascii_lowercase());
+            }
         }
     }
     set
@@ -1735,6 +1802,9 @@ pub fn is_custom_gguf_candidate(filename: &str, size_bytes: u64) -> bool {
     if lower.contains("mmproj")
         || lower.starts_with("mtp-")
         || lower.contains("-mtp-")
+        || lower.contains("dflash")
+        || lower.contains("eagle3")
+        || lower.contains("eagle-3")
         || lower.contains("embed")
         || lower.contains("z_image")
         || lower.contains("flux")
@@ -2606,5 +2676,63 @@ mod tests {
         assert!(llama_31.contains("LLAMA 3.1 COMMUNITY LICENSE AGREEMENT"));
         assert!(llama_32.contains("LLAMA 3.2 COMMUNITY LICENSE AGREEMENT"));
         assert!(lfm.contains("Threshold\" shall mean annual revenue of 10 million"));
+    }
+
+    #[test]
+    fn speculative_companion_catalog_gates_dflash_to_discrete_gpus() {
+        // CPU-only / integrated laptops must not waste bandwidth downloading GPU-only DFlash.
+        assert_eq!(speculative_companion_asset("qwen3.5-4b", false), None);
+        assert_eq!(mtp_companion_asset("qwen3.5-4b"), None);
+        assert_eq!(speculative_companion_asset("qwen3.5-9b", false), None);
+        assert_eq!(mtp_companion_asset("qwen3.5-9b"), None);
+        assert_eq!(speculative_companion_asset("qwen4-35b-a3b", false), None);
+        assert_eq!(mtp_companion_asset("qwen4-35b-a3b"), None);
+
+        // Discrete GPU PCs receive verified DFlash companions with exact LFS hashes.
+        for (id, fname, bytes) in [
+            ("qwen3.5-4b", "qwen35-4b-dflash-Q8_0.gguf", 685_133_504u64),
+            ("qwen3.5-9b", "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
+            ("qwen4-35b-a3b", "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
+            ("gemma4-26b-moe", "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
+        ] {
+            let asset = speculative_companion_asset(id, true)
+                .unwrap_or_else(|| panic!("{id} DFlash companion on discrete GPU"));
+            assert_eq!(asset.filename, fname);
+            assert_eq!(asset.size_bytes, bytes);
+            assert!(asset.requires_discrete_gpu);
+            let sha = asset.sha256.expect("sha256 required for DFlash asset");
+            assert_eq!(sha.len(), 64);
+            assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+
+        // Gemma 4 MTP companions remain available on CPU/iGPU (and 26B uses MTP on CPU, DFlash on GPU).
+        for id in ["gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b-moe"] {
+            assert!(speculative_companion_asset(id, false).is_some());
+            assert!(speculative_companion_asset(id, true).is_some());
+        }
+        assert_eq!(
+            speculative_companion_asset("gemma4-26b-moe", false).unwrap().filename,
+            "mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+        );
+    }
+
+    #[test]
+    fn dflash_and_eagle3_companions_never_appear_as_custom_models() {
+        let large = 700 * 1024 * 1024u64;
+        for drafter in [
+            "qwen35-4b-dflash-Q8_0.gguf",
+            "dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
+            "LFM3-1.7B-DFlash2-Q8_0.gguf",
+            "qwen35-9b-dflash-Q4_K_M.gguf",
+            "llama-3.1-8b-eagle3-Q8_0.gguf",
+            "custom-eagle-3-draft.gguf",
+        ] {
+            assert!(
+                !is_custom_gguf_candidate(drafter, large),
+                "speculative drafter {drafter} must never show up as a standalone chat model"
+            );
+        }
+        assert!(is_custom_gguf_candidate("My-Custom-7B-Q4_K_M.gguf", large));
     }
 }
