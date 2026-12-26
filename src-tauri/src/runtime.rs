@@ -90,9 +90,9 @@ pub(crate) fn restart_before_next_answer() {
     GPU_RELOAD_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The architecture and layer count an engine's file gives, without loading it.
-pub(crate) fn engine_file_facts(path: &str) -> Option<(String, Option<u32>)> {
-    gguf_header(path).map(|header| (header.architecture, header.block_count))
+/// The architecture, layer count and trained window an engine's file gives, without loading it.
+pub(crate) fn engine_file_facts(path: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    gguf_header(path).map(|header| (header.architecture, header.block_count, header.context_length))
 }
 
 /// True once, for whoever loads next.
@@ -465,7 +465,7 @@ pub fn window_on_card() -> Option<u32> {
         return Some(window);
     }
     // The conversation was put in the PC's memory by hand: the card says nothing about it.
-    if crate::engine_tuning::active().cache_in_memory == Some(true) {
+    if crate::engine_tuning::cache_in_memory() {
         return None;
     }
     card_window_for(
@@ -572,6 +572,8 @@ struct GgufHeader {
     /// Layers in the file, to tell "every layer fits" from "most do" when
     /// `fit_params` answers with a count. None if the file does not say.
     block_count: Option<u32>,
+    /// The longest conversation it was trained for. None if the file does not say.
+    context_length: Option<u32>,
 }
 
 /// Read the engine's architecture and layer count straight from a GGUF v2/v3
@@ -682,22 +684,27 @@ fn gguf_header_from_reader<R: std::io::Read + std::io::Seek>(reader: &mut R) -> 
     }
     let architecture = architecture?;
 
-    // The layer count sits among the architecture's own keys, before the word
-    // list. Not finding it is fine, so nothing from here on fails the read.
+    // The layer count and the window sit among the architecture's own keys, before the
+    // word list. Not finding them is fine, so nothing from here on fails the read.
     let block_count_key = format!("{architecture}.block_count");
-    let mut block_count = None;
+    let context_length_key = format!("{architecture}.context_length");
+    let (mut block_count, mut context_length) = (None, None);
     for _ in entries {
         let Some(key) = read_string(reader, 1_024) else { break };
         let Some(val_type) = read_u32(reader) else { break };
-        if key == block_count_key && val_type == 4 {
-            block_count = read_u32(reader);
-            break;
+        if val_type == 4 && (key == block_count_key || key == context_length_key) {
+            let Some(number) = read_u32(reader) else { break };
+            if key == block_count_key { block_count = Some(number) } else { context_length = Some(number) }
+            if block_count.is_some() && context_length.is_some() {
+                break;
+            }
+            continue;
         }
         if key.starts_with("tokenizer.") || skip_value(reader, val_type, 0).is_none() {
             break;
         }
     }
-    Some(GgufHeader { architecture, block_count })
+    Some(GgufHeader { architecture, block_count, context_length })
 }
 
 /// Whether a projector (mmproj) file can hear: its header carries
@@ -1517,7 +1524,8 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
             }
             FitWindow::LastResort => MIN_FIT_CONTEXT,
         };
-        // A window set by hand is kept, and the layers make room for it.
+        // A window set by hand is kept, and the layers make room for it: with a fixed length
+        // `fit_params` never shortens it, it moves layers to memory instead.
         let min_context = match crate::engine_tuning::window() {
             Some(chosen) => {
                 cparams = cparams.with_n_ctx(std::num::NonZeroU32::new(chosen));
@@ -2968,27 +2976,28 @@ mod tests {
         let without = synthetic_gguf_with_arch("gemma4");
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&without)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: None })
         );
 
         // Same file with one more entry: gemma4.block_count = 35.
         let mut with = without.clone();
-        with[16..24].copy_from_slice(&3u64.to_le_bytes());
-        let key = b"gemma4.block_count";
-        with.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        with.extend_from_slice(key);
-        with.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
-        with.extend_from_slice(&35u32.to_le_bytes());
+        with[16..24].copy_from_slice(&4u64.to_le_bytes());
+        for (key, number) in [("gemma4.context_length", 131_072u32), ("gemma4.block_count", 35)] {
+            with.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            with.extend_from_slice(key.as_bytes());
+            with.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+            with.extend_from_slice(&number.to_le_bytes());
+        }
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: Some(35) })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: Some(35), context_length: Some(131_072) })
         );
 
-        // Cut off in the middle of the count: the architecture still stands.
+        // Cut off in the middle of the count: what came before it still stands.
         with.truncate(with.len() - 2);
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: Some(131_072) })
         );
     }
 

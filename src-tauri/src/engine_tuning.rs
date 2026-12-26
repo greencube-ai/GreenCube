@@ -140,6 +140,11 @@ impl Tuning {
         }
     }
 
+    /// With no longer window than the engine was trained for.
+    fn as_trained(self, trained: Option<u32>) -> Self {
+        Self { window: self.window.map(|window| trained.map_or(window, |most| window.min(most))), ..self }
+    }
+
     /// Only the part the engine has to start again for.
     fn engine_part(self) -> Self {
         Self {
@@ -242,6 +247,15 @@ fn saved_in(state: &mut State) -> &mut Saved {
     state.saved.get_or_insert_with(|| folder().map(|dir| read_saved(&dir)).unwrap_or_default())
 }
 
+/// What the engine at `path` can really be given of `tuning`.
+fn for_engine(path: &str, tuning: Tuning) -> Tuning {
+    let tuning = tuning.checked();
+    if tuning.window.is_none() {
+        return tuning;
+    }
+    tuning.as_trained(crate::runtime::engine_file_facts(path).and_then(|(_, _, trained)| trained))
+}
+
 fn file_of(path: &str) -> String {
     Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path).to_string()
 }
@@ -251,7 +265,7 @@ pub(crate) fn use_for(path: &str) {
     let file = file_of(path);
     let mut state = state();
     let entry = saved_in(&mut state).get(&file).copied().unwrap_or_default();
-    state.active = if entry.paused { Tuning::default() } else { entry.tuning.checked() };
+    state.active = if entry.paused { Tuning::default() } else { for_engine(path, entry.tuning) };
     state.file = file;
     state.window_made = None;
     state.running = None;
@@ -268,7 +282,7 @@ pub struct Saving {
 
 pub(crate) fn save(path: &str, tuning: Tuning) -> std::io::Result<Saving> {
     let file = file_of(path);
-    let tuning = tuning.checked();
+    let tuning = for_engine(path, tuning);
     let mut state = state();
     let saved = saved_in(&mut state);
     let mut next = saved.clone();
@@ -303,7 +317,7 @@ pub(crate) fn look(path: &str) -> Look {
     let file = file_of(path);
     let mut state = state();
     let entry = saved_in(&mut state).get(&file).copied().unwrap_or_default();
-    let wanted = if entry.paused { Tuning::default() } else { entry.tuning.checked() };
+    let wanted = if entry.paused { Tuning::default() } else { for_engine(path, entry.tuning) };
     let in_use = state.file == file;
     Look {
         tuning: entry.tuning,
@@ -527,12 +541,11 @@ struct Limits {
 
 fn view(path: &str) -> TuningView {
     let look = look(path);
-    let (architecture, file_layers) = crate::runtime::engine_file_facts(path).unwrap_or_default();
+    let (architecture, file_layers, trained) = crate::runtime::engine_file_facts(path).unwrap_or_default();
     let layers = crate::runtime::gpu_layers_in_use().filter(|_| look.in_use);
     let graphics = crate::hardware::gpu_adapter_present();
     let on_graphics = layers.map_or(graphics, |(on_card, _)| on_card > 0);
     let catalogued = crate::models::lookup_by_filename(&file_of(path)).map(|model| model.context_size);
-    let trained = crate::runtime::trained_window().filter(|_| look.in_use);
     TuningView {
         tuning: look.tuning,
         paused: look.paused,
@@ -543,7 +556,7 @@ fn view(path: &str) -> TuningView {
         threads: look.in_use.then(crate::inference::threads_now),
         layers,
         limits: Limits {
-            window: trained.max(catalogued).unwrap_or(131_072),
+            window: trained.or(catalogued).unwrap_or(131_072),
             layers: layers.map(|(_, all)| all).or(file_layers),
             threads: crate::hardware::detect().cpu_threads,
             graphics,
@@ -649,6 +662,15 @@ mod tests {
         assert_eq!(wild.gpu_layers, Some(ALL_LAYERS));
         assert_eq!(wild.read_step, Some(32));
         assert_eq!(Tuning::default().checked(), Tuning::default());
+    }
+
+    #[test]
+    fn no_window_goes_past_what_the_engine_was_trained_for() {
+        let long = Tuning { window: Some(131_072), ..Tuning::default() };
+        assert_eq!(long.as_trained(Some(32_768)).window, Some(32_768));
+        assert_eq!(long.as_trained(Some(262_144)), long);
+        assert_eq!(long.as_trained(None), long, "a file that does not say");
+        assert_eq!(Tuning::default().as_trained(Some(32_768)), Tuning::default());
     }
 
     #[test]

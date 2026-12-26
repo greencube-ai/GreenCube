@@ -2066,7 +2066,10 @@ fn note_running(requested: u32, made: u32, quantized_kv: bool) {
 /// Right after an engine loads with a window chosen by hand: make a conversation that long
 /// once, so every message is sized to one there is really room for.
 pub(crate) fn make_room_for_chosen_window(backend: &LlamaBackend, model: &LlamaModel, asked: u32) {
-    let fits = if crate::engine_tuning::cache_in_memory() && !is_processor_only_context() {
+    // The conversation, or the part of it whose layers stayed behind, sits in the PC's memory
+    // beside the card, where nobody measured what a token costs.
+    let beside_the_card = (crate::engine_tuning::cache_in_memory() && !is_processor_only_context()) || crate::runtime::is_partial_gpu_offload();
+    let fits = if beside_the_card {
         let mut sys = sysinfo::System::new();
         sys.refresh_memory();
         let free_gb = crate::hardware::available_memory_bytes(&sys) / (1024 * 1024 * 1024);
