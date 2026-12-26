@@ -196,7 +196,7 @@ export default function SettingsScreen({
                   "flex cursor-pointer items-center gap-2.5 rounded-[10px] border-0 px-2.5 py-[9px] text-left text-[14px] transition-colors " +
                   (on
                     ? "bg-[var(--surface-card)] font-medium text-ink shadow-[var(--shadow-sm)]"
-                    : "bg-transparent text-[#333] hover:bg-[var(--sidebar-hover)]")
+                    : "bg-transparent text-ink-soft hover:bg-[var(--sidebar-hover)] hover:text-ink")
                 }
               >
                 <i className="block h-[9px] w-[9px] flex-none rounded-full" style={{ background: entry.dot }} />
