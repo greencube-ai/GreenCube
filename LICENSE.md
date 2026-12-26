@@ -3,7 +3,7 @@
 Copyright (c) 2026 Edunexis SL (GreenCube). All rights reserved.
 
 > **Plain-English Summary (not a substitute for the legal terms below):**
-> - **YES:** Download and use the official GreenCube installers (Windows & Linux) **free for personal, non-commercial, or educational use** at https://greencube.app or GitHub Releases, with no account needed.
+> - **YES:** Download and use the official GreenCube installers **free for personal, non-commercial, or educational use** at https://greencube.app or GitHub Releases, with no account needed.
 > - **YES:** You may read, audit, and verify 100% of this source code to confirm GreenCube runs locally and privately on your PC.
 > - **YES:** You may compile this source code yourself for your own personal, non-commercial use, and submit bug reports or pull requests back to us.
 > - **NO:** You may **not** distribute compiled binaries/installers of GreenCube (original or modified), repackage or rebrand it, or use GreenCube or its source code for commercial/company deployments or competing products without a commercial license.

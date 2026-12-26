@@ -115,6 +115,57 @@ pub fn set_anon_weekly_ping_enabled(
     set_enabled(&db, enabled)
 }
 
+/// Decide what install-week cohort to record the very first time this version
+/// launches. Existing updaters (DB already has chats) get `"before"` so they
+/// never inflate a brand-new release week's retention cohort.
+pub fn initial_install_week(current_week: &str, has_existing_chats: bool) -> String {
+    if has_existing_chats {
+        "before".to_string()
+    } else {
+        current_week.to_string()
+    }
+}
+
+/// Pure launch decision:
+/// - If `install_week` was not yet stored (first opening of this version),
+///   record it and return `None` so a brand-new user can reach Settings > Help
+///   and turn the weekly count off before any network request is ever sent.
+/// - On later openings, send at most once per ISO week when enabled.
+pub fn prepare_launch_ping(
+    db: &Db,
+    current_week: &str,
+    version: &str,
+) -> Option<WeeklyPingPayload> {
+    let existing_cohort = db
+        .get_app_setting_value(ANON_INSTALL_WEEK_SETTING)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let install_week = match existing_cohort {
+        Some(cohort) => cohort,
+        None => {
+            let has_chats = db
+                .list_conversations()
+                .map(|list| !list.is_empty())
+                .unwrap_or(false);
+            let cohort = initial_install_week(current_week, has_chats);
+            let _ = db.set_app_setting_value(ANON_INSTALL_WEEK_SETTING, Some(&cohort));
+            // Never ping on the very first launch: give the person a chance to
+            // turn the weekly count off in Settings > Help first.
+            return None;
+        }
+    };
+    let enabled = is_enabled(db);
+    let last_ping_week = db
+        .get_app_setting_value(ANON_LAST_PING_WEEK_SETTING)
+        .ok()
+        .flatten();
+    if !should_send_weekly_ping(enabled, current_week, last_ping_week.as_deref()) {
+        return None;
+    }
+    Some(build_payload(current_week, &install_week, version))
+}
+
 /// Fire-and-forget startup hook: waits 12 s on a background thread so launch is
 /// never delayed, then sends at most one anonymous weekly aggregate ping.
 pub fn start_background(db: Arc<Mutex<Db>>, version: String) {
@@ -126,34 +177,12 @@ pub fn start_background(db: Arc<Mutex<Db>>, version: String) {
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(12));
             let current_week = current_iso_week_utc();
-            let payload = {
-                let Ok(guard) = db.lock() else {
-                    return;
-                };
-                let enabled = is_enabled(&guard);
-                let install_week = match guard
-                    .get_app_setting_value(ANON_INSTALL_WEEK_SETTING)
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    Some(existing) => existing,
-                    None => {
-                        let _ = guard.set_app_setting_value(
-                            ANON_INSTALL_WEEK_SETTING,
-                            Some(&current_week),
-                        );
-                        current_week.clone()
-                    }
-                };
-                let last_ping_week = guard
-                    .get_app_setting_value(ANON_LAST_PING_WEEK_SETTING)
-                    .ok()
-                    .flatten();
-                if !should_send_weekly_ping(enabled, &current_week, last_ping_week.as_deref()) {
-                    return;
-                }
-                build_payload(&current_week, &install_week, &version)
+            let Some(payload) = db
+                .lock()
+                .ok()
+                .and_then(|guard| prepare_launch_ping(&guard, &current_week, &version))
+            else {
+                return;
             };
 
             let Ok(body) = serde_json::to_string(&payload) else {
@@ -236,6 +265,37 @@ mod tests {
         set_enabled(&db, true).unwrap();
         assert!(is_enabled(&db));
         drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_launch_records_cohort_without_sending_and_upgraders_get_before() {
+        let dir = std::env::temp_dir().join(format!(
+            "greencube-weekly-ping-cohort-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Brand-new PC: first launch records current week and does NOT send.
+        let fresh_db = Db::open(&dir.join("fresh.db")).unwrap();
+        assert_eq!(prepare_launch_ping(&fresh_db, "2026-W52", "0.1.58"), None);
+        // Second launch sends with cohort = 2026-W52.
+        let second = prepare_launch_ping(&fresh_db, "2026-W52", "0.1.58").unwrap();
+        assert_eq!(second.w, "2026-W52");
+        assert_eq!(second.i, "2026-W52");
+        // Respects OFF switch before second launch.
+        set_enabled(&fresh_db, false).unwrap();
+        assert_eq!(prepare_launch_ping(&fresh_db, "2026-W53", "0.1.58"), None);
+        drop(fresh_db);
+
+        // Existing 0.1.57 user (DB already has a chat): gets cohort "before".
+        let upgrade_db = Db::open(&dir.join("upgrade.db")).unwrap();
+        upgrade_db.create_conversation("Old chat").unwrap();
+        assert_eq!(prepare_launch_ping(&upgrade_db, "2026-W52", "0.1.58"), None);
+        let second_up = prepare_launch_ping(&upgrade_db, "2026-W52", "0.1.58").unwrap();
+        assert_eq!(second_up.i, "before");
+        drop(upgrade_db);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

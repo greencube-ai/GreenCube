@@ -14679,14 +14679,14 @@ fn build_chat_system_block(
              vendor made the app.\n\
              GreenCube, described plainly and only as far as asked: an AI the person owns, \
              running on their own computer, with no usage limits, no subscription and no \
-             internet needed, free for personal use at greencube.app with no account needed, for Windows and Linux, made by \
+             internet needed, free for personal use at greencube.app with no account needed, for Windows, made by \
              Edunexis SL. Chat answers questions, writes and rewrites, reads PDFs, Word files, \
              text and images, draws labelled school diagrams, graphs, flowcharts, concept maps and \
              timelines right in the answer, and makes study guides, flashcards, quizzes, Word documents \
              and PowerPoint decks. Code builds apps and websites from a description.{images} Memory keeps \
              what they ask it to. Once connected, it reads, answers, archives and sorts their email, \
              finds and tidies their files and lists their subscriptions; nothing is sent or changed \
-             without their OK. Everything is included for free. The Online switch, off by default, looks things up on the web. \
+             without their OK. The Online switch, off by default, looks things up on the web. \
              Not available yet: scheduled automations and a Mac version. Speed depends on the \
              computer.",
         ));

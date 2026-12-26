@@ -795,9 +795,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
     }
     if other_platform(&plain) {
         return Some(say(
-            "GreenCube runs on Windows and Linux PCs. There's no Mac, iPhone or Android version yet.".to_string(),
-            "GreenCube funciona en PCs con Windows y Linux. Todavía no hay versión para Mac, iPhone ni Android.".to_string(),
-            "GreenCube funciona en PCs amb Windows i Linux. Encara no hi ha versió per a Mac, iPhone ni Android.".to_string(),
+            "GreenCube runs on Windows 10 and 11 PCs (Linux can be built from source; official Linux packages and a Mac version are coming). There's no iPhone or Android version yet.".to_string(),
+            "GreenCube funciona en PCs con Windows 10 y 11 (en Linux se puede compilar desde el código; los paquetes oficiales de Linux y la versión de Mac están en camino). Todavía no hay versión para iPhone ni Android.".to_string(),
+            "GreenCube funciona en PCs amb Windows 10 i 11 (a Linux es pot compilar des del codi; els paquets oficials de Linux i la versió de Mac estan en camí). Encara no hi ha versió per a iPhone ni Android.".to_string(),
         ));
     }
     // "wait whats that crdownload thing" got a made-up HTML attribute.
