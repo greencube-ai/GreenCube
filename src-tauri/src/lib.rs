@@ -178,6 +178,7 @@ pub mod processes;
 pub mod punnett;
 pub mod econ;
 pub mod table_totals;
+mod typed_figures;
 pub mod tool_pages;
 pub mod atom;
 pub mod visual_intent;
@@ -768,6 +769,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_tray_words,
             email_ready::more_than_one_email,
+            email_ready::email_for_another,
             commands::take_low_memory_warning,
             commands::log_ui_crash,
             commands::get_model_info,
@@ -853,6 +855,7 @@ pub fn run() {
             commands::deck_needs_choice,
             commands::tidy_request,
             card_reply::card_reply,
+            card_reply::changed_card,
             commands::mail_request,
             commands::mail_google_available,
             commands::mail_action_plan,

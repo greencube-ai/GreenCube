@@ -5,7 +5,8 @@
 
 use crate::mail_agent;
 use crate::new_email_weights::{
-    ABOUT_BIAS, ABOUT_WEIGHTS, NEXT_BIAS, NEXT_WEIGHTS, OTHER_BIAS, OTHER_WEIGHTS, SELF_BIAS, SELF_WEIGHTS, SEND_BIAS, SEND_WEIGHTS,
+    ABOUT_BIAS, ABOUT_WEIGHTS, NEXT_BIAS, NEXT_WEIGHTS, OTHER_BIAS, OTHER_WEIGHTS, SAID_BIAS, SAID_WEIGHTS, SELF_BIAS, SELF_WEIGHTS, SEND_BIAS, SEND_WEIGHTS,
+    THEIRS_BIAS, THEIRS_WEIGHTS,
 };
 
 #[derive(Debug, PartialEq)]
@@ -33,7 +34,7 @@ pub fn asked(message: &str) -> Option<To> {
     if to.is_empty() {
         says_yes(SELF_BIAS, &SELF_WEIGHTS, &vector).then_some(To::Themselves)
     } else {
-        says_yes(SEND_BIAS, &SEND_WEIGHTS, &vector).then_some(To::Addresses(to))
+        says_yes(SEND_BIAS, &SEND_WEIGHTS, &vector).then(|| To::Addresses(who_it_goes_to(message, to)))
     }
 }
 
@@ -49,7 +50,82 @@ pub fn next_to(message: &str) -> Option<Vec<String>> {
         Some(vector) => says_yes(NEXT_BIAS, &NEXT_WEIGHTS, &vector),
         None => message.split_whitespace().count() <= 6,
     };
-    asked.then_some(to)
+    asked.then(|| who_it_goes_to(message, to))
+}
+
+/// How sure an address has to be said in the email rather than one it goes to. A wrong guess leaves somebody out.
+const SAID_FLOOR: f32 = 0.7;
+
+/// The addresses typed without those the email only says: "tell zoe@… she can reach me at nico@…" went to both, and
+/// the one email for two people got no card.
+fn who_it_goes_to(message: &str, typed: Vec<String>) -> Vec<String> {
+    if typed.len() < 2 {
+        return typed;
+    }
+    let is_said = |address: &String| {
+        crate::embed_router::for_classifier(&asking_about(message, address)).is_some_and(|vector| 1.0 / (1.0 + (-score(SAID_BIAS, &SAID_WEIGHTS, &vector)).exp()) >= SAID_FLOOR)
+    };
+    let to: Vec<String> = typed.iter().filter(|address| !is_said(address)).cloned().collect();
+    if to.is_empty() { typed } else { to }
+}
+
+/// The message as the examples had it: one address the same in all of them, any other a name.
+fn asking_about(message: &str, address: &str) -> String {
+    message
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let there = mail_agent::addresses_in(word);
+            there.iter().fold(if there.is_empty() { word.to_string() } else { word.to_lowercase() }, |word, one| {
+                word.replace(one.as_str(), if one == address { "ana@example.com" } else { "Bob" })
+            })
+        })
+        .collect()
+}
+
+/// Emails for several people were asked for (`people`, their addresses) and the message wants the one of them it names:
+/// "ok, only Laia's". They stand in the chat with no card, and it says to ask for one at a time.
+pub fn theirs_of(message: &str, people: &[String]) -> Option<String> {
+    if people.len() < 2 || message.split_whitespace().count() > 12 || !mail_agent::addresses_in(message).is_empty() {
+        return None;
+    }
+    let mut named = people.iter().filter_map(|address| {
+        let name = crate::email_ready::first_name(address)?;
+        with_address_for_name(message, &name).map(|said| (address, said))
+    });
+    let (address, said) = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let sure = |text: &str| crate::embed_router::for_classifier(text).map(|vector| 1.0 / (1.0 + (-score(THEIRS_BIAS, &THEIRS_WEIGHTS, &vector)).exp()));
+    let wanted = match sure(&said) {
+        // "Ivan's, but friendlier": what he is to get drowns that it is his, and the email to Lola was made friendlier.
+        Some(whole) => whole >= 0.5 || (whole >= 0.35 && sure(up_to_the_name(&said)).is_some_and(|name| name >= 0.9)),
+        None => said.split_whitespace().count() <= 5,
+    };
+    wanted.then(|| address.clone())
+}
+
+/// The message up to the name in it, as `with_address_for_name` writes it.
+fn up_to_the_name(said: &str) -> &str {
+    const NAME: &str = "ana@example.com";
+    said.find(NAME).map_or(said, |at| &said[..at + NAME.len()])
+}
+
+/// The message with the address the examples had where it says the name; None when it does not say it.
+fn with_address_for_name(message: &str, name: &str) -> Option<String> {
+    let mut said = String::new();
+    let mut found = false;
+    for part in message.split_inclusive(|c: char| !c.is_alphanumeric()) {
+        let word = part.trim_end_matches(|c: char| !c.is_alphanumeric());
+        if !word.is_empty() && crate::routing::normalize(word).trim() == name {
+            found = true;
+            said.push_str("ana@example.com");
+            said.push_str(&part[word.len()..]);
+        } else {
+            said.push_str(part);
+        }
+    }
+    found.then_some(said)
 }
 
 /// An email to somebody whose address is not there: "email the school that he is ill today". It is written, and its
@@ -110,7 +186,7 @@ pub const WRITE_IT_AND_ASK: &str = "\n- They want an email and gave no address. 
      which address it goes to.";
 
 /// The message with every address as the one the examples had, so the ask is read and not the name in it.
-fn with_one_address(message: &str) -> String {
+pub(crate) fn with_one_address(message: &str) -> String {
     message
         .split_inclusive(char::is_whitespace)
         .map(|word| match mail_agent::addresses_in(word).first() {
@@ -122,7 +198,11 @@ fn with_one_address(message: &str) -> String {
 
 /// A logistic at its half: more likely than not.
 fn says_yes(bias: f32, weights: &[f32; 768], vector: &[f32]) -> bool {
-    bias + weights.iter().zip(vector).map(|(w, x)| w * x).sum::<f32>() >= 0.0
+    score(bias, weights, vector) >= 0.0
+}
+
+fn score(bias: f32, weights: &[f32; 768], vector: &[f32]) -> f32 {
+    bias + weights.iter().zip(vector).map(|(w, x)| w * x).sum::<f32>()
 }
 
 #[cfg(test)]
@@ -130,6 +210,28 @@ mod tests {
     use super::*;
 
     // Tests run without the meaning model, so these are the rules around it.
+    #[test]
+    fn each_address_is_asked_about_as_the_examples_were() {
+        let message = "write to Zoe@Example.org, nico@example.org has the key";
+        assert_eq!(asking_about(message, "zoe@example.org"), "write to ana@example.com, Bob has the key");
+        assert_eq!(asking_about(message, "nico@example.org"), "write to Bob, ana@example.com has the key");
+        let both = vec!["zoe@example.org".to_string(), "nico@example.org".to_string()];
+        assert_eq!(who_it_goes_to(message, both.clone()), both, "nobody is left out without the meaning model");
+    }
+
+    #[test]
+    fn one_of_several_people_is_named() {
+        let people = ["laia@example.org".to_string(), "biel.puig@example.org".to_string()];
+        assert_eq!(theirs_of("vale, solo el de Laia", &people).as_deref(), Some("laia@example.org"));
+        assert_eq!(theirs_of("now Biel's", &people).as_deref(), Some("biel.puig@example.org"));
+        assert_eq!(theirs_of("Laia's and Biel's", &people), None, "both: which of them?");
+        assert_eq!(theirs_of("only Nora's", &people), None, "nobody of them");
+        assert_eq!(theirs_of("only Laia's", &people[..1]), None, "one person: the email has its card");
+        assert_eq!(theirs_of("Laia", &[]), None);
+        assert_eq!(up_to_the_name("el de ana@example.com pero mas amable"), "el de ana@example.com");
+        assert_eq!(with_address_for_name("l'email d'Oná, sisplau", "ona").as_deref(), Some("l'email d'ana@example.com, sisplau"));
+    }
+
     #[test]
     fn who_it_goes_to_is_typed_never_guessed() {
         assert_eq!(asked("Email Ana@Example.com that the meeting moved to 5."), Some(To::Addresses(vec!["ana@example.com".to_string()])));

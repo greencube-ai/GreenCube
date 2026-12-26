@@ -1,6 +1,7 @@
 import { isWebImage } from "../lib/webImage";
 import { htmlTablesAsMarkdown } from "../lib/htmlTables";
-import { lineBreakTags } from "../lib/lineBreakTags";
+import { lineBreakLinesEmptied, lineBreakTags } from "../lib/lineBreakTags";
+import { PlainIfItFails } from "./messages/PlainIfItFails";
 import { Children, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -292,17 +293,28 @@ export function chemistryUpright(body: string): string {
   return `\\mathrm{${b}}`;
 }
 
+/** Maths that opens with a dollar sign: "$\$640 - \$250 = \$390$" is a sum of prices, and "$\$510$" only a price. Both
+ *  showed every "$". */
+export function pricesInMaths(text: string): string {
+  return text.replace(/(?<![\\$])\$(\\\$\d(?:[^$\n\\]|\\.)*)\$(?![$\d])/g, (_m, body: string) =>
+    /^\\\$[\d.,]+$/.test(body) ? body : `$$${body}$$`,
+  );
+}
+
 export function promoteInlineMath(text: string): string {
   return text
     // Digits already written with their own subscripts are text: "$1001₂$" showed its
     // dollars (E2B, robot, 2026-11-04), and the subscript reads as it is.
     .replace(/(?<![\\$])\$([\d.,A-Fa-f]+[₀-₉]+)\$(?!\$)/g, "$1")
+    // A number with a space between its thousands keeps the space, which maths would drop: "$12 756$" showed its dollars.
+    .replace(/(?<![\\$])\$(-?\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?)\$(?![$\d])/g, "$1")
+    // A "$" right before a digit opens a price and closes nothing: "| $68.40 | $820.80 |" showed "$$68.40".
     // An escaped dollar is a dollar: engines write "\\$3 y \\$15", and its backslash
     // read as LaTeX showed "$$3 y $$15" (E2B, robot, 2026-11-02).
-    .replace(/(?<![\\$])\$([^$\n]{1,200})\$(?!\$)/g, (whole, body: string) =>
-      !body.endsWith("\\") && looksLikeInlineMath(body) ? `$$${chemistryUpright(body)}$$` : whole,
+    .replace(/(?<![\\$])\$((?:[^$\n\\]|\\.){1,200})\$(?![$\d])/g, (whole, body: string) =>
+      looksLikeInlineMath(body.split("\\$").join("")) ? `$$${chemistryUpright(body)}$$` : whole,
     )
-    .replace(/(?<![\\$])\$([^$\n]{201,600})\$(?!\$)/g, (whole, body: string) =>
+    .replace(/(?<![\\$])\$([^$\n]{201,600})\$(?![$\d])/g, (whole, body: string) =>
       !body.endsWith("\\") && /\\[A-Za-z]{2,}/.test(body) && looksLikeInlineMath(body) ? `$$${body.trim()}$$` : whole,
     );
 }
@@ -511,9 +523,20 @@ function useEquationsThatFit(content: string) {
   return ref;
 }
 
-export function Markdown({ content, svgPictures = false }: { content: string; svgPictures?: boolean }) {
+/** What an answer's text goes through before it is Markdown, its code left alone. */
+const readied = (text: string) => outsideCode(normalizeMath(outsideCode(text, pricesInMaths)), (part) => tidyProse(lineBreakLinesEmptied(part)));
+
+export function Markdown(props: { content: string; svgPictures?: boolean }) {
+  return (
+    <PlainIfItFails text={props.content}>
+      <MarkdownText {...props} />
+    </PlainIfItFails>
+  );
+}
+
+function MarkdownText({ content, svgPictures = false }: { content: string; svgPictures?: boolean }) {
   // Chat replies only: in the Code tab SVG code is what was asked for.
-  const parsed = parseSourceFooter(outsideCode(normalizeMath(svgPictures ? svgCodeAsPicture(content) : content), tidyProse));
+  const parsed = parseSourceFooter(readied(svgPictures ? svgCodeAsPicture(content) : content));
   const fitted = useEquationsThatFit(content);
   return (
     <div className="gc-md" ref={fitted}>
@@ -542,6 +565,14 @@ export function Markdown({ content, svgPictures = false }: { content: string; sv
 /// spaces. One renderer so math never appears raw anywhere in the app.
 export function InlineMarkdown({ content }: { content: string }) {
   return (
+    <PlainIfItFails text={content} inline>
+      <InlineMarkdownText content={content} />
+    </PlainIfItFails>
+  );
+}
+
+function InlineMarkdownText({ content }: { content: string }) {
+  return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm, remarkBreaks, lineBreakTags, [remarkMath, MATH_OPTIONS]]}
       rehypePlugins={[rehypeKatex]}
@@ -551,7 +582,7 @@ export function InlineMarkdown({ content }: { content: string }) {
         img: ({ node: _node, ...props }) => <MarkdownImage {...props} />,
       }}
     >
-      {outsideCode(normalizeMath(content), tidyProse)}
+      {readied(content)}
     </ReactMarkdown>
   );
 }

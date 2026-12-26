@@ -23,6 +23,7 @@ pub struct Asked<'a> {
 }
 
 pub fn ready(email: &str, asked: &Asked) -> String {
+    let email = from_its_subject(email);
     // A change to the card may add an email to the one there: both stay.
     let email = if asked.before.is_some() { email } else { without_earlier_emails(email, asked) };
     // Two new ones: they stay as they are, and the screen makes no card of them (`more_than_one`).
@@ -32,8 +33,10 @@ pub fn ready(email: &str, asked: &Asked) -> String {
     // Without its subject line it is no email yet, and the screen leaves it in the chat.
     let Some((first, body)) = email.split_once('\n') else { return email.to_string() };
     let Some((label, subject)) = subject_line(first) else { return email.to_string() };
-    let body = without_address_as_name(body);
+    let body = without_address_as_name(without_a_remark(without_a_last_mark(body), asked));
     let body = without_made_up_name(&body, asked);
+    let body = asked.before.and_then(|(_, old_body)| with_the_addition_inside(&body, old_body)).unwrap_or(body);
+    let body = if asked.before.is_none() { without_an_earlier_person(body, asked) } else { body };
     let subject = without_answer_mark(subject, asked);
     let subject = match asked.before {
         Some((old_subject, old_body)) if old_subject.trim() == subject => subject_after_change(subject, old_body, &body),
@@ -45,8 +48,241 @@ pub fn ready(email: &str, asked: &Asked) -> String {
 
 /// Whether the engine wrote the new email it was asked for, a subject line and a text, and not "Done, I have sent it".
 pub fn is_an_email(answer: &str) -> bool {
-    let Some((first, body)) = answer.trim_start().split_once('\n') else { return false };
+    let Some((first, body)) = from_its_subject(answer).trim_start().split_once('\n') else { return false };
     subject_line(first).is_some() && body.chars().any(char::is_alphanumeric)
+}
+
+/// The answer from the email's subject line on: "Assuming you want the same for Elena, here it is:" is said to the person,
+/// and with that above it there was no card. An answer without such an email stays whole.
+fn from_its_subject(answer: &str) -> &str {
+    if answer.trim_start().lines().next().and_then(subject_line).is_some() {
+        return answer;
+    }
+    let mut at = 0;
+    let mut own_paragraph = false;
+    for line in answer.split_inclusive('\n') {
+        if own_paragraph && opens_with_a_subject(&answer[at..]) {
+            return &answer[at..];
+        }
+        own_paragraph = line.trim().is_empty();
+        at += line.len();
+    }
+    answer
+}
+
+/// The email without the name of somebody the chat wrote to before: "the same to Greta" came back as "Hi Frank," on her card.
+fn without_an_earlier_person(body: String, asked: &Asked) -> String {
+    let now = addresses_in(asked.message);
+    let message = format!(" {} ", normalize(asked.message));
+    let named_now = |address: &String| first_name(address).is_some_and(|name| message.contains(&format!(" {name} ")));
+    let earlier: Vec<String> = addresses_in(asked.said).into_iter().filter(|address| !now.contains(address) && !named_now(address)).collect();
+    if now.is_empty() || earlier.is_empty() {
+        return body;
+    }
+    // Nor signed by them: "Dan" stood under the email to Kate, once meant for Dan. A name said outside an address may be
+    // the person's own ("im kim").
+    let without_addresses = asked.said.split_whitespace().filter(|word| !word.contains('@')).collect::<Vec<_>>().join(" ");
+    let said = format!(" {} ", normalize(&without_addresses));
+    let signed_by_them = body.trim_end().rsplit_once('\n').filter(|(_, last)| {
+        let last = normalize(last);
+        let theirs = earlier.iter().filter_map(|address| first_name(address)).any(|name| name == last.trim());
+        theirs && !said.contains(&format!(" {} ", last.trim())) && !asked.own_name.is_some_and(|own| normalize(own).split_whitespace().next() == Some(last.trim()))
+    });
+    let body = signed_by_them.map_or(body.as_str(), |(text, _)| text.trim_end());
+    let text = body.trim_start();
+    let above = body[..body.len() - text.len()].to_string();
+    above + &email_for_another(text.to_string(), earlier.join(", "))
+}
+
+/// The text without "(Note: I do not know your name, so…)" under it, said to the person: one press would have sent it, or
+/// it read as a second email and there was no card. Set apart by brackets or stars, or under the goodbye; a note the person
+/// asked for stays, and so does the email's only text: under "Hi Ana," alone, "Reminder: the meeting is…" is no remark.
+fn without_a_remark<'a>(body: &'a str, asked: &Asked) -> &'a str {
+    let text = body.trim_end();
+    let Some((above, last)) = text.rsplit_once("\n\n") else { return body };
+    let last = last.trim();
+    let inside = last.trim_matches(['*', '_', '(', ')', ' ']);
+    let goodbye = above.trim_end().rsplit("\n\n").next().and_then(|paragraph| paragraph.trim().lines().next());
+    let set_apart = !last.starts_with(|c: char| c.is_alphanumeric()) || goodbye.is_some_and(|line| line.trim_end().ends_with(',') && has_few_words(line));
+    let label = inside.lines().next().and_then(subject_line).map(|(label, _)| normalize(label));
+    let their_own = label.as_ref().is_some_and(|label| format!(" {} ", normalize(asked.message)).contains(&format!(" {} ", label.trim())));
+    let a_remark = label.is_some() && !their_own && set_apart && !is_a_postscript(inside) && inside.split_whitespace().count() >= 8;
+    let text_is_above = above.lines().map(str::trim).any(|line| line.chars().any(char::is_alphanumeric) && !(line.ends_with([',', ':', '!']) && has_few_words(line)));
+    if a_remark && text_is_above { above.trim_end() } else { body }
+}
+
+/// What a change added under the goodbye, above it: "Best,\n\nAlso, you can write to…" read as two emails, and the change
+/// was not made.
+fn with_the_addition_inside(body: &str, old_body: &str) -> Option<String> {
+    let (text, goodbye) = old_body.trim().rsplit_once("\n\n")?;
+    let added = body.trim().strip_prefix(old_body.trim())?.strip_prefix("\n\n")?.trim();
+    let says_goodbye = goodbye.lines().next().is_some_and(|line| line.trim_end().ends_with(',')) && goodbye.lines().all(|line| has_few_words(line.trim()));
+    let more_text = !added.is_empty() && !is_a_postscript(added) && !added.lines().any(|line| subject_line(line).is_some());
+    (says_goodbye && more_text).then(|| format!("\n{}\n\n{added}\n\n{goodbye}", text.trim_end()))
+}
+
+fn has_few_words(line: &str) -> bool {
+    (1..=5).contains(&line.split_whitespace().count()) && line.chars().count() <= 60
+}
+
+/// "P.S.", "P. D.", "PS:"
+fn is_a_postscript(line: &str) -> bool {
+    let line = line.replace(['.', ' '], "");
+    let after = line.strip_prefix("PS").or_else(|| line.strip_prefix("PD"));
+    after.is_some_and(|after| !after.starts_with(char::is_lowercase))
+}
+
+/// Of the reasons to ask once more, the one the second answer may have too.
+const ONE_THE_CHAT_HAS: &str = "the new email is one the chat has";
+
+/// Whether the second answer is good enough to stand for the first: asked again for Hugo's, Gemma E4B wrote "Hola Hugo,"
+/// and no more, and that went on the card.
+pub fn is_better(again: &str, asked: &Asked, order: &str, to: &str) -> bool {
+    opens_with_a_subject(again) && address_left_out(again, asked, to).is_none() && why_again(again, asked, order, to).is_none_or(|why| why == ONE_THE_CHAT_HAS)
+}
+
+/// Why the engine is asked once more for a new email to `to`, if it has to be; `order` is what it was told to do.
+pub fn why_again(email: &str, asked: &Asked, order: &str, to: &str) -> Option<&'static str> {
+    if asked.before.is_some() {
+        None
+    } else if repeats_the_order(email, order) {
+        Some("the new email has the app's own order in it")
+    } else if !is_an_email(email) || is_a_blank_to_fill(email) {
+        // "What should I tell her?" is a fair answer.
+        (!email.trim_end().ends_with(['?', '？', '؟'])).then_some("no new email was written")
+    } else {
+        let theirs = addresses_in(asked.message).is_empty() && greets(email, to);
+        (repeats_the_last(email, asked) && !theirs).then_some(ONE_THE_CHAT_HAS)
+    }
+}
+
+/// The address a change was to put in the email, when it is still not there: asked to add that he can write to office@…,
+/// Gemma E2B wrote the same email again. One the email had before is on its way out,
+/// and that of the person it goes to (`to`) or greets is where it goes, not what it says.
+pub fn address_left_out(email: &str, asked: &Asked, to: &str) -> Option<String> {
+    let (_, old_body) = asked.before?;
+    let (old, new) = (addresses_in(old_body), addresses_in(email));
+    let goes_to = addresses_in(to);
+    addresses_in(asked.message).into_iter().find(|address| ![&old, &new, &goes_to].iter().any(|there| there.contains(address)) && !greets(email, address))
+}
+
+/// Whether a changed email, on a card to `to`, is now written to the person of the address `new`.
+pub fn is_now_theirs(body: &str, new: &str, to: &str) -> bool {
+    let greeting = body.lines().map(str::trim).find(|line| !line.is_empty()).filter(|line| has_few_words(line));
+    greeting.is_some_and(|line| who_is_named(line, new) == Named::All && who_is_named(line, to) == Named::Nobody) && !addresses_in(body).iter().any(|said| said == new)
+}
+
+/// Whether a text says the app's own order: asked to forward "the same thing", Gemma E4B took the order for that thing, and
+/// it stood on the card. Eight words in a row are nobody's by chance.
+pub fn repeats_the_order(text: &str, order: &str) -> bool {
+    const IN_A_ROW: usize = 8;
+    let text = format!(" {} ", normalize(text).split_whitespace().collect::<Vec<_>>().join(" "));
+    let order = normalize(order);
+    let order: Vec<&str> = order.split_whitespace().collect();
+    order.windows(IN_A_ROW).any(|words| text.contains(&format!(" {} ", words.join(" "))))
+}
+
+/// An email that says the order all the same goes on no card with it: a change is not made, and of a new one the lines that
+/// say it go.
+pub fn without_the_order(email: String, asked: &Asked, order: &str) -> String {
+    if !repeats_the_order(&email, order) {
+        return email;
+    }
+    match asked.before {
+        Some((subject, body)) => format!("Subject: {subject}\n\n{body}"),
+        None => email.lines().filter(|line| !repeats_the_order(line, order)).collect::<Vec<_>>().join("\n").trim_end().to_string(),
+    }
+}
+
+/// The email the chat has for `to` already, when the message only names them: Marta's and Hugo's were written in one answer,
+/// and asked for "now Hugo's", Gemma E2B wrote Marta's again. `answers` are the engine's, the newest first. `also_labelled`:
+/// one under "To Hugo:" will do as well, without a greeting, when the engine wrote nothing better.
+pub fn theirs_in_the_chat<'a>(mut answers: impl Iterator<Item = &'a str>, asked: &Asked, to: &str, also_labelled: bool) -> Option<String> {
+    let people = addresses_in(asked.said);
+    // Their own address, for "email me that", was never typed.
+    if asked.before.is_some() || addresses_in(to).len() != 1 || !addresses_in(asked.message).is_empty() || !people.iter().any(|address| address == to) {
+        return None;
+    }
+    let others: Vec<&String> = people.iter().filter(|address| *address != to).collect();
+    let theirs = |answer: &'a str| {
+        let whole = |email: &String| is_an_email(email) && !is_a_blank_to_fill(email);
+        let own = |email: &str| only_theirs(email, to, &others).filter(whole).or_else(|| under_their_name(email, to, &others).filter(|email| also_labelled && whole(email)));
+        emails(from_its_subject(answer)).into_iter().rev().find_map(own)
+    };
+    answers.find_map(theirs)
+}
+
+/// What stands under or after "To Hugo:", up to the next such label.
+fn under_their_name(email: &str, to: &str, others: &[&String]) -> Option<String> {
+    let (subject, body) = email.split_once('\n')?;
+    let labels = |line: &str, address: &str| line.split_once(':').is_some_and(|(label, _)| has_few_words(label) && who_is_named(label, address) == Named::All);
+    let lines: Vec<&str> = body.lines().collect();
+    let start = lines.iter().position(|line| labels(line, to) && !others.iter().any(|other| labels(line, other)))?;
+    let next = lines[start + 1..].iter().position(|line| others.iter().any(|other| labels(line, other)));
+    let end = next.map_or(lines.len(), |next| start + 1 + next);
+    let text = [&[lines[start].split_once(':')?.1], &lines[start + 1..end]].concat().join("\n");
+    Some(format!("{subject}\n\n{}", text.trim()))
+}
+
+/// The part of an answer that is for `to`, from their greeting to that of one of the others: Gemma E4B wrote "Hi Nadia," and
+/// "Hi Felix," under one subject. None when nobody is greeted alone.
+fn only_theirs(email: &str, to: &str, others: &[&String]) -> Option<String> {
+    let (subject, body) = email.split_once('\n')?;
+    let greets = |line: &&str| has_few_words(line) && line.trim_end().ends_with([',', '!', '，']);
+    let names = |line: &str, address: &str| who_is_named(line, address) == Named::All;
+    let to_another = |line: &str| others.iter().any(|other| names(line, other));
+    let lines: Vec<&str> = body.lines().collect();
+    let start = lines.iter().position(|line| greets(line) && names(line, to))?;
+    if to_another(lines[start]) {
+        return None;
+    }
+    // The other email begins at its greeting, or above it at "For ivan@…:" or a subject line of its own.
+    let label = subject_line(subject).map(|(label, _)| label.to_lowercase());
+    let a_subject = |line: &&str| subject_line(line).is_some_and(|(other, _)| label.as_ref() == Some(&other.to_lowercase()));
+    let begins = |line: &&str| {
+        a_subject(line) || (greets(line) && to_another(line)) || line.split_once(':').is_some_and(|(label, _)| has_few_words(label) && to_another(label))
+    };
+    let next = lines[start + 1..].iter().position(|line| begins(line));
+    let own = &lines[start..next.map_or(lines.len(), |next| start + 1 + next)];
+    // "Felix, when do you land?" in the middle of hers: the two are not to be told apart, and the engine writes it.
+    if own.iter().any(|line| line.split_once(',').is_some_and(|(name, _)| name.split_whitespace().count() == 1 && to_another(name))) {
+        return None;
+    }
+    let subject = lines[..start].iter().copied().rfind(a_subject).unwrap_or(subject);
+    Some(format!("{subject}\n\n{}", without_a_last_mark(&own.join("\n"))))
+}
+
+/// The text without a line of nothing but Markdown's marks at its end: "*" stood under the goodbye.
+fn without_a_last_mark(text: &str) -> &str {
+    let mut text = text.trim_end();
+    while let Some((above, _)) = text.rsplit_once('\n').filter(|(_, last)| last.trim().chars().all(|c| matches!(c, '*' | '_' | '-' | '=' | '#' | ' '))) {
+        text = above.trim_end();
+    }
+    text
+}
+
+/// Whether an email greets everybody it goes to by name. One the chat has already, "Hola Hugo," and all, is Hugo's: written
+/// next to Marta's when both were asked for, and "now Hugo's", with no address, asks for just that.
+fn greets(email: &str, to: &str) -> bool {
+    let greeting = email.lines().skip(1).map(str::trim).find(|line| !line.is_empty()).filter(|line| has_few_words(line));
+    greeting.is_some_and(|line| who_is_named(line, to) == Named::All)
+}
+
+/// Whether an email is not written out: a greeting and no more, "[Previous Subject]" for its subject, or one "[Content of
+/// the email the user asked for]" with little around it.
+fn is_a_blank_to_fill(email: &str) -> bool {
+    let (first, body) = email.split_once('\n').unwrap_or((email, ""));
+    // "Hola Hugo,", also with "Saludos," and a name under it.
+    let lines: Vec<&str> = body.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let no_text = |lines: &[&str]| !lines.is_empty() && lines.iter().all(|line| line.ends_with(',') && has_few_words(line));
+    let only_a_greeting = no_text(&lines) || lines.split_last().is_some_and(|(name, above)| above.len() >= 2 && no_text(above) && name.split_whitespace().count() <= 3);
+    if only_a_greeting || subject_line(first).is_some_and(|(_, subject)| subject.starts_with('[') && subject.ends_with(']')) {
+        return true;
+    }
+    let Some((before, rest)) = body.split_once('[') else { return false };
+    let Some((blank, after)) = rest.split_once(']') else { return false };
+    let words = |text: &str| text.split_whitespace().count();
+    words(blank) >= 4 && words(before) + words(after) <= 6
 }
 
 /// The emails in an answer, each from its subject line on.
@@ -74,19 +310,13 @@ fn emails(text: &str) -> Vec<&str> {
 /// for a change to the card).
 pub fn more_than_one(answer: &str, body: &str, to: &str, message: &str) -> bool {
     let lines: Vec<&str> = body.lines().map(str::trim).collect();
-    let few_words = |line: &str| (1..=5).contains(&line.split_whitespace().count()) && line.chars().count() <= 60;
-    // "P.S.", "P. D.", "PS:"
-    let a_postscript = |line: &str| {
-        let line = line.replace(['.', ' '], "");
-        let after = line.strip_prefix("PS").or_else(|| line.strip_prefix("PD"));
-        after.is_some_and(|after| !after.starts_with(char::is_lowercase))
-    };
+    let few_words = has_few_words;
     // Something is said after this line, not only a name, a telephone number or a postscript.
     let text_follows = |at: usize| {
         lines[at + 1..].iter().any(|line| {
             let line = line.trim_end_matches(['*', '"', '”', '»', ')']);
             let long = line.split_whitespace().count() >= 3 || (!line.is_ascii() && line.chars().count() >= 8);
-            long && line.ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '؟']) && !a_postscript(line)
+            long && line.ends_with(['.', '!', '?', '…', '。', '！', '？', '।', '؟']) && !is_a_postscript(line)
         })
     };
     let label = |line: &str| subject_line(line).map(|(label, _)| label.to_lowercase());
@@ -136,6 +366,26 @@ pub fn more_than_one(answer: &str, body: &str, to: &str, message: &str) -> bool 
 #[tauri::command]
 pub fn more_than_one_email(answer: String, body: String, to: String, message: String) -> bool {
     more_than_one(&answer, &body, &to, &message)
+}
+
+/// The text of a card that goes to somebody else from now on: its greeting no longer names the one it went to. "Hola Pablo,"
+/// stood on the card moved to Clara. The new name is not guessed from the address ("office@…"): "Hola,". "Dear," is no
+/// greeting without a name, and goes.
+#[tauri::command]
+pub fn email_for_another(body: String, to: String) -> String {
+    let start = body.len() - body.trim_start().len();
+    let end = body[start..].find('\n').map_or(body.len(), |line| start + line);
+    let greeting = &body[start..end];
+    let names: Vec<String> = addresses_in(&to).iter().filter_map(|address| first_name(address)).collect();
+    let words: Vec<&str> = greeting.split_whitespace().collect();
+    let named = |word: &&str| normalize(word).split_whitespace().any(|part| names.iter().any(|name| name == part));
+    let Some(at) = words.iter().position(named).filter(|_| words.len() <= 5) else { return body };
+    const STAND_ALONE: &[&str] = &["hi", "hello", "hey", "hola", "ei", "bones", "buenas", "bonjour", "salut", "coucou", "hallo", "moin", "servus", "ciao", "salve", "ola", "hoi", "hej", "czesc"];
+    if at == 0 || (at == 1 && !STAND_ALONE.contains(&normalize(words[0]).trim())) {
+        return body[end..].trim_start().to_string();
+    }
+    let mark = greeting.trim_end().chars().next_back().filter(|c| !c.is_alphanumeric()).map(String::from).unwrap_or_default();
+    format!("{}{mark}{}", words[..at].join(" ").trim_end_matches([',', ':']), &body[end..])
 }
 
 #[derive(PartialEq)]
@@ -194,7 +444,7 @@ fn without_earlier_emails<'a>(text: &'a str, asked: &Asked) -> &'a str {
 
 /// Whether a new email is one the chat has already: asked for one to thank Ruth, Gemma E2B wrote the one before, to Sam,
 /// again word for word. "The same to Ruth" asks for just that, so it is only a reason to ask once more.
-pub fn repeats_the_last(email: &str, asked: &Asked) -> bool {
+fn repeats_the_last(email: &str, asked: &Asked) -> bool {
     asked.before.is_none() && email.lines().next().and_then(subject_line).is_some() && stands_in_the_chat(email, asked)
 }
 
@@ -262,7 +512,17 @@ fn without_made_up_name(body: &str, asked: &Asked) -> String {
     // So is this one: "Your name" is a blank to fill in.
     let a_blank = written.len() <= 3 && normalize(name).split_whitespace().any(|word| ["name", "nombre", "nom", "nome", "naam", "navn", "namn", "имя"].contains(&word));
     let goodbye = above.iter().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim());
-    let under_a_goodbye = goodbye.is_some_and(|line| line.ends_with([',', '，', '،']) && line.split_whitespace().count() <= 5);
+    let with_a_comma = goodbye.is_some_and(|line| line.ends_with([',', '，', '،']) && line.split_whitespace().count() <= 5);
+    // German has none: "Mit freundlichen Grüßen\nMax Mustermann", two lines of their own under a sentence that is finished.
+    let without_one = match above {
+        [.., text, blank, line] => blank.trim().is_empty() && text.trim_end().ends_with(['.', '!', '?']) && has_few_words(line) && line.trim_end().ends_with(char::is_alphabetic),
+        _ => false,
+    };
+    let under_a_goodbye = with_a_comma || without_one;
+    // The app signs nobody's email, also where a goodbye has no comma: "Viele Grüße\nGreenCube".
+    if normalize(name).trim() == "greencube" && !normalize(asked.said).contains("greencube") && goodbye.is_some_and(has_few_words) {
+        return above.join("\n").trim_end().to_string();
+    }
     // Without accents: people leave them out of their own name, and the engine puts them back.
     let own_words = |text: &str| -> Vec<String> {
         // Whole and in its parts: a name with a mark inside is also typed in one piece.
@@ -288,7 +548,7 @@ fn without_made_up_name(body: &str, asked: &Asked) -> String {
 }
 
 /// The name an address begins with: "ana" of "ana.perez@example.com".
-fn first_name(address: &str) -> Option<String> {
+pub(crate) fn first_name(address: &str) -> Option<String> {
     normalize(address.split('@').next()?).split_whitespace().next().filter(|name| name.chars().count() >= 2).map(str::to_string)
 }
 
@@ -423,6 +683,165 @@ mod tests {
 
     fn new(email: &str) -> String {
         ready(email, &Asked { message: "", said: "", given: "", before: None, own_name: None })
+    }
+
+    #[test]
+    fn a_card_moved_to_another_greets_nobody_by_name() {
+        let moved = |body: &str, to: &str| email_for_another(body.to_string(), to.to_string());
+        assert_eq!(moved("Hola Pablo,\n\nLa llave está en el buzón.", "pablo@example.org"), "Hola,\n\nLa llave está en el buzón.");
+        assert_eq!(moved("Dear Pablo Ruiz:\n\nThe key is there.", "pablo.ruiz@example.org"), "The key is there.");
+        assert_eq!(moved("Hi Sara and Tom,\nDinner is at 9.", "sara@example.org, tom@example.org"), "Hi,\nDinner is at 9.");
+        assert_eq!(moved("Pablo,\n\nThe key is there.", "pablo@example.org"), "The key is there.");
+        assert_eq!(moved("Estimado Pablo,\n\nLa llave está ahí.", "pablo@example.org"), "La llave está ahí.");
+        assert_eq!(moved("Bon dia Pablo,\n\nLa clau és allà.", "pablo@example.org"), "Bon dia,\n\nLa clau és allà.");
+        for as_it_is in ["Hi,\n\nPablo has the key.", "Pablo knows where the key is, so please ask him.", "Hola Marta,\n\nHola.", ""] {
+            assert_eq!(moved(as_it_is, "pablo@example.org"), as_it_is);
+        }
+    }
+
+    #[test]
+    fn what_is_said_to_the_person_is_not_the_email() {
+        let email = "Subject: Piano lesson\n\nHola,\n\nLa clase es a las 6.";
+        assert_eq!(new(&format!("The file only names Rosa.\n\nAssuming you want the same for her:\n\n{email}")), email);
+        assert_eq!(new(&format!("Note: I took the same text.\n\n{email}")), format!("Note: I took the same text.\n\n{email}"));
+        assert!(is_an_email(&format!("Here it is.\n\n{email}")));
+        // The text's own headings are no subject.
+        let with_heading = "Subject: Trip\n\nWe meet early.\n\nPlace: the station\n\nSee you.";
+        assert_eq!(new(&format!("Here it is.\n\n{with_heading}")), with_heading);
+        for none in ["I cannot send emails.", "One thing first.\n\nWho is Rosa?", ""] {
+            assert_eq!(new(none), none);
+            assert!(!is_an_email(none));
+        }
+    }
+
+    #[test]
+    fn an_address_to_be_added_is_missed() {
+        let left_out = |message: &str, old: &str, new: &str| address_left_out(new, &Asked { message, said: "", given: "", before: Some(("Keys", old)), own_name: None }, "ben@example.org");
+        let add = "say he can write to desk@example.org";
+        assert_eq!(left_out(add, "The keys are here.", "Subject: Keys\n\nThe keys are here.").as_deref(), Some("desk@example.org"));
+        assert_eq!(left_out(add, "The keys are here.", "Subject: Keys\n\nThe keys are here. Write to desk@example.org."), None);
+        assert_eq!(left_out("take desk@example.org out", "Write to desk@example.org.", "Subject: Keys\n\nWrite."), None);
+        assert_eq!(left_out("not him, eva@example.org, and shorter", "The keys are here.", "Subject: Keys\n\nHi Eva,\n\nKeys here."), None, "it is hers now");
+        assert_eq!(left_out("not leo@example.org, ben@example.org", "Hi Leo at leo@example.org", "Subject: Keys\n\nKeys here."), None, "it goes there");
+        assert_eq!(left_out("shorter", "The keys are here.", "Subject: Keys\n\nKeys here."), None);
+    }
+
+    #[test]
+    fn an_answer_that_is_no_email_is_asked_for_once_more() {
+        let order = "Write the email they want, in the words they use. Put a short subject on the first line and nothing else.";
+        let why = |email: &str, before| why_again(email, &Asked { message: "the same to Rosa", said: "", given: "", before, own_name: None }, order, "rosa@example.org");
+        let copied = "Subject: Forwarded\n\nWrite the email they want, in the words they use. Put a short subject on the first line.";
+        assert!(why(copied, None).is_some_and(|why| why.contains("order")));
+        assert!(why("I cannot send emails.", None).is_some());
+        assert!(why("Subject: Permit\n\n[Content of the email the user asked for]\n\nThanks,", None).is_some());
+        let left = |before| without_the_order(copied.to_string(), &Asked { message: "", said: "", given: "", before, own_name: None }, order);
+        assert_eq!(left(None), "Subject: Forwarded");
+        assert_eq!(left(Some(("Permit", "It is here."))), "Subject: Permit\n\nIt is here.");
+        assert_eq!(why("What should I tell her?", None), None);
+        assert_eq!(why("Subject: Permit\n\nHi Rosa,\n\nThe permit is here. Put a short subject on yours too.", None), None);
+        assert_eq!(why("Subject: Permit\n\nThe permit for [street and number, please] is here, and you can come for it on Monday.", None), None);
+        assert_eq!(why("I cannot send emails.", Some(("Permit", "Hi."))), None, "the card there keeps its text");
+        for no_text in ["Hi Rosa,", "Hi Rosa,\n\n\nBest regards,", "Hi Rosa,\n\nBest regards,\nTom Reed"] {
+            assert!(why(&format!("Subject: Permit\n\n{no_text}"), None).is_some());
+        }
+        assert_eq!(why("Subject: Permit\n\nHi,\n\nIt came.\n\nBest,", None), None);
+        assert!(why("Subject: [Earlier subject]\n\nHi Rosa,\n\nThe permit is here.", None).is_some());
+    }
+
+    #[test]
+    fn an_email_the_chat_has_for_them_is_theirs() {
+        let chat = "Subject: Class\n\nHi Rosa,\n\nThe class is off on Monday.\n\nSubject: Chairs\n\nHi Hugo,\n\nCan you bring the six chairs?";
+        let asked = Asked { message: "and now his", said: "", given: chat, before: None, own_name: None };
+        let his = "Subject: Chairs\n\nHi Hugo,\n\nCan you bring the six chairs?";
+        assert_eq!(why_again(his, &asked, "", "hugo@example.org"), None);
+        assert_eq!(why_again(his, &asked, "", "rosa@example.org"), Some(ONE_THE_CHAT_HAS));
+        let another = Asked { message: "one more to hugo@example.org, thank him", ..asked };
+        assert_eq!(why_again(his, &another, "", "hugo@example.org"), Some(ONE_THE_CHAT_HAS));
+        assert!(is_better(his, &asked, "", "rosa@example.org") && !is_better("Subject: Chairs\n\nHi Hugo,", &asked, "", "hugo@example.org"));
+    }
+
+    #[test]
+    fn somebody_the_chat_wrote_to_before_is_not_greeted() {
+        let written = |message: &str, greeting: &str| {
+            let said = format!("{message}\ntell gus@example.org the hall is shut");
+            let email = format!("Subject: Hall\n\n{greeting}\n\nThe hall is shut, Gus has the key.");
+            ready(&email, &Asked { message, said: &said, given: "Gus Rosa", before: None, own_name: None }).lines().nth(2).unwrap_or_default().to_string()
+        };
+        assert_eq!(written("the same to rosa@example.org", "Hi Gus,"), "Hi,");
+        assert_eq!(written("the same to rosa@example.org", "Hi Rosa,"), "Hi Rosa,");
+        assert_eq!(written("one to office@example.org for gus", "Hi Gus,"), "Hi Gus,");
+        assert_eq!(written("another to gus@example.org", "Hi Gus,"), "Hi Gus,");
+        assert_eq!(written("now that one", "Hi Gus,"), "Hi Gus,");
+        let signed = |own_name| {
+            let asked = Asked { message: "to rosa@example.org instead, shorter", said: "tell gus@example.org the hall is shut", given: "Gus", before: None, own_name };
+            ready("Subject: Hall\n\nHi,\n\nIt is shut.\n\nGus", &asked)
+        };
+        assert_eq!(signed(None), "Subject: Hall\n\nHi,\n\nIt is shut.");
+        assert!(signed(Some("Gus Hall")).ends_with("Gus"), "the person has the same name");
+    }
+
+    #[test]
+    fn an_email_written_next_to_another_is_found_again() {
+        let both = "Subject: Class\n\nHi Rosa,\n\nThe class is off.\n\nSubject: Chairs\n\nHi Hugo,\n\nCan you bring the chairs?";
+        let said = "one to rosa@example.org, the class is off, and one to hugo@example.org about the chairs";
+        let found_in = |answers: &[&str], message: &str, to: &str| theirs_in_the_chat(answers.iter().rev().copied(), &Asked { message, said, given: "", before: None, own_name: None }, to, false);
+        let found = |message: &str, to: &str| found_in(&["Of course.", both, "Subject: Class\n\nHi Rosa,\n\nThe class is off."], message, to);
+        assert_eq!(found("and now his", "hugo@example.org").as_deref(), Some("Subject: Chairs\n\nHi Hugo,\n\nCan you bring the chairs?"));
+        assert_eq!(found("and now hers", "rosa@example.org").as_deref(), Some("Subject: Class\n\nHi Rosa,\n\nThe class is off."));
+        assert_eq!(found("one for hugo@example.org, thank him", "hugo@example.org"), None, "a new one");
+        assert_eq!(found("and now the third", "leo@example.org"), None);
+        let one_subject = "Subject: Class and chairs\n\nHi Rosa,\nThe class is off.\n\nHi Hugo,\nCan you bring the chairs?";
+        assert_eq!(found_in(&[one_subject], "only hers", "rosa@example.org").as_deref(), Some("Subject: Class and chairs\n\nHi Rosa,\nThe class is off."));
+        assert_eq!(found_in(&[one_subject], "now his", "hugo@example.org").as_deref(), Some("Subject: Class and chairs\n\nHi Hugo,\nCan you bring the chairs?"));
+        assert_eq!(found_in(&["Subject: Class\n\nHi Rosa and Hugo,\n\nThe class is off."], "now his", "hugo@example.org"), None, "one for both");
+        let for_him = "Subject: Class\n\nHi Rosa,\n\nThe class is off.\n\nBest,\n\nFor hugo@example.org:\n\nSubject: Chairs\n\nHi Hugo,\n\nCan you bring the chairs?\n\n*";
+        assert_eq!(found_in(&[for_him], "only hers", "rosa@example.org").as_deref(), Some("Subject: Class\n\nHi Rosa,\n\nThe class is off.\n\nBest,"));
+        assert_eq!(found_in(&[for_him], "now his", "hugo@example.org").as_deref(), Some("Subject: Chairs\n\nHi Hugo,\n\nCan you bring the chairs?"));
+        let close = "Subject: Class\nHi Rosa,\n\nThe class is off.\n\nSubject: Chairs\nHi Hugo,\n\nCan you bring the chairs?";
+        assert_eq!(found_in(&[close], "only hers", "rosa@example.org").as_deref(), Some("Subject: Class\n\nHi Rosa,\n\nThe class is off."));
+        assert_eq!(found_in(&[close], "now his", "hugo@example.org").as_deref(), Some("Subject: Chairs\n\nHi Hugo,\n\nCan you bring the chairs?"));
+        assert_eq!(found_in(&["Subject: Class\n\nHi Rosa,\n\nThe class is off.\n\nHugo, can you bring the chairs?"], "only hers", "rosa@example.org"), None, "not to be told apart");
+        let labelled = "Subject: Class and chairs\n\nTo Rosa: The class is off.\n\nTo Hugo:\nCan you bring the chairs?";
+        assert_eq!(found_in(&[labelled], "now his", "hugo@example.org"), None, "the engine may write it better");
+        let under = |to: &str| theirs_in_the_chat([labelled].into_iter(), &Asked { message: "that one", said, given: "", before: None, own_name: None }, to, true);
+        assert_eq!(under("rosa@example.org").as_deref(), Some("Subject: Class and chairs\n\nThe class is off."));
+        assert_eq!(under("hugo@example.org").as_deref(), Some("Subject: Class and chairs\n\nCan you bring the chairs?"));
+        assert_eq!(found_in(&["Subject: Class\n\nHi Leo,\n\nThe class is off."], "email me that", "leo@example.org"), None, "their own address");
+    }
+
+    #[test]
+    fn a_remark_to_the_person_is_not_sent() {
+        let email = "Subject: Boat\n\nDear Irene,\n\nThe boat leaves at 6.\n\nBest regards,";
+        assert_eq!(new(&format!("{email}\n\n(Note: I do not know your name, so there is none under it.)")), email);
+        for remark in ["*(Note: this was written from what you asked for before, so check it.)*", "*Note: This email is based on the previous request, so check it.*", "Note: This email is based on the previous request, so check it."] {
+            assert_eq!(new(&format!("{email}\n\n{remark}")), email);
+        }
+        let theirs = format!("{email}\n\n*Note: bring a coat, it will be cold out there at night.*");
+        assert_eq!(ready(&theirs, &Asked { message: "add a note: bring a coat", said: "", given: "", before: None, own_name: None }), theirs);
+        let in_the_text = "Subject: Boat\n\nDear Irene,\n\nThe boat leaves at 6.\n\nNote: the last one back is at nine, so do not be late.";
+        assert_eq!(new(in_the_text), in_the_text);
+        for kept in ["(PS: bring a coat, it will be cold out there at night.)", "(Phone: ask at the desk)", "(It leaves at 7 if the wind is as strong as it was last week.)"] {
+            let whole = format!("{email}\n\n{kept}");
+            assert_eq!(new(&whole), whole);
+        }
+        // The email's only text is no remark, whatever word it opens with.
+        for opens in ["Reminder: the choir meets on Friday at seven in the old hall.", "Actualización: el ensayo del viernes pasa a las siete en la sala vieja."] {
+            for greeting in ["Hi Ana,", "Hola Ana:", "¡Hola Ana!", "Hi Ana,\n\nHope you are well,"] {
+                let email = format!("Subject: Choir\n\n{greeting}\n\n{opens}");
+                assert_eq!(new(&email), email);
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_change_adds_stands_above_the_goodbye() {
+        let old = "Hi Dan,\n\nThe van is free on Sunday.\n\nBest,";
+        let changed = |body: &str| ready(&format!("Subject: Van\n\n{body}"), &Asked { message: "", said: "", given: "", before: Some(("Van", old)), own_name: None });
+        assert_eq!(changed(&format!("{old}\n\nYou can also write to desk@example.org.")), "Subject: Van\n\nHi Dan,\n\nThe van is free on Sunday.\n\nYou can also write to desk@example.org.\n\nBest,");
+        for as_it_is in ["P.S. The keys are in it.", "Subject: Keys\n\nHi Bo,"] {
+            let body = format!("{old}\n\n{as_it_is}");
+            assert_eq!(changed(&body), format!("Subject: Van\n\n{body}"));
+        }
     }
 
     #[test]
@@ -585,6 +1004,36 @@ mod tests {
         assert!(ready("Topic: Tent\n\nHi Mia,\n\nIt is dry.\n\nCheers,\nKim", &said_before).ends_with("Kim"), "said earlier in the chat");
         assert!(signed("Olga", "and one to mia@example.com", None), "known to the engine");
         assert!(signed("The assistant cook", "to mia@example.com, i am the assistant cook", None), "their job");
+    }
+
+    #[test]
+    fn the_app_signs_no_email() {
+        let email = "Betreff: Samstag\n\nHallo Eva,\nkommst du am Samstag?\nViele Grüße";
+        let signed = format!("{email}\nGreenCube");
+        assert_eq!(new(&signed), email);
+        let about_it = Asked { message: "tell eva@example.org i use GreenCube, sign it GreenCube", said: "tell eva@example.org i use GreenCube, sign it GreenCube", given: "", before: None, own_name: None };
+        assert_eq!(ready(&signed, &about_it), signed, "asked for");
+    }
+
+    #[test]
+    fn a_goodbye_without_a_comma_is_one_too() {
+        let email = "Betreff: Miete\n\nGuten Tag Herr Roth,\n\ndie Miete ist noch offen.\n\nMit freundlichen Grüßen";
+        let signed = format!("{email}\nErika Beispiel");
+        assert_eq!(new(&signed), email);
+        let typed = "schreib ihm wegen der miete, ich bin erika";
+        assert_eq!(ready(&signed, &Asked { message: typed, said: typed, given: "", before: None, own_name: None }), signed, "she said so");
+        for kept in ["Subject: Picnic\n\nHi Bo,\n\nPlease bring:\n\nTwo chairs\nOlives", "Subject: Picnic\n\nHi Bo,\n\nIt is on.\n\nSee you there.\nOlives", "Subject: Picnic\n\nHi Bo,\n\nIt is on.\n\nThe old park\nis closed"] {
+            assert_eq!(new(kept), kept);
+        }
+    }
+
+    #[test]
+    fn a_name_made_up_in_the_chat_signs_nothing() {
+        let email = "Subject: Rent\n\nHi Lola,\n\nThe rent is paid.\n\nBest,\nCarlos";
+        let given = format!("user: one to lola@example.org, the rent is paid\nassistant: {email}");
+        let asked = Asked { message: "only hers", said: "one to lola@example.org, the rent is paid\nonly hers", given: &given, before: None, own_name: None };
+        assert_eq!(ready(email, &Asked { given: "", ..asked }), "Subject: Rent\n\nHi Lola,\n\nThe rent is paid.\n\nBest,");
+        assert!(ready(email, &Asked { given: "", own_name: Some("Carlos Roe"), ..asked }).ends_with("Carlos"), "their own");
     }
 
     #[test]

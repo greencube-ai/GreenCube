@@ -2379,7 +2379,16 @@ pub(crate) fn forced_card_for(
     if broken_table {
         log::info!("[card] the table's rows do not fit its columns: written again");
     }
-    let short_table = short_table || broken_table;
+    // A table without the figures the message gives for its rows.
+    let figures_missing = |tables: &[serde_json::Value]| match tables {
+        [table] => crate::typed_figures::missing(user_message, table).filter(|missing| crate::typed_figures::too_many(*missing, table)),
+        _ => None,
+    };
+    let lost_figures = figures_missing(&tables).filter(|_| !broken_table && !changes_a_table);
+    if let Some(missing) = lost_figures {
+        log::info!("[table] {missing} of the figures typed for it are not in it: written again");
+    }
+    let short_table = short_table || broken_table || lost_figures.is_some();
     // Slides too, where this computer is given decks at all: E2B answered all five deck requests with an outline in
     // text.
     let kind = direct_artifact_request(user_message)
@@ -2443,7 +2452,7 @@ pub(crate) fn forced_card_for(
         });
         // A one-slide "deck" is a title card, not a presentation.
         let deck_holds = kind != "slides" || card["slides"].as_array().is_some_and(|slides| slides.len() >= 4);
-        if questions_hold && deck_holds && !broken_table && (asked.is_none() || items == asked) {
+        if questions_hold && deck_holds && !broken_table && lost_figures.is_none() && (asked.is_none() || items == asked) {
             // Cut off part-way: what was whole is shown, closed.
             return closed.as_ref().map(|closed| {
                 log::info!("[card] kept the {} whole items of a card cut off part-way", items.unwrap_or(0));
@@ -2459,6 +2468,17 @@ pub(crate) fn forced_card_for(
             return Some(card);
         }
         let new = tables_written(&card);
+        // Written again for its figures: better when it holds more of them and no row is gone. What stood under the first
+        // one was about a table without them ("prices vary").
+        if let Some(before) = lost_figures {
+            let after = new.first().and_then(|table| crate::typed_figures::missing(user_message, table));
+            if after.is_none_or(|after| after >= before) || table_rows_written(&card) < table_rows_written(reply) {
+                log::info!("[table] the one written again has no more of the figures: the first one stays");
+                return None;
+            }
+            log::info!("[table] written again with the figures typed for it");
+            return Some(crate::chat_table::with_a_new_table(reply, &with_tables_in_the_chat(&card, true).unwrap_or(card)));
+        }
         let kept = |old: &serde_json::Value| new.first().is_some_and(|new| crate::table_card::goes_on_from(old, new));
         let good_one_lost = matches!(tables.as_slice(), [old] if crate::table_card::holds(old) && !kept(old));
         if !tables.is_empty() && (good_one_lost || table_rows_written(&card) <= table_rows_written(reply)) {
@@ -5763,10 +5783,12 @@ fn new_email_goes_to(state: &State<AppState>, prompt: &str) -> Option<Vec<String
 /// What this turn's engine is told about email (see `new_email`); None on any other turn.
 static ABOUT_EMAIL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 
-fn tell_about_email(state: &State<AppState>, prompt: &str, mail_turn: bool) {
+/// Whether the engine is told to write an email whose address is still to come.
+fn tell_about_email(state: &State<AppState>, prompt: &str, mail_turn: bool) -> bool {
+    let writes_one = !mail_turn && crate::new_email::to_somebody_else(prompt);
     let note = if mail_turn {
         None
-    } else if crate::new_email::to_somebody_else(prompt) {
+    } else if writes_one {
         Some(crate::new_email::WRITE_IT_AND_ASK.to_string())
     } else if crate::new_email::is_about_email(prompt) {
         state.db.lock().ok().map(|db| crate::new_email::what_it_can_do(address_mail_is_sent_from(&db).as_deref(), connected_mail_address(&db).is_some()))
@@ -5779,6 +5801,7 @@ fn tell_about_email(state: &State<AppState>, prompt: &str, mail_turn: bool) {
     if let Ok(mut slot) = ABOUT_EMAIL.write() {
         *slot = note;
     }
+    writes_one
 }
 
 /// "Send an email to ana@example.com saying...": the addresses the person typed go to the
@@ -5793,11 +5816,13 @@ fn mail_new_attached(state: &State<AppState>, app: &AppHandle, to: &[String]) ->
     Some(new_email_file(to, to_themselves))
 }
 
+const WRITE_A_NEW_EMAIL: &str = "Write the email the person asked for, in the language they wrote in. First line: \"Subject:\" and a short subject. Then only the email itself, ready to send, with nothing said to the person before or after it. Sign it with the person's name if you know it; never write a placeholder such as [Your Name].";
+
 /// What the engine is given to write a new email with. One to themselves is a note: it began "Dear [Recipient Name]".
 fn new_email_file(to: &[String], to_themselves: bool) -> String {
     let note = if to_themselves { " (their own address: a note to themselves, with no greeting and no signature)" } else { "" };
     format!(
-        "<file name=\"{}\">\nTo: {}{note}\nWrite the email the person asked for, in the language they wrote in. First line: \"Subject:\" and a short subject. Then only the email itself, ready to send, with nothing said to the person before or after it. Sign it with the person's name if you know it; never write a placeholder such as [Your Name].\n</file>",
+        "<file name=\"{}\">\nTo: {}{note}\n{WRITE_A_NEW_EMAIL}\n</file>",
         crate::new_email::ORDER,
         to.join(", ")
     )
@@ -5810,6 +5835,8 @@ fn is_an_email_order(block: &str) -> bool {
 /// Where the forwarded email begins on a card, under the person's note.
 const FORWARDED: &str = "---------- Forwarded message ----------";
 
+const CHANGE_THE_EMAIL: &str = "Write it again whole with the change the person asks for and nothing else changed, in the same language unless they ask for another. First line: \"Subject:\" and the subject. Then only the email itself, with nothing said to the person before or after it.";
+
 /// The app's words in the order to change an email, by which that turn is known.
 const CHANGED_EMAIL: &str = "This email is not sent yet.";
 
@@ -5819,7 +5846,7 @@ fn changed_email_file(card: &serde_json::Value) -> Option<String> {
     let text = |key: &str| card[key].as_str().unwrap_or_default();
     (text("kind") == "mail").then(|| {
         format!(
-            "<file name=\"{}\">\nTo: {}\nSubject: {}\n\n{}\n\n{CHANGED_EMAIL} Write it again whole with the change the person asks for and nothing else changed, in the same language unless they ask for another. First line: \"Subject:\" and the subject. Then only the email itself, with nothing said to the person before or after it.\n</file>",
+            "<file name=\"{}\">\nTo: {}\nSubject: {}\n\n{}\n\n{CHANGED_EMAIL} {CHANGE_THE_EMAIL}\n</file>",
             crate::new_email::ORDER,
             text("to"),
             text("subject"),
@@ -5876,8 +5903,8 @@ fn plain_email_text(reply: &str) -> String {
                 None => line,
             }
         })
-        // "[Your Name]" alone on a line would go out as it is.
-        .filter(|line| !(line.starts_with('[') && line.ends_with(']') && line.chars().count() <= 32 && !line[1..].contains('[')))
+        // "[Your Name]" alone on a line would go out as it is, and so would "[The name is not given, so I leave it out.]".
+        .filter(|line| !(line.starts_with('[') && line.ends_with(']') && (line.chars().count() <= 32 || line.ends_with(".]")) && !line[1..].contains('[')))
         .collect();
     lines.join("\n").trim().to_string()
 }
@@ -5885,10 +5912,15 @@ fn plain_email_text(reply: &str) -> String {
 /// The email or WhatsApp card waiting in this chat that the message changes ("más corta", "añade al final que...", "no
 /// menciones lo del gato"): said as a change, with a card not yet sent.
 fn card_being_edited(state: &State<AppState>, conversation_id: Option<&str>, stored: usize, prompt: &str) -> Option<serde_json::Value> {
+    let said = prompt.rsplit("</file>").next().unwrap_or(prompt);
+    waiting_card(state, conversation_id, stored).filter(|_| crate::card_reply::to_the_card(said) == crate::card_reply::Reply::Change)
+}
+
+/// The last card of this chat, while it waits to be sent and is still talked about.
+fn waiting_card(state: &State<AppState>, conversation_id: Option<&str>, stored: usize) -> Option<serde_json::Value> {
     let (_, position, content) = state.db.lock().ok()?.list_chat_cards(conversation_id?).ok()?.pop()?;
     let card: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let waiting = card["status"] == "draft" && card_still_talked_about(position, stored);
-    (waiting && crate::card_reply::to_the_card(prompt.rsplit("</file>").next().unwrap_or(prompt)) == crate::card_reply::Reply::Change).then_some(card)
+    (card["status"] == "draft" && card_still_talked_about(position, stored)).then_some(card)
 }
 
 /// A card is changed only from right under it, or one exchange later: with a deck made since, "add a slide about Rome" is
@@ -14374,6 +14406,8 @@ fn build_chat_system_block(
     // A name the person gave in this chat ("my name is Carla"): the saved one
     // is left out, so the chat's own answer is the only one.
     name_given_in_chat: bool,
+    // The prices of this turn are the person's own (`prices_are_theirs`).
+    prices_given: bool,
 ) -> ChatSystemBlock {
     // Blocks that depend on what was JUST typed are collected separately and
     // placed at the very end of the prompt instead of in the middle of it.
@@ -14813,17 +14847,35 @@ The person asked to be called {called}: call them that.")),
 
     // Local engines only: a cloud turn has its own identity addendum.
     if local_model_path.is_some() {
-        per_turn.push_str(online_state_line(online_switch_shown_on()));
+        per_turn.push_str(online_state_line(online_switch_shown_on(), prices_given));
     }
 
     ChatSystemBlock { system, personal, per_turn }
 }
 
+/// The prices this turn is about are the ones the person typed, now or for the table above, not ones to look up.
+fn prices_are_theirs(prompt: &str, history: &[db::StoredMessage]) -> bool {
+    if asks_about_live_now(prompt) || asks_for_the_newest(prompt) {
+        return false;
+    }
+    let table_above = || history.iter().rev().find(|m| m.role == "assistant").is_some_and(|m| !crate::chat_table::tables(&m.content).is_empty());
+    crate::typed_figures::gives_prices(prompt)
+        || (short_and_not_about_code(prompt) && table_above() && history.iter().rev().filter(|m| m.role == "user").take(4).any(|m| crate::typed_figures::gives_prices(&m.content)))
+}
+
 /// What the model is told about the Online switch, every turn, at the end of the
 /// prompt. At the end because the switch can change mid-chat, and anything that
 /// changes must not sit in front of the text the model can skip re-reading.
-fn online_state_line(online: bool) -> &'static str {
-    if online {
+fn online_state_line(online: bool, prices_given: bool) -> &'static str {
+    if prices_given {
+        // Told how to give prices it does not know, Qwen put "these are estimates and may be out of date" under every
+        // table of prices the person had typed.
+        if online {
+            "\n- Online is ON. When no search results came with this message, never say you searched, checked or found anything."
+        } else {
+            "\n- Online is OFF: answer from what you know."
+        }
+    } else if online {
         // The second sentence exists because of a real chat: asked for the cheapest Alicante–Brussels flights, nothing
         // was looked up, and the model answered "I will search… here are the flight options I found" with a table of
         // invented Ryanair and Vueling fares. Told only that GreenCube CAN look things up, it played the part.
@@ -16080,6 +16132,7 @@ fn apply_chat_template_fitted(
         memory_was_saved_for(new_user_message),
         Some(model_path),
         name_given_in_chat(history, new_user_message),
+        prices_are_theirs(new_user_message, history),
     );
     let mut per_turn = system.per_turn;
     if let Some(note) = ABOUT_EMAIL.read().ok().and_then(|note| note.clone()) {
@@ -16646,6 +16699,7 @@ fn build_cloud_chat_context(
         memory_was_saved_for(new_user_message),
         None, // cloud turn: no local engine to name
         name_given_in_chat(history, new_user_message),
+        false,
     )
     .combined();
     system.push_str(&policy::cloud_identity_addendum(provider, model));
@@ -36911,6 +36965,11 @@ fn names_code_plainly(prompt: &str) -> bool {
     .any(|w| plain.contains(w))
 }
 
+/// Few enough words to be about what stands on screen, and none of them about code.
+fn short_and_not_about_code(prompt: &str) -> bool {
+    prompt.split_whitespace().count() <= 14 && !names_code_plainly(prompt)
+}
+
 fn site_in_this_chat(prompt: &str) -> bool {
     // A search is no site: "busca en internet" became "search the web for hazme un resumen…", and "web" + "hazme" built
     // a webpage.
@@ -51931,14 +51990,17 @@ pub fn send_message_streaming(
     let turn = turn::Turn::new(&state, &app, conversation_id.as_deref(), &prompt, &typed_prompt);
     let ready_replies::Ready { refused, done: agent_done, sources_again, reply: subscriptions_reply, last_asked_about } = turn.ready(which_inbox.is_some());
     let (mail_block, scam_reply) = turn.material(which_inbox.is_some(), subscriptions_reply.is_some() || refused, last_asked_about);
+    // "Add a yearly column" is said about the table above it, and stood over "Open it in Code".
+    let about_the_table_here = short_and_not_about_code(&prompt) && turn.last_answer().is_some_and(|answer| !crate::chat_table::tables(answer).is_empty());
     let subscriptions_reply = subscriptions_reply.or(scam_reply);
     let mail_turn = mail_block.is_some();
-    tell_about_email(&state, &typed_prompt, mail_turn);
+    let writes_email_unaddressed = tell_about_email(&state, &typed_prompt, mail_turn);
     let writes_email = mail_block.as_deref().is_some_and(|block| {
         block.contains("<file name=\"Email to write.txt\"") || block.contains("<file name=\"Email to answer.txt\"") || block.contains("<file name=\"Email to forward.txt\"")
     });
     // A new email or a change to one, with the email it changes; an answer to somebody's email is not (see `email_ready`).
     let new_email = mail_block.as_deref().filter(|block| is_an_email_order(block)).map(email_to_change);
+    let new_email_goes_to = mail_block.as_deref().and_then(|block| block.lines().find_map(|line| line.strip_prefix("To: "))).unwrap_or_default().to_string();
     // "Dile a Laura que el jueves no puedo" came back as "Hola Hector, le diré a Laura que no puedes" inside the card:
     // the engine read it as a message to relay. It gets what to write instead, in the person's own words.
     let prompt = match mail_block.as_deref() {
@@ -52244,17 +52306,18 @@ pub fn send_message_streaming(
         let image_offered = std::cell::Cell::new(false);
         // A short follow-up about the drawing on screen is no project: "add that as another
         // branch" under a flowchart got "Open it in Code" (v155, d26, 11-11).
-        let about_a_drawing_here = prompt.split_whitespace().count() <= 14
-            && !names_code_plainly(&prompt)
+        let about_a_drawing_here = short_and_not_about_code(&prompt)
             && db_arc
                 .lock()
                 .ok()
                 .and_then(|db| db.list_artifacts_for_conversation(&conv_id_thread).ok())
                 .and_then(|cards| cards.last().map(|c| matches!(c.kind.as_str(), "flow" | "map" | "timeline" | "graph" | "circuit" | "diagram" | "template")))
                 .unwrap_or(false);
-        if code_offer_applies(&prompt, prompt_flavor, folder_path.is_some()) && !about_a_drawing_here && !site_in_this_chat(&prompt) && crate::tool_pages::tool_asked(&prompt).is_none() && !drawn_or_taught(&prompt) {
+        // An email is no project and no picture, whatever it is about: "Open it in Code" stood under one.
+        let an_email = writes_email || writes_email_unaddressed;
+        if !an_email && code_offer_applies(&prompt, prompt_flavor, folder_path.is_some()) && !about_a_drawing_here && !about_the_table_here && !site_in_this_chat(&prompt) && crate::tool_pages::tool_asked(&prompt).is_none() && !drawn_or_taught(&prompt) {
             app.emit("code-offer", ()).ok();
-        } else if (image_offer_applies(&prompt, prompt_flavor, folder_path.is_some()) || (crate::image_gen::machine_can_make_pictures() && code_offer_context(&prompt, prompt_flavor, folder_path.is_some()) && crate::routing::asks_for_a_drawing(&prompt) && !crate::routing::asks_for_labels(&prompt))) && !drawn_or_taught(&prompt) {
+        } else if !an_email && (image_offer_applies(&prompt, prompt_flavor, folder_path.is_some()) || (crate::image_gen::machine_can_make_pictures() && code_offer_context(&prompt, prompt_flavor, folder_path.is_some()) && crate::routing::asks_for_a_drawing(&prompt) && !crate::routing::asks_for_labels(&prompt))) && !drawn_or_taught(&prompt) {
             // A diagram is drawn by code with labels that are right; the
             // image engine invents them ("Make it in Images" under a plant
             // cell the app had drawn, 2026-10-29).
@@ -53162,8 +53225,7 @@ pub fn send_message_streaming(
                     return;
                 }
             }
-            let engine_route =
-                ask_engine_to_route(&app, ls, &prompt, prompt_flavor);
+            let engine_route = if writes_email { None } else { ask_engine_to_route(&app, ls, &prompt, prompt_flavor) };
             // A picture asked for on a computer too small to make one: no
             // offer that leads to "not enough memory"; the answer ends with
             // why instead (see `too_small_for_pictures_note`).
@@ -53172,9 +53234,9 @@ pub fn send_message_streaming(
                 && !drawn_or_taught(&prompt);
             // The router was unsure, so no early offer was made; if the engine
             // now says CODE or IMAGE, make it here.
-            if code_offer_context(&prompt, prompt_flavor, folder_path.is_some()) {
+            if !an_email && code_offer_context(&prompt, prompt_flavor, folder_path.is_some()) {
                 match engine_route {
-                    Some((_, crate::routing::Route::Code)) => {
+                    Some((_, crate::routing::Route::Code)) if !about_the_table_here => {
                         app.emit("code-offer", ()).ok();
                     }
                     Some((_, crate::routing::Route::Image)) if !drawn_or_taught(&prompt) && !crate::routing::asks_for_labels(&prompt) && !maths_to_work_out(&prompt) => {
@@ -55802,7 +55864,7 @@ pub fn send_message_streaming(
                             // "what do you think, is it good?" under a deck got the offline note: the card's words,
                             // given for the question, read as a web question.
                             && !(asks_about_the_card_itself(&attachment_free_classification_text(&prompt)) && !artifacts_here.is_empty())
-                            && (asks_about_now || admits_no_live_information(&full_response[answer_start.min(full_response.len())..]))
+                            && (asks_about_now || (!prices_are_theirs(&prompt, &history) && admits_no_live_information(&full_response[answer_start.min(full_response.len())..])))
                             && !contains_artifact_block(&full_response)
                             // The app's own "kept the card as it was" needs no web.
                             && !is_kept_card_note(&full_response[answer_start.min(full_response.len())..])
@@ -56178,22 +56240,40 @@ pub fn send_message_streaming(
                             let own_name = known_user_name();
                             // Who they are may have been said some messages ago.
                             let mut said = typed_prompt.clone();
-                            for earlier in db_arc.lock().ok().and_then(|db| db.load_messages(&conv_id_thread).ok()).unwrap_or_default().iter().filter(|m| m.role == "user") {
+                            let in_the_chat = db_arc.lock().ok().and_then(|db| db.load_messages(&conv_id_thread).ok()).unwrap_or_default();
+                            for earlier in in_the_chat.iter().filter(|m| m.role == "user") {
                                 said.push('\n');
                                 said.push_str(&earlier.content);
                             }
                             let asked = crate::email_ready::Asked { message: &typed_prompt, said: &said, given: &full_prompt, before, own_name: own_name.as_deref() };
                             plain = crate::email_ready::ready(&plain, &asked);
-                            // The email before, word for word, for somebody else: asked once more. The same again is what they want.
-                            if crate::email_ready::repeats_the_last(&plain, &asked) {
-                                log::info!("[mail] the new email is one the chat has: asked once more");
+                            // No email, the app's own order, or the email before word for word: asked once more. The same again is what they want.
+                            let why = crate::email_ready::why_again(&plain, &asked, WRITE_A_NEW_EMAIL, &new_email_goes_to).map(|why| (why, NEW_EMAIL_NOTE.to_string()));
+                            let left_out = crate::email_ready::address_left_out(&plain, &asked, &new_email_goes_to);
+                            let why = why.or_else(|| Some(("the change left the address out", format!("(The email has to say {}.)", left_out?))));
+                            // "Now Hugo's" is the one they read above.
+                            let answers = in_the_chat.iter().rev().filter(|m| m.role == "assistant").map(|m| m.content.as_str());
+                            let theirs = crate::email_ready::theirs_in_the_chat(answers, &asked, &new_email_goes_to, why.is_some());
+                            if let Some(theirs) = theirs {
+                                log::info!("[mail] the chat has the email for them already");
+                                // It stands in what the engine was given: a name Qwen made up there ("Carlos") is no name it knew.
+                                plain = crate::email_ready::ready(&plain_email_text(&theirs), &crate::email_ready::Asked { given: "", ..asked });
+                            } else if let Some((why, note)) = why {
+                                log::info!("[mail] {why}: asked once more");
                                 let stopped = || !generation_is_current() || stop_flag.load(Ordering::Relaxed);
-                                let again = crate::inference::generate_with_cancel(&ls.inner.backend, &ls.inner.model, &with_note(NEW_EMAIL_NOTE), 900, ls.context_size, stopped);
-                                let again = again.map(|again| crate::email_ready::ready(&plain_email_text(&again), &asked)).unwrap_or_default();
-                                if !stopped() && crate::new_email::opens_with_a_subject(&again) {
+                                let again = crate::inference::generate_with_cancel(&ls.inner.backend, &ls.inner.model, &with_note(&note), 900, ls.context_size, stopped);
+                                // Signed by the person, as the first answer is above, never by the app.
+                                let signed = |text: String| {
+                                    let text = without_app_signature(&text).unwrap_or(text);
+                                    stated_name(&prompt).or_else(known_user_name).and_then(|name| with_the_persons_name(&text, &name)).unwrap_or(text)
+                                };
+                                let again = again.map(|again| crate::email_ready::ready(&plain_email_text(&signed(again)), &asked)).unwrap_or_default();
+                                if !stopped() && crate::email_ready::is_better(&again, &asked, WRITE_A_NEW_EMAIL, &new_email_goes_to) {
                                     plain = again;
                                 }
                             }
+                            let order = if before.is_some() { CHANGE_THE_EMAIL } else { WRITE_A_NEW_EMAIL };
+                            plain = crate::email_ready::without_the_order(plain, &asked, order);
                         }
                         if plain != full_response[start..] {
                             rewrite_answer(&app, chat_generation_id, &mut full_response, start, &plain);
@@ -56527,10 +56607,17 @@ pub fn send_message_streaming(
                         // A drawing of what was asked, not of a word in pasted notes: a Piaget handout's "pendulum
                         // task" drew a pendulum beside the stages. The notes' own list stays (above).
                         let asked_words = crate::folder_tidy::own_words(&understood);
-                        let reply_lang = crate::app_lang::of_chat(
-                            &understood,
-                            history_for_prompt.iter().rev().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or_default(),
-                        );
+                        // An offer stands under the answer and speaks its language: "Would you like me to draw a diagram of Un
+                        // triángulo rectángulo?" stood under a Spanish one.
+                        let reply_lang = if unasked {
+                            crate::app_lang::of(&answer)
+                        } else {
+                            crate::app_lang::of_chat(
+                                &understood,
+                                history_for_prompt.iter().rev().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or_default(),
+                            )
+                        };
+                        let spanish_words = if unasked { reply_lang == crate::app_lang::Lang::Es } else { spanish_words };
                         let helpful = notes
                             .or_else(|| crate::punnett::square_to_show(&understood, spanish_words).map(|card| ("Punnett square".to_string(), card)))
                             .or_else(|| crate::econ::diagram_to_show(&understood, spanish_words).map(|card| ("supply and demand diagram".to_string(), card)))
@@ -56560,7 +56647,8 @@ pub fn send_message_streaming(
                         let helpful = helpful.filter(|(what, card)| {
                             // The notes' list must be what the answer explains: "how does photosynthesis work" drew the notes'
                             // limiting factors (light intensity, temperature...) beside an answer about the process (m69/m70 replay).
-                            let own_rule = ["graph", "Punnett square", "supply and demand diagram", "circuit", "right triangle"].contains(&what.as_str())
+                            let own_rule = ["graph", "Punnett square", "supply and demand diagram", "circuit"].contains(&what.as_str())
+                                || (what == "right triangle" && crate::templates::works_with_a_triangle(&answer))
                                 || (what == "flow from your notes" && flow_steps_in_answer(card, &answer));
                             // An opinion asked is no lesson: "what are ur thoughts on all of this" got a heart diagram.
                             // Under pasted notes, of what the notes are about: a Piaget handout drew a pendulum because
@@ -64478,6 +64566,7 @@ Edited in Obsidian";
             false,
             Some(MODEL),
             false,
+            false,
         ).combined();
         let verbatim = apply_model_template(
             &system,
@@ -64522,6 +64611,7 @@ Edited in Obsidian";
                 false,
                 false,
                 Some(MODEL),
+                false,
                 false,
             ).combined())
         };
@@ -64656,6 +64746,7 @@ Edited in Obsidian";
             false,
             Some(MODEL),
             false,
+            false,
         ).combined();
         assert!(
             system.contains("Straight answers:"),
@@ -64754,6 +64845,7 @@ Edited in Obsidian";
             false,
             Some(MODEL),
             false,
+            false,
         ).combined();
         assert!(
             system.contains("What you learned stops well before today"),
@@ -64840,6 +64932,7 @@ Edited in Obsidian";
             false,
             false,
             Some(MODEL),
+            false,
             false,
         )
         .combined();
@@ -64935,6 +65028,7 @@ Edited in Obsidian";
             false,
             Some(MODEL),
             false,
+            false,
         ).combined();
 
         let prompt = apply_model_template(&system, &[], question, MODEL, false, None);
@@ -65004,6 +65098,7 @@ Edited in Obsidian";
             false,
             false,
             Some(MODEL),
+            false,
             false,
         ).combined();
         let without_block = with_block
@@ -65373,6 +65468,7 @@ what is this".to_string() },
             false,
             Some("qwen-test.gguf"),
             false,
+            false,
         ).combined();
         let with_card = build_chat_system_block(
             &[],
@@ -65386,6 +65482,7 @@ what is this".to_string() },
             false,
             false,
             Some("qwen-test.gguf"),
+            false,
             false,
         ).combined();
         assert!(!plain.contains("greencube_artifact"));
@@ -65439,6 +65536,7 @@ what is this".to_string() },
                 wants_deck,
                 false,
                 Some("gemma-test.gguf"),
+                false,
                 false,
             )
             .combined()
@@ -65622,6 +65720,7 @@ what is this".to_string() },
                 false,
                 remember,
                 Some("gemma-test.gguf"),
+                false,
                 false,
             )
         };
@@ -65935,6 +66034,7 @@ what is this".to_string() },
             false,
             Some("gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"),
             false,
+            false,
         ).combined();
         assert!(
             !quiet.contains("made by its founder Hector Gras"),
@@ -65967,6 +66067,7 @@ what is this".to_string() },
                 false,
                 Some("gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"),
                 false,
+                false,
             ).combined();
             assert!(
                 system.contains("made by its founder Hector Gras, who is not the person you"),
@@ -65996,6 +66097,7 @@ what is this".to_string() },
                 false,
                 false,
                 Some(model_path),
+                false,
                 false,
             ).combined()
         };
@@ -66470,6 +66572,7 @@ what is this".to_string() },
                 false,
                 false,
                 Some("gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"),
+                false,
                 false,
             ).combined()
         };
@@ -67581,6 +67684,7 @@ MEIOSIS I (division reduccional: se separan los cromosomas homologos)
             true,
             Some("Llama-3.2-3B-Instruct-Q4_K_M.gguf"),
             false,
+            false,
         ).combined();
         // The chat path saves an explicit "remember that …" on arrival, so the
         // model confirms it rather than telling the person to do it themselves.
@@ -67645,6 +67749,7 @@ MEIOSIS I (division reduccional: se separan los cromosomas homologos)
                 false,
                 Some(engine),
                 false,
+                false,
             ).combined();
             assert!(
                 system.contains("Is allergic to peanuts."),
@@ -67670,6 +67775,7 @@ MEIOSIS I (division reduccional: se separan los cromosomas homologos)
             false,
             false,
             Some("qwen-test.gguf"),
+            false,
             false,
         ).combined();
         let forbids_web_pages = system.contains("NEVER build a web page");
@@ -68149,12 +68255,12 @@ Sources: https://realmadrid.com/example";
 
     #[test]
     fn the_model_knows_whether_it_is_online_and_what_greencube_is() {
-        assert!(super::online_state_line(true).contains("Online is ON"));
-        assert!(super::online_state_line(true).contains("Never say you have no internet"));
-        assert!(super::online_state_line(false).contains("Online is OFF"));
+        assert!(super::online_state_line(true, false).contains("Online is ON"));
+        assert!(super::online_state_line(true, false).contains("Never say you have no internet"));
+        assert!(super::online_state_line(false, false).contains("Online is OFF"));
         // Offline, a guess may be given but never passed off as a forecast: a real user asked for Alicante's weekend
         // weather and got typical temperatures presented as THE forecast.
-        let offline = super::online_state_line(false);
+        let offline = super::online_state_line(false, false);
         assert!(offline.contains("weather"));
         assert!(offline.contains("estimate"));
         assert!(offline.split_whitespace().count() <= 45, "read again on every message");
@@ -68281,7 +68387,7 @@ Sources: https://realmadrid.com/example";
             None
         );
         // Online, a guess must never be passed off as a search that happened.
-        let online = super::online_state_line(true);
+        let online = super::online_state_line(true, false);
         assert!(online.contains("never say you searched"));
         assert!(online.contains("Would you like me to do a live web search?"));
         assert!(super::assistant_message_requests_live_lookup(
@@ -68495,7 +68601,7 @@ Sources: https://realmadrid.com/example";
 
     #[test]
     fn another_language_is_no_search() {
-        for asked in ["i en catala?", "now in english pls, both", "in spanish pls", "ara en castellà"] {
+        for asked in ["i en catala?", "now in english pls, both", "in spanish pls", "ara en castellà", "contesta en castellà"] {
             assert!(super::only_asks_another_language(asked), "{asked}");
         }
         for asked in ["y en ingles quien gano?", "and in madrid?", "what's the weather in german cities"] {
