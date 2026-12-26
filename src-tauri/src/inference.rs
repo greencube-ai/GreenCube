@@ -3535,6 +3535,7 @@ impl SamplingProfile {
                 repeat_penalty: 1.0,
                 presence_penalty: 0.0,
                 greedy: false,
+                seed: None,
             }
         } else {
             // Balanced default for any unseen GGUF (Llama, Phi, LFM, Nanbeige, Granite...).
