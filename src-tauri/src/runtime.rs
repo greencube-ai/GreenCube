@@ -414,58 +414,30 @@ fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
     (free_vram_mib - reserve_mib).clamp(MIN_CACHE_MIB, MAX_CACHE_MIB) as u32
 }
 
-/// Decide whether `-cmoe` freed enough VRAM after loading to run both a GPU
-/// speculative drafter and a meaningful LRFU MoE cache side-by-side.
-fn should_unlock_gpu_drafter_for_moe_cache(
-    free_vram_mib: u64,
-    base_reserve_mib: u64,
-    drafter_mib: u64,
-) -> bool {
-    const DRAFTER_EXTRA_MARGIN_MIB: u64 = 256;
-    const MIN_CACHE_WITH_DRAFTER_MIB: u64 = 512;
-    drafter_mib > 0
-        && free_vram_mib
-            >= base_reserve_mib
-                .saturating_add(drafter_mib)
-                .saturating_add(DRAFTER_EXTRA_MARGIN_MIB)
-                .saturating_add(MIN_CACHE_WITH_DRAFTER_MIB)
-}
-
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn size_auto_moe_cache_after_load(model_path: &str) {
+fn size_auto_moe_cache_after_load(_model_path: &str) {
     use std::sync::atomic::Ordering::Relaxed;
     if !AUTO_MOE_CACHE_FIT_ACTIVE.load(Relaxed) {
         return;
     }
+    // Keep speculative drafting disabled while `-cmoe` + LRFU MoE caching is active:
+    // speculative wrappers drop the resident context each turn (forcing a multi-GB MoE
+    // cache re-warmup every message) and multi-token block verification activates ~8x
+    // more distinct experts per step, thrashing the LRFU cache (measured 16-24 tok/s
+    // + 25s TTFT with DFlash vs 31-38 tok/s without on a 12 GB simulated card).
+    GPU_MTP_ALLOWED.store(false, Relaxed);
     let free_vram_bytes: u64 = llama_cpp_2::list_llama_ggml_backend_devices()
         .into_iter()
         .filter(|d| d.device_type == llama_cpp_2::LlamaBackendDeviceType::Gpu)
         .map(|d| d.memory_free as u64)
         .sum();
     let free_vram_mib = free_vram_bytes / (1024 * 1024);
-    // Reserve ~2.5 GiB for KV cache + compute buffers + 1 GiB safety margin
-    // (plus drafter weights when a discrete-GPU speculative companion fits beside it).
+    // Reserve ~2.5 GiB for KV cache + compute buffers + 1 GiB safety margin.
     const BASE_RESERVE_MIB: u64 = 2_560;
-    let mut reserve_mib: u64 = BASE_RESERVE_MIB;
-    let drafter_mib = crate::inference::speculative_companion_path(model_path, true)
-        .and_then(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len() / (1024 * 1024))
-        .unwrap_or(0);
-    if !gpu_mtp_allowed()
-        && should_unlock_gpu_drafter_for_moe_cache(free_vram_mib, BASE_RESERVE_MIB, drafter_mib)
-    {
-        GPU_MTP_ALLOWED.store(true, Relaxed);
-        log::info!(
-            "Auto MoE expert cache unlocked GPU speculative drafter ({drafter_mib} MiB weights, {free_vram_mib} MiB free VRAM)"
-        );
-    }
-    if gpu_mtp_allowed() && drafter_mib > 0 {
-        reserve_mib = reserve_mib.saturating_add(drafter_mib + 256);
-    }
-    let cache_mib = compute_auto_moe_cache_mib(free_vram_mib, reserve_mib);
+    let cache_mib = compute_auto_moe_cache_mib(free_vram_mib, BASE_RESERVE_MIB);
     AUTO_MOE_CACHE_MIB.store(cache_mib, Relaxed);
     log::info!(
-        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {reserve_mib} MiB)"
+        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {BASE_RESERVE_MIB} MiB)"
     );
 }
 
@@ -3505,19 +3477,13 @@ mod launch_memory_tests {
     }
 
     #[test]
-    fn moe_cache_host_ram_gate_and_drafter_unlock_protect_low_ram_and_tight_vram() {
-        use super::{has_enough_host_ram_for_moe_cache, should_unlock_gpu_drafter_for_moe_cache};
+    fn moe_cache_host_ram_gate_protects_low_ram_pcs() {
+        use super::has_enough_host_ram_for_moe_cache;
         let gib = 1024 * 1024 * 1024u64;
         // 22 GiB MoE on 32 GiB RAM fits comfortably with >= 4 GiB OS headroom -> enabled.
         assert!(has_enough_host_ram_for_moe_cache(22 * gib, 32 * gib));
         // 22 GiB MoE on 16 GiB RAM would page-fault to SSD -> stays off.
         assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib));
         assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib));
-
-        // 12 GB GPU after -cmoe (~9.4 GiB free) easily fits 240 MiB DFlash2 + LRFU cache.
-        assert!(should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 240));
-        // Tight GPU (~3.0 GiB free) must not unlock drafter at the expense of KV/cache.
-        assert!(!should_unlock_gpu_drafter_for_moe_cache(3_000, 2_560, 240));
-        assert!(!should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 0));
     }
 }
