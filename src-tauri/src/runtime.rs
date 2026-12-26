@@ -339,9 +339,68 @@ pub fn auto_moe_cache_mib() -> u32 {
     AUTO_MOE_CACHE_MIB.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn moe_cache_fit_enabled() -> bool {
-    std::env::var("GREENCUBE_MOE_CACHE_FIT")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+pub(crate) fn disable_auto_moe_cache() {
+    AUTO_MOE_CACHE_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Pure host-RAM gate for automatic `-cmoe` + LRFU MoE expert caching: keeping all
+/// routed experts in host memory is a large win (+32% to +67% decode, 3.4x faster
+/// long-document reading) when the full model fits comfortably in RAM, whereas a
+/// low-RAM machine (e.g. 16 GB RAM running a 22 GB MoE) would page-fault to SSD.
+fn has_enough_host_ram_for_moe_cache(model_bytes: u64, total_ram_bytes: u64) -> bool {
+    const HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    model_bytes > 0 && total_ram_bytes >= model_bytes.saturating_add(HEADROOM_BYTES)
+}
+
+/// Sum the total on-disk bytes for a single or split GGUF (`*-00001-of-0000N.gguf`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn total_gguf_bytes(model_path: &str) -> u64 {
+    let p = std::path::Path::new(model_path);
+    let single = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return single;
+    };
+    let Some(dir) = p.parent() else {
+        return single;
+    };
+    let Some(of_pos) = name.rfind("-00001-of-") else {
+        return single;
+    };
+    let prefix = &name[..of_pos];
+    let suffix_tail = &name[of_pos + "-00001-of-".len()..];
+    let Some(count_str) = suffix_tail.strip_suffix(".gguf") else {
+        return single;
+    };
+    let Ok(total_parts) = count_str.parse::<u32>() else {
+        return single;
+    };
+    if total_parts <= 1 || total_parts > 64 {
+        return single;
+    }
+    let mut sum: u64 = 0;
+    for part in 1..=total_parts {
+        let shard = dir.join(format!("{prefix}-{part:05}-of-{total_parts:05}.gguf"));
+        sum = sum.saturating_add(std::fs::metadata(shard).map(|m| m.len()).unwrap_or(0));
+    }
+    sum.max(single)
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn moe_cache_fit_enabled_for(model_path: &str) -> bool {
+    if let Ok(v) = std::env::var("GREENCUBE_MOE_CACHE_FIT") {
+        let trimmed = v.trim();
+        if matches!(trimmed, "0" | "off" | "false") {
+            return false;
+        }
+        if matches!(trimmed, "1" | "on" | "true") {
+            return true;
+        }
+    }
+    let model_bytes = total_gguf_bytes(model_path);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_ram_bytes = sys.total_memory();
+    has_enough_host_ram_for_moe_cache(model_bytes, total_ram_bytes)
 }
 
 /// Pure VRAM budget formula for the dynamic LRFU MoE expert cache when routed
@@ -353,6 +412,23 @@ fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
         return 0;
     }
     (free_vram_mib - reserve_mib).clamp(MIN_CACHE_MIB, MAX_CACHE_MIB) as u32
+}
+
+/// Decide whether `-cmoe` freed enough VRAM after loading to run both a GPU
+/// speculative drafter and a meaningful LRFU MoE cache side-by-side.
+fn should_unlock_gpu_drafter_for_moe_cache(
+    free_vram_mib: u64,
+    base_reserve_mib: u64,
+    drafter_mib: u64,
+) -> bool {
+    const DRAFTER_EXTRA_MARGIN_MIB: u64 = 256;
+    const MIN_CACHE_WITH_DRAFTER_MIB: u64 = 512;
+    drafter_mib > 0
+        && free_vram_mib
+            >= base_reserve_mib
+                .saturating_add(drafter_mib)
+                .saturating_add(DRAFTER_EXTRA_MARGIN_MIB)
+                .saturating_add(MIN_CACHE_WITH_DRAFTER_MIB)
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -368,16 +444,23 @@ fn size_auto_moe_cache_after_load(model_path: &str) {
         .sum();
     let free_vram_mib = free_vram_bytes / (1024 * 1024);
     // Reserve ~2.5 GiB for KV cache + compute buffers + 1 GiB safety margin
-    // (plus drafter weights if a discrete-GPU speculative companion is allowed).
-    let mut reserve_mib: u64 = 2_560;
-    if gpu_mtp_allowed() {
-        let drafter_mib = crate::inference::speculative_companion_path(model_path, true)
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len() / (1024 * 1024))
-            .unwrap_or(0);
-        if drafter_mib > 0 {
-            reserve_mib = reserve_mib.saturating_add(drafter_mib + 256);
-        }
+    // (plus drafter weights when a discrete-GPU speculative companion fits beside it).
+    const BASE_RESERVE_MIB: u64 = 2_560;
+    let mut reserve_mib: u64 = BASE_RESERVE_MIB;
+    let drafter_mib = crate::inference::speculative_companion_path(model_path, true)
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len() / (1024 * 1024))
+        .unwrap_or(0);
+    if !gpu_mtp_allowed()
+        && should_unlock_gpu_drafter_for_moe_cache(free_vram_mib, BASE_RESERVE_MIB, drafter_mib)
+    {
+        GPU_MTP_ALLOWED.store(true, Relaxed);
+        log::info!(
+            "Auto MoE expert cache unlocked GPU speculative drafter ({drafter_mib} MiB weights, {free_vram_mib} MiB free VRAM)"
+        );
+    }
+    if gpu_mtp_allowed() && drafter_mib > 0 {
+        reserve_mib = reserve_mib.saturating_add(drafter_mib + 256);
     }
     let cache_mib = compute_auto_moe_cache_mib(free_vram_mib, reserve_mib);
     AUTO_MOE_CACHE_MIB.store(cache_mib, Relaxed);
@@ -1641,7 +1724,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
         Some(mut win) => {
             if win.experts_in_memory
                 && !crate::inference::graphics_is_integrated()
-                && moe_cache_fit_enabled()
+                && moe_cache_fit_enabled_for(path)
                 && win.params.as_mut().set_cpu_moe_experts()
             {
                 win.params.as_mut().set_n_gpu_layers(999);
@@ -1893,20 +1976,13 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     // trained for less than `GOOD_FIT_CONTEXT` keeps its own limit.
                     FIT_WINDOW.fetch_min(model.n_ctx_train(), std::sync::atomic::Ordering::Relaxed);
                     crate::inference::decide_step_back_room(backend, &model, path);
-                    size_auto_moe_cache_after_load(path);
                     // Loaded, and no room left beside it for even the smallest
                     // conversation: every answer would come back empty. LFM2.5
                     // 24B (14.5 GB) filled a laptop's built-in graphics this way
                     // and gave five empty answers, where the processor answered
                     // all five (2026-10-14). Any engine too big for the card goes
                     // to the processor instead.
-                    let mut side_ok = crate::inference::new_side_context(backend, &model, 1_024).is_ok();
-                    if !side_ok && auto_moe_cache_mib() > 0 {
-                        log::warn!("Auto MoE expert cache did not fit beside the context; disabling MoE cache and retrying");
-                        AUTO_MOE_CACHE_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
-                        side_ok = crate::inference::new_side_context(backend, &model, 1_024).is_ok();
-                    }
-                    if !side_ok {
+                    if crate::inference::new_side_context(backend, &model, 1_024).is_err() {
                         log::warn!("No room on the graphics card for a conversation beside this engine; loading it on the processor");
                         NO_ROOM_ON_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
                         drop(model);
@@ -1914,6 +1990,9 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                         remember_gpu_layers((0, 0));
                         return load_on_cpu(backend, path, true, false);
                     }
+                    // Size the LRFU MoE expert cache AFTER the 1k fit probe so the
+                    // throwaway probe never pays an extra multi-GB warmup pass.
+                    size_auto_moe_cache_after_load(path);
                     // Built-in graphics keep the conversation in the PC's own memory, so its
                     // cost is measured as on the processor, within what the chip's share allows.
                     // The table of memory bands gave Cube 4B 4,096 tokens on a 16 GB laptop's Intel
@@ -3423,5 +3502,22 @@ mod launch_memory_tests {
         assert_eq!(compute_auto_moe_cache_mib(5_500, 2_560), 2_940);
         // Large card clamps at 12 GiB ceiling.
         assert_eq!(compute_auto_moe_cache_mib(20_000, 2_560), 12_288);
+    }
+
+    #[test]
+    fn moe_cache_host_ram_gate_and_drafter_unlock_protect_low_ram_and_tight_vram() {
+        use super::{has_enough_host_ram_for_moe_cache, should_unlock_gpu_drafter_for_moe_cache};
+        let gib = 1024 * 1024 * 1024u64;
+        // 22 GiB MoE on 32 GiB RAM fits comfortably with >= 4 GiB OS headroom -> enabled.
+        assert!(has_enough_host_ram_for_moe_cache(22 * gib, 32 * gib));
+        // 22 GiB MoE on 16 GiB RAM would page-fault to SSD -> stays off.
+        assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib));
+        assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib));
+
+        // 12 GB GPU after -cmoe (~9.4 GiB free) easily fits 240 MiB DFlash2 + LRFU cache.
+        assert!(should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 240));
+        // Tight GPU (~3.0 GiB free) must not unlock drafter at the expense of KV/cache.
+        assert!(!should_unlock_gpu_drafter_for_moe_cache(3_000, 2_560, 240));
+        assert!(!should_unlock_gpu_drafter_for_moe_cache(9_461, 2_560, 0));
     }
 }

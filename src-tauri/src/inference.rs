@@ -2411,7 +2411,26 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
         }
     }
 
-    (context_params_at(safe_ctx, quantized_kv), safe_ctx)
+    let mut params = context_params_at(safe_ctx, quantized_kv);
+    // Attach the dynamic LRFU MoE expert cache ONLY on the real persistent conversation
+    // context, never on throwaway warmup/probe/helper contexts.
+    let moe_cache = moe_cache_bytes_for(
+        std::env::var("GREENCUBE_MOE_CACHE_MIB").ok().as_deref(),
+        crate::runtime::auto_moe_cache_mib(),
+        crate::runtime::experts_run_from_memory(),
+        is_processor_only_context(),
+        graphics_is_integrated(),
+        crate::runtime::fit_margin_mib(),
+    );
+    if moe_cache > 0 {
+        params = params.with_moe_cache_size(moe_cache);
+        if std::env::var_os("GREENCUBE_UBATCH").is_none() {
+            params = params
+                .with_n_batch(safe_ctx.min(4096))
+                .with_n_ubatch(safe_ctx.min(2048));
+        }
+    }
+    (params, safe_ctx)
 }
 
 /// The answer's own context settings for a window of `window` tokens: threads, batch,
@@ -2432,23 +2451,6 @@ pub(crate) fn context_params_at(window: u32, quantized_kv: bool) -> LlamaContext
     // Measuring only: a smaller micro-batch for the card's compute buffer.
     if let Some(ubatch) = std::env::var("GREENCUBE_UBATCH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
         params = params.with_n_ubatch(ubatch);
-    }
-
-    let moe_cache = moe_cache_bytes_for(
-        std::env::var("GREENCUBE_MOE_CACHE_MIB").ok().as_deref(),
-        crate::runtime::auto_moe_cache_mib(),
-        crate::runtime::experts_run_from_memory(),
-        is_processor_only_context(),
-        graphics_is_integrated(),
-        crate::runtime::fit_margin_mib(),
-    );
-    if moe_cache > 0 {
-        params = params.with_moe_cache_size(moe_cache);
-        if std::env::var_os("GREENCUBE_UBATCH").is_none() {
-            params = params
-                .with_n_batch(safe_ctx.min(4096))
-                .with_n_ubatch(safe_ctx.min(2048));
-        }
     }
 
     if quantized_kv {
@@ -2796,6 +2798,18 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                     return Ok((ctx, q_window, true));
                 }
                 Err(err) => {
+                    if crate::runtime::auto_moe_cache_mib() > 0 {
+                        log::warn!(
+                            "Quantized KV context failed at window {q_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                        );
+                        crate::runtime::disable_auto_moe_cache();
+                        let (retry_params, retry_window) = build_ctx_params(requested, true);
+                        if let Ok(ctx) = model.new_context(backend, retry_params) {
+                            log::info!("Inference context: Q8_0 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                            note_answer_window(n_ctx, retry_window);
+                            return Ok((ctx, retry_window, true));
+                        }
+                    }
                     log::warn!("Quantized KV context failed at window {q_window} ({err}); stepping down");
                 }
             }
@@ -2846,6 +2860,18 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                 return Ok((ctx, f_window, false));
             }
             Err(err) => {
+                if crate::runtime::auto_moe_cache_mib() > 0 {
+                    log::warn!(
+                        "F16 context failed at window {f_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                    );
+                    crate::runtime::disable_auto_moe_cache();
+                    let (retry_params, retry_window) = build_ctx_params(requested, false);
+                    if let Ok(ctx) = model.new_context(backend, retry_params) {
+                        log::info!("Inference context: F16 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                        note_answer_window(n_ctx, retry_window);
+                        return Ok((ctx, retry_window, false));
+                    }
+                }
                 log::warn!("Context creation failed at window {requested} ({err}); halving");
                 last_error = Some(err);
             }

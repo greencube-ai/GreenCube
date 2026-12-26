@@ -816,6 +816,13 @@ pub fn speculative_companion_asset(
             sha256: Some("9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02"),
             requires_discrete_gpu: true,
         },
+        "qwen3.5-9b" => SpeculativeCompanionAsset {
+            filename: "qwen35-9b-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-9B-DFlash-GGUF/resolve/main/qwen35-9b-dflash-Q4_K_M.gguf",
+            size_bytes: 765_959_872,
+            sha256: Some("56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7"),
+            requires_discrete_gpu: true,
+        },
         "qwen4-35b-a3b" => SpeculativeCompanionAsset {
             filename: "dflash-Qwen4-35B-A3B-Q8_0.gguf",
             hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
@@ -2545,12 +2552,15 @@ mod tests {
         // CPU-only / integrated laptops must not waste bandwidth downloading GPU-only DFlash.
         assert_eq!(speculative_companion_asset("qwen3.5-4b", false), None);
         assert_eq!(mtp_companion_asset("qwen3.5-4b"), None);
+        assert_eq!(speculative_companion_asset("qwen3.5-9b", false), None);
+        assert_eq!(mtp_companion_asset("qwen3.5-9b"), None);
         assert_eq!(speculative_companion_asset("qwen4-35b-a3b", false), None);
         assert_eq!(mtp_companion_asset("qwen4-35b-a3b"), None);
 
         // Discrete GPU PCs receive verified DFlash companions with exact LFS hashes.
         for (id, fname, bytes) in [
             ("qwen3.5-4b", "qwen35-4b-dflash-Q8_0.gguf", 685_133_504u64),
+            ("qwen3.5-9b", "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
             ("qwen4-35b-a3b", "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
             ("gemma4-26b-moe", "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
         ] {
