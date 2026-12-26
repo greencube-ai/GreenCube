@@ -1015,10 +1015,10 @@ function FounderNote() {
         {t("A note from Hector")}
       </div>
       <p className="mt-1 text-[14px] leading-[28px] text-[var(--ink-reading)]">
-        {t("I wanted an AI I could own, so I built one. GreenCube runs on your PC: your chats stay on it, it works without internet, and there's no limit on how much you use it. You pay once, and it's yours.")}
+        {t("Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.")}
       </p>
       <p className="mt-1 text-[14px] leading-[28px] text-[var(--ink-reading)]">
-        {t("Every PC is different. If GreenCube isn't right for you, you have 15 days to change your mind: email me and I'll refund you in full.")}
+        {t("Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.")}
       </p>
       <div className="mt-2.5 flex items-end justify-between">
         <span className="text-[30px] italic leading-none text-[var(--m-sage-deep)]" style={{ fontFamily: "var(--serif)", fontWeight: 500 }}>

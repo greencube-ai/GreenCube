@@ -214,9 +214,8 @@ export default function App() {
     invoke<AccountGate>("get_account_gate")
       .then(setAccountGate)
       .catch(() =>
-        // Fail closed: if the gate cannot be read, ask for sign-in rather than
-        // opening the app. Signing in re-checks the purchase and unlocks it.
-        setAccountGate({ enforcement_enabled: true, entitled: false, email: null }),
+        // Free personal build: never block startup on a transient gate IPC error.
+        setAccountGate({ enforcement_enabled: false, entitled: true, email: null }),
       );
   }, []);
 

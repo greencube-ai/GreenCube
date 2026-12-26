@@ -14679,18 +14679,16 @@ fn build_chat_system_block(
              vendor made the app.\n\
              GreenCube, described plainly and only as far as asked: an AI the person owns, \
              running on their own computer, with no usage limits, no subscription and no \
-             internet needed, paid once: {price_eur} ({price_usd}) at greencube.app, for Windows, made by \
+             internet needed, free for personal use at greencube.app with no account needed, for Windows, made by \
              Edunexis SL. Chat answers questions, writes and rewrites, reads PDFs, Word files, \
              text and images, draws labelled school diagrams, graphs, flowcharts, concept maps and \
              timelines right in the answer, and makes study guides, flashcards, quizzes, Word documents \
              and PowerPoint decks. Code builds apps and websites from a description.{images} Memory keeps \
              what they ask it to. Once connected, it reads, answers, archives and sorts their email, \
              finds and tidies their files and lists their subscriptions; nothing is sent or changed \
-             without their OK. Everything is included in the one payment. The Online switch, off by default, looks things up on the web. \
+             without their OK. The Online switch, off by default, looks things up on the web. \
              Not available yet: scheduled automations and a Mac version. Speed depends on the \
              computer.",
-            price_eur = crate::app_howto::PRICE_EUR,
-            price_usd = crate::app_howto::PRICE_USD,
         ));
     }
 
@@ -36047,15 +36045,12 @@ fn looks_like_current_technical_lookup(prompt: &str) -> bool {
     technical_subject && freshness
 }
 
-// ===== License activation (Lemon Squeezy) — PREPARED, gated OFF =====
-// Light, offline-friendly anti-piracy for the influencer/public launch: ONE
-// online activation against the Lemon Squeezy License API, after which the
-// entitlement is cached locally so the app stays fully offline (one-time
-// purchase → no recurring checks). The friends/family build runs with
-// enforcement OFF — flip the flag to gate the app on activation. Same dormant-
-// flag pattern as MEMORY_ENABLED / ONLINE_FEATURE_READY (RIGID_BASE.md). The
-// license key is its own credential, so NO API secret is shipped in the client.
-const LICENSE_ENFORCEMENT_ENABLED: bool = true;
+// ===== License activation / launch gate — OFF (GreenCube is free for personal use) =====
+// Account and entitlement machinery stays dormant behind this flag so future
+// optional Store or Enterprise features can reuse it without re-implementing
+// OAuth or offline caching. With enforcement OFF, the app opens straight into
+// Chat with no sign-in required.
+const LICENSE_ENFORCEMENT_ENABLED: bool = false;
 // ===== OAuth loopback (desktop "Continue with Google" via Supabase) =====
 // The webview can't receive an OAuth redirect, so Rust binds a localhost
 // loopback and captures the `code`. The frontend (supabase-js) builds the

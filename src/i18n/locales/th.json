@@ -1720,5 +1720,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**ตารางในแชต** ขอตาราง แล้วตารางจะแสดงในคำตอบทันที แม้หลังจากที่คุณแก้ไขแล้ว",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**อีเมลฉบับแล้วฉบับเล่า** เมื่อเชื่อมต่อ Gmail อีเมลทุกฉบับที่คุณขอจะมีการ์ดของตัวเองพร้อมปุ่มส่ง",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**จำสิ่งที่คุณวางไว้** วางข้อความยาว แล้วถามถึงอีกครั้งในภายหลังในแชตได้",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**ตารางและการแก้โค้ดเร็วขึ้น** หลายโมเดลเขียนได้เร็วขึ้นบนการ์ดจอของคุณ หากใช้การ์ด NVIDIA GreenCube จะดาวน์โหลดเอนจินใหม่ครั้งเดียวในเบื้องหลัง"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**ตารางและการแก้โค้ดเร็วขึ้น** หลายโมเดลเขียนได้เร็วขึ้นบนการ์ดจอของคุณ หากใช้การ์ด NVIDIA GreenCube จะดาวน์โหลดเอนจินใหม่ครั้งเดียวในเบื้องหลัง",
+  "Free for personal use": "ฟรีสำหรับการใช้งานส่วนตัว",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "ไม่ต้องใช้บัญชี ทุกอย่างทำงานบนเครื่องพีซีนี้ ไม่มีข้อจำกัดการใช้งาน และไม่มีค่าสมาชิกรายเดือน",
+  "Support GreenCube": "สนับสนุน GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube ใช้งานได้ฟรี หากแอปนี้ช่วยคุณได้ คุณสามารถเลี้ยงกาแฟเพื่อสนับสนุนงานของเราได้",
+  "Buy us a coffee": "เลี้ยงกาแฟเรา",
+  "We couldn't open the support page.": "ไม่สามารถเปิดหน้าสนับสนุนได้",
+  "Anonymous weekly count": "การนับแบบไม่ระบุตัวตนรายสัปดาห์",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "สัปดาห์ละครั้ง จะส่งเฉพาะเวอร์ชันแอป ระบบปฏิบัติการ และสัปดาห์ที่ติดตั้ง เพื่อให้เรารู้ว่ามีคนใช้ GreenCube กี่คน ไม่มีบัญชี ไม่มีรหัสอุปกรณ์ ไม่เก็บ IP และไม่มีแชต",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "บริษัทเทคโนโลยียักษ์ใหญ่อยากเป็นเจ้าของ AI ล็อกไว้หลังการสมัครสมาชิก และควบคุมวิธีที่ทุกคนใช้งาน ผมสร้าง GreenCube ขึ้นมาเพราะอนาคตเป็นของทุกคน: AI ที่ทำงานบนพีซีของคุณเอง รักษาความเป็นส่วนตัวของแชต ใช้งานได้โดยไม่ต้องต่อเน็ต และทำงานเพื่อคุณเพื่อให้เราทุกคนเติบโตไปด้วยกัน ฟรีสำหรับการใช้งานส่วนตัว และเป็นของคุณ",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "พีซีแต่ละเครื่องไม่เหมือนกัน หากมีอะไรรู้สึกแปลกๆ หรือคุณมีไอเดียทำให้ GreenCube ดีขึ้น ส่งอีเมลหาผมได้โดยตรง ผมอ่านทุกข้อความ"
 }

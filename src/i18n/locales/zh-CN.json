@@ -1720,5 +1720,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**聊天中的表格。** 要一个表格，它就直接出现在回答里，修改之后也一样。",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**一封接一封的邮件。** 连接 Gmail 后，你要的每封邮件都有自己的卡片和发送按钮。",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**记得你粘贴的内容。** 粘贴一段长文字，之后在聊天中还可以再问。",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和代码修改更快。** 多个模型在你的显卡上写得更快。使用 NVIDIA 显卡时，GreenCube 会在后台下载一次新引擎。"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和代码修改更快。** 多个模型在你的显卡上写得更快。使用 NVIDIA 显卡时，GreenCube 会在后台下载一次新引擎。",
+  "Free for personal use": "个人使用免费",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "无需账号。一切都在这台电脑本地运行，没有使用限制，也没有订阅费。",
+  "Support GreenCube": "支持 GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube 是免费的。如果它对你有帮助，欢迎请我们喝杯咖啡支持我们的工作。",
+  "Buy us a coffee": "请我们喝杯咖啡",
+  "We couldn't open the support page.": "无法打开支持页面。",
+  "Anonymous weekly count": "匿名每周计数",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "每周仅发送一次应用版本、操作系统和安装周次，以了解有多少人在使用 GreenCube。无账号、无设备 ID、不保存 IP、不发送聊天内容。",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "科技巨头想独占 AI，把它锁在订阅付费之后，并控制每个人如何使用它。我打造 GreenCube 是因为未来属于每一个人：一个运行在你自己电脑上、保护聊天隐私、离线可用、为你服务、让我们共同繁荣的 AI。它对个人使用免费，完全属于你。",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "每台电脑都不一样。如果有什么地方不对劲，或者你有让 GreenCube 变得更好的想法，请直接给我发邮件。每一封我都会看。"
 }
