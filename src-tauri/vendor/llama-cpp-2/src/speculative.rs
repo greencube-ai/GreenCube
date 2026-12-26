@@ -30,16 +30,26 @@ pub enum SpeculativeKind {
 }
 
 impl SpeculativeKind {
-    /// Read the draft GGUF header metadata to determine the matching speculative method.
+    /// Read the draft GGUF header metadata to determine the matching speculative method,
+    /// with a filename fallback for MTP drafters (such as Gemma 4 MTP) whose GGUF tensor
+    /// names do not match llama.cpp's Qwen/DeepSeek `nextn.eh_proj.weight` heuristic.
     #[must_use]
     pub fn infer_from_gguf(draft_path: &Path) -> Self {
-        let Some(raw) = draft_path.to_str() else {
-            return Self::Simple;
-        };
-        let Ok(c_path) = CString::new(raw) else {
-            return Self::Simple;
-        };
-        let code = unsafe { llama_cpp_sys_2::llama_rs_speculative_kind_from_gguf(c_path.as_ptr()) };
+        let code = draft_path
+            .to_str()
+            .and_then(|raw| CString::new(raw).ok())
+            .map_or(0, |c_path| unsafe {
+                llama_cpp_sys_2::llama_rs_speculative_kind_from_gguf(c_path.as_ptr())
+            });
+        let fname = draft_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        Self::from_code_or_filename(code, &fname)
+    }
+
+    #[must_use]
+    fn from_code_or_filename(code: i32, lower_filename: &str) -> Self {
         match code {
             1 => Self::Mtp,
             2 => Self::DFlash,
@@ -47,7 +57,29 @@ impl SpeculativeKind {
             4 => Self::DSpark,
             5 => Self::LiliCorr,
             6 => Self::Eagle3,
-            _ => Self::Simple,
+            _ => {
+                if lower_filename.contains("dflash2") {
+                    Self::DFlash2
+                } else if lower_filename.contains("dflash") {
+                    Self::DFlash
+                } else if lower_filename.contains("dspark") {
+                    Self::DSpark
+                } else if lower_filename.contains("lilicorr") {
+                    Self::LiliCorr
+                } else if lower_filename.contains("eagle3") || lower_filename.contains("eagle-3") {
+                    Self::Eagle3
+                } else if lower_filename.starts_with("mtp-")
+                    || lower_filename.starts_with("mtp_")
+                    || lower_filename.contains("-mtp-")
+                    || lower_filename.contains("-mtp.")
+                    || lower_filename.contains("_mtp_")
+                    || lower_filename.contains("_mtp.")
+                {
+                    Self::Mtp
+                } else {
+                    Self::Simple
+                }
+            }
         }
     }
 
@@ -352,4 +384,35 @@ mod tests {
     static_assertions::assert_impl_all!(MtpSpeculative<'static>: Send);
     // This would be unsound, see `impl Send for MtpSpeculative`.
     static_assertions::assert_not_impl_any!(MtpSpeculative<'static>: Sync);
+
+    #[test]
+    fn gguf_kind_fallback_classifies_gemma4_mtp_and_dflash_drafters() {
+        // Gemma 4 MTP files do not use Qwen/DeepSeek's `nextn.eh_proj.weight` tensor name,
+        // so llama.cpp's metadata heuristic returns 0; filename fallback must recover Mtp.
+        for mtp in [
+            "mtp-gemma-4-e2b-it-q8_0.gguf",
+            "mtp-gemma-4-e4b-it-q8_0.gguf",
+            "mtp-gemma-4-12b-it-q8_0.gguf",
+            "mtp-gemma-4-26b-a4b-it-q8_0.gguf",
+            "qwen3.5-4b-mtp-q4_k.gguf",
+        ] {
+            assert_eq!(SpeculativeKind::from_code_or_filename(0, mtp), SpeculativeKind::Mtp);
+        }
+        assert_eq!(
+            SpeculativeKind::from_code_or_filename(2, "gemma-4-12b-it-dflash-q4_k_m.gguf"),
+            SpeculativeKind::DFlash
+        );
+        assert_eq!(
+            SpeculativeKind::from_code_or_filename(0, "qwen4-35b-a3b-dflash2-q4_k_m.gguf"),
+            SpeculativeKind::DFlash2
+        );
+        assert_eq!(
+            SpeculativeKind::from_code_or_filename(0, "llama-3.1-8b-eagle3-q8_0.gguf"),
+            SpeculativeKind::Eagle3
+        );
+        assert_eq!(
+            SpeculativeKind::from_code_or_filename(0, "tiny-draft-0.5b-q4_k_m.gguf"),
+            SpeculativeKind::Simple
+        );
+    }
 }
