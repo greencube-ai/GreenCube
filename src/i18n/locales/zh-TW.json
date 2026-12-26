@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "比推薦模型更輕更快——能力稍弱一點。",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "聰明得多，而且依然很快：對你的顯示卡來說太大，但大部分會閒置在記憶體中，直到需要時才用。",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "更聰明，也更慢：對你的顯示卡來說太大，所以一部分在處理器上執行。",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta 的 30B，檔案更小。擅長寫程式，適合 16 GB 顯示卡。",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta 的 30B。擅長寫程式，適合 24 GB 顯示卡。",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "比推薦模型更重、稍微聰明一點——在你的電腦上執行較慢。",
   "Needs a stronger computer": "需要更強的電腦",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "更聰明，但需要約 {ram} GB 記憶體——超過這台電腦的容量。",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**聊天中的表格。** 要一個表格，它就直接出現在回答裡，修改之後也一樣。",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**一封接一封的郵件。** 連接 Gmail 後，你要的每封郵件都有自己的卡片和傳送按鈕。",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**記得你貼上的內容。** 貼上一段長文字，之後在聊天中還可以再問。",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和程式碼修改更快。** 多個模型在你的顯示卡上寫得更快。使用 NVIDIA 顯示卡時，GreenCube 會在背景下載一次新引擎。",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta 的 30B，檔案更小。擅長寫程式，適合 16 GB 顯示卡。",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta 的 30B。擅長寫程式，適合 24 GB 顯示卡。"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和程式碼修改更快。** 多個模型在你的顯示卡上寫得更快。使用 NVIDIA 顯示卡時，GreenCube 會在背景下載一次新引擎。"
 }

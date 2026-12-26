@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "Lichter en sneller dan het aanbevolen model — iets minder krachtig.",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "Veel slimmer, en toch snel: te groot voor je videokaart, maar het meeste ligt ongebruikt in het geheugen tot het nodig is.",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "Slimmer en trager: te groot voor je videokaart, dus een deel draait op je processor.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta's 30B in een kleiner bestand. Sterk in programmeren, voor videokaarten van 16 GB.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta's 30B. Sterk in programmeren, voor videokaarten van 24 GB.",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "Zwaarder en iets slimmer dan het aanbevolen model — draait trager op je pc.",
   "Needs a stronger computer": "Heeft een sterkere computer nodig",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "Slimmer, maar heeft ongeveer {ram} GB RAM nodig — meer dan deze computer heeft.",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Tabellen in de chat.** Vraag om een tabel en die staat direct in het antwoord, ook nadat je hem hebt aangepast.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**De ene e-mail na de andere.** Met Gmail gekoppeld krijgt elke e-mail die je vraagt een eigen kaart met een knop Verzenden.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Onthoudt wat je plakt.** Plak een lange tekst en vraag er later in de chat nog eens naar.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Snellere tabellen en codewijzigingen.** Verschillende modellen schrijven ze sneller op je grafische kaart. Met een NVIDIA-kaart downloadt GreenCube de nieuwe engine één keer, op de achtergrond.",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta's 30B in een kleiner bestand. Sterk in programmeren, voor videokaarten van 16 GB.",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta's 30B. Sterk in programmeren, voor videokaarten van 24 GB."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Snellere tabellen en codewijzigingen.** Verschillende modellen schrijven ze sneller op je grafische kaart. Met een NVIDIA-kaart downloadt GreenCube de nieuwe engine één keer, op de achtergrond."
 }

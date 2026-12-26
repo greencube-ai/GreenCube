@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "Mais leve e mais rápido que o recomendado — um pouco menos capaz.",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "Bem mais inteligente e ainda rápido: grande demais para a sua placa de vídeo, mas quase tudo fica na memória sem uso até ser necessário.",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "Mais inteligente e mais lento: grande demais para a sua placa de vídeo, então parte roda no processador.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "O 30B da Meta num arquivo menor. Forte em código, para placas de vídeo de 16 GB.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "O 30B da Meta. Forte em código, para placas de vídeo de 24 GB.",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "Mais pesado e um pouco mais inteligente que o recomendado — roda mais devagar no seu PC.",
   "Needs a stronger computer": "Precisa de um computador mais forte",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "Mais inteligente, mas precisa de cerca de {ram} GB de RAM — mais do que este computador tem.",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Tabelas no chat.** Peça uma tabela e ela aparece direto na resposta, mesmo depois de você alterá-la.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Um e-mail atrás do outro.** Com o Gmail conectado, cada e-mail que você pede ganha seu próprio cartão com um botão Enviar.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Lembra o que você cola.** Cole um texto longo e pergunte sobre ele de novo mais adiante no chat.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Tabelas e alterações de código mais rápidas.** Vários modelos as escrevem mais rápido na sua placa de vídeo. Com uma placa NVIDIA, o GreenCube baixa o novo motor uma única vez, em segundo plano.",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "O 30B da Meta num arquivo menor. Forte em código, para placas de vídeo de 16 GB.",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "O 30B da Meta. Forte em código, para placas de vídeo de 24 GB."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Tabelas e alterações de código mais rápidas.** Vários modelos as escrevem mais rápido na sua placa de vídeo. Com uma placa NVIDIA, o GreenCube baixa o novo motor uma única vez, em segundo plano."
 }

@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "추천 모델보다 가볍고 빠름 — 능력은 조금 낮습니다.",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "훨씬 똑똑하면서도 빠름: 그래픽 카드에 비해 너무 크지만, 대부분은 필요할 때까지 메모리에서 쉬고 있습니다.",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "더 똑똑하지만 느림: 그래픽 카드에 비해 너무 커서 일부가 프로세서에서 실행됩니다.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta의 30B를 더 작은 파일에 담았습니다. 코딩에 강하며, 16GB 그래픽 카드용입니다.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta의 30B. 코딩에 강하며, 24GB 그래픽 카드용입니다.",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "추천 모델보다 무겁고 조금 더 똑똑함 — 내 PC에서는 느리게 실행됩니다.",
   "Needs a stronger computer": "더 강한 컴퓨터 필요",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "더 똑똑하지만 약 {ram}GB RAM이 필요합니다 — 이 컴퓨터보다 많습니다.",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**채팅 안의 표.** 표를 요청하면 답변 안에 바로 나타나며, 수정한 뒤에도 그대로입니다.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**이메일을 하나씩 계속.** Gmail이 연결되어 있으면 요청한 이메일마다 보내기 버튼이 있는 카드가 생깁니다.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**붙여넣은 내용을 기억합니다.** 긴 글을 붙여넣고 채팅 뒷부분에서 다시 질문하세요.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**더 빠른 표와 코드 수정.** 여러 모델이 그래픽 카드에서 이를 더 빠르게 작성합니다. NVIDIA 카드에서는 GreenCube가 새 엔진을 백그라운드에서 한 번만 다운로드합니다.",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta의 30B를 더 작은 파일에 담았습니다. 코딩에 강하며, 16GB 그래픽 카드용입니다.",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta의 30B. 코딩에 강하며, 24GB 그래픽 카드용입니다."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**더 빠른 표와 코드 수정.** 여러 모델이 그래픽 카드에서 이를 더 빠르게 작성합니다. NVIDIA 카드에서는 GreenCube가 새 엔진을 백그라운드에서 한 번만 다운로드합니다."
 }
