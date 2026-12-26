@@ -3,8 +3,10 @@
 //! The agent is the person's own choice; GreenCube is the model under it (see
 //! `model_server`). Setting one up adds GreenCube to that agent's own settings
 //! as one more provider, merged into what is there: the person's other
-//! providers, keys and choices stay as they were. Then the terminal runs the
-//! agent's install when it is missing, and the agent on GreenCube's model.
+//! providers, keys and choices stay as they were. An agent that takes its model
+//! from the environment gets it only in this terminal, and no file of theirs is
+//! written. Then the terminal runs the agent's install when it is missing, and
+//! the agent on GreenCube's model.
 //!
 //! Each agent's settings format comes from its own documentation (December
 //! 2026). An agent that changes its format again breaks only its own setup
@@ -36,15 +38,23 @@ struct Agent {
     exe: &'static str,
     install: &'static [&'static str],
     launch: &'static str,
-    /// Adds GreenCube to the agent's settings, with the window this PC gives the
-    /// model and the model's name. Returns a note when the person has to do
-    /// something by hand.
-    setup: fn(&ServerInfo, u32, &str) -> Result<Option<String>, String>,
+    /// Adds GreenCube to the agent, with the window this PC gives the model and the
+    /// model's name.
+    setup: fn(&ServerInfo, u32, &str) -> Result<Ready, String>,
     /// The window its first question needs, with room for the answer. Measured on
     /// 17 Dec with Cube 4B: OpenCode sends about 10,300 tokens before the first word
     /// (12 tools), Pi about 1,500 (4 tools). Under this the agent cannot start, and
     /// OpenCode only says that its compaction cannot shrink the request.
     needs_window: u32,
+}
+
+/// What an agent needs beside its settings file.
+#[derive(Default)]
+struct Ready {
+    /// Said to the person when they have to do something by hand.
+    note: Option<String>,
+    /// Set in the agent's terminal and nowhere else.
+    env: Vec<(&'static str, String)>,
 }
 
 const AGENTS: &[Agent] = &[
@@ -68,6 +78,26 @@ const AGENTS: &[Agent] = &[
         launch: "pi --model greencube/greencube",
         setup: setup_pi,
         needs_window: 4_096,
+    },
+    Agent {
+        id: "claude-code",
+        name: "Claude Code",
+        blurb: "Anthropic's agent, on your own model",
+        exe: "claude",
+        install: &["npm install -g @anthropic-ai/claude-code"],
+        launch: "claude",
+        setup: setup_claude_code,
+        needs_window: 24_576,
+    },
+    Agent {
+        id: "crush",
+        name: "Crush",
+        blurb: "A colourful agent for the terminal",
+        exe: "crush",
+        install: &["npm install -g @charmland/crush"],
+        launch: "crush",
+        setup: setup_crush,
+        needs_window: 12_288,
     },
 ];
 
@@ -170,10 +200,11 @@ pub struct AgentSetup {
     model: Option<String>,
 }
 
-/// Where npm installs agents for one person. Not always on the PATH GreenCube
-/// started with (Node.js installed after it, say).
+/// Where npm and the agents' own installers put agents for one person. Not always on
+/// the PATH GreenCube started with (Node.js installed after it, say).
 fn install_folders() -> Vec<PathBuf> {
-    std::env::var_os("APPDATA").map(|app_data| PathBuf::from(app_data).join("npm")).into_iter().collect()
+    let npm = std::env::var_os("APPDATA").map(|app_data| PathBuf::from(app_data).join("npm"));
+    npm.into_iter().chain([home().join(".local").join("bin")]).collect()
 }
 
 /// The PATH folders, then the install folders the PATH lacks.
@@ -202,7 +233,7 @@ fn on_path(exe: &str) -> bool {
     search_folders().iter().any(|folder| names.iter().any(|name| folder.join(name).is_file()))
 }
 
-/// Both agents install with npm, which comes with Node.js.
+/// The agents install with npm, which comes with Node.js.
 const NEEDS: &str = "Node.js";
 
 fn node_ready() -> bool {
@@ -270,7 +301,7 @@ fn setup(app: AppHandle, id: &str) -> Result<AgentSetup, String> {
     };
     let window = room_for(&app, agent, &path)?;
     let shown = model_name(&app).unwrap_or_else(|| "Local model".to_string());
-    let note = (agent.setup)(&server, window, &shown)?;
+    let ready = (agent.setup)(&server, window, &shown)?;
     let mut lines = Vec::new();
     if !on_path(agent.exe) {
         if !node_ready() {
@@ -279,12 +310,12 @@ fn setup(app: AppHandle, id: &str) -> Result<AgentSetup, String> {
         lines.extend(agent.install.iter().map(|line| line.to_string()));
     }
     lines.push(agent.launch.to_string());
-    let mut env = BTreeMap::new();
+    let mut env: BTreeMap<String, String> = ready.env.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
     if let Some(path) = agent_path() {
         env.insert("PATH".to_string(), path);
     }
     log::info!("Coding agent set up: {} on {}", agent.name, server.base_url);
-    Ok(AgentSetup { lines, env, note, server, window, model: Some(shown) })
+    Ok(AgentSetup { lines, env, note: ready.note, server, window, model: Some(shown) })
 }
 
 /// The window for this agent, or why it cannot start. The window is fixed when the
@@ -347,6 +378,12 @@ fn thousands(n: u32) -> String {
 
 // ---- Each agent's settings ---------------------------------------------------
 
+impl Ready {
+    fn told(note: String) -> Self {
+        Self { note: Some(note), ..Self::default() }
+    }
+}
+
 fn home() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -393,11 +430,11 @@ fn object_at<'a>(value: &'a mut Value, key: &str) -> &'a mut serde_json::Map<Str
     value[key].as_object_mut().expect("just made an object")
 }
 
-fn setup_opencode(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<String>, String> {
+fn setup_opencode(server: &ServerInfo, window: u32, shown: &str) -> Result<Ready, String> {
     let folder = config_home().join("opencode");
     let plain = folder.join("opencode.json");
     if !plain.exists() && folder.join("opencode.jsonc").exists() {
-        return Ok(Some(format!(
+        return Ok(Ready::told(format!(
             "Your OpenCode settings have comments (opencode.jsonc), so GreenCube did not edit them. Add a provider \"greencube\" with the package @opencode/ai/providers/openai-compatible and baseURL {}.",
             server.base_url
         )));
@@ -424,12 +461,11 @@ fn setup_opencode(server: &ServerInfo, window: u32, shown: &str) -> Result<Optio
             }),
         );
     })?;
-    Ok(kept_default.map(|theirs| {
-        format!("OpenCode still opens on your default model ({theirs}). Type /models and pick {shown} under {PROVIDER_NAME}.")
-    }))
+    let note = kept_default.map(|theirs| format!("OpenCode still opens on your default model ({theirs}). Type /models and pick {shown} under {PROVIDER_NAME}."));
+    Ok(Ready { note, ..Ready::default() })
 }
 
-fn setup_pi(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<String>, String> {
+fn setup_pi(server: &ServerInfo, window: u32, shown: &str) -> Result<Ready, String> {
     let folder = std::env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".pi").join("agent"));
@@ -444,7 +480,74 @@ fn setup_pi(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<Stri
             }),
         );
     })?;
-    Ok(None)
+    Ok(Ready::default())
+}
+
+/// It takes its model from the environment (code.claude.com/docs/en/env-vars), so
+/// nothing of the person's is written: in any other terminal it is as it was, signed
+/// in to their own account.
+fn setup_claude_code(server: &ServerInfo, window: u32, _shown: &str) -> Result<Ready, String> {
+    let folder = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
+    let settings = folder.join("settings.json");
+    // An address in their settings wins over the terminal's.
+    let theirs = std::fs::read_to_string(&settings).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|settings| {
+        settings["env"]["ANTHROPIC_BASE_URL"].as_str().map(str::to_string)
+    });
+    let note = theirs.map(|theirs| format!("Your own settings send this agent to {theirs}. To use {PROVIDER_NAME}, take ANTHROPIC_BASE_URL out of {}.", settings.display()));
+    Ok(Ready { note, env: claude_code_env(&server.base_url, window) })
+}
+
+fn claude_code_env(base_url: &str, window: u32) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        // It adds /v1/messages itself.
+        ("ANTHROPIC_BASE_URL", base_url.trim_end_matches('/').trim_end_matches("/v1").to_string()),
+        ("ANTHROPIC_AUTH_TOKEN", API_KEY.to_string()),
+        ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", window.to_string()),
+        ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", MAX_OUTPUT.min(window / 3).to_string()),
+        // Its first line changes with every message otherwise, and the model reads the whole prompt again.
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+    ];
+    // Every name it asks for a model by is the one model here.
+    let names = ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"];
+    env.extend(names.map(|name| (name, MODEL_ID.to_string())));
+    env
+}
+
+fn setup_crush(server: &ServerInfo, window: u32, shown: &str) -> Result<Ready, String> {
+    let folder = std::env::var_os("CRUSH_GLOBAL_CONFIG").map(PathBuf::from).unwrap_or_else(|| config_home().join("crush"));
+    let mut kept_default = None;
+    merge_json(&folder.join("crush.json"), |settings| kept_default = add_to_crush(settings, &server.base_url, window, shown))?;
+    let note = kept_default.map(|theirs| format!("Crush still opens on your own model ({theirs}). Press Ctrl+L and pick {shown} under {PROVIDER_NAME}."));
+    Ok(Ready { note, ..Ready::default() })
+}
+
+/// GreenCube as one more provider. Returns the model they chose before, which stays.
+fn add_to_crush(settings: &mut Value, base_url: &str, window: u32, shown: &str) -> Option<String> {
+    object_at(settings, "providers").insert(
+        PROVIDER_ID.to_string(),
+        json!({
+            "name": PROVIDER_NAME,
+            "type": "openai-compat",
+            "base_url": base_url,
+            "api_key": API_KEY,
+            "models": [{ "id": MODEL_ID, "name": shown, "context_window": window, "default_max_tokens": MAX_OUTPUT.min(window / 3) }]
+        }),
+    );
+    // It works with two, one for small jobs like a chat's title.
+    let models = object_at(settings, "models");
+    let mut theirs = None;
+    for size in ["large", "small"] {
+        let chosen = models.get(size).filter(|model| model["provider"] != PROVIDER_ID).and_then(|model| model["model"].as_str());
+        match chosen {
+            Some(model) if size == "large" => theirs = Some(model.to_string()),
+            Some(_) => {}
+            None => {
+                models.insert(size.to_string(), json!({ "model": MODEL_ID, "provider": PROVIDER_ID }));
+            }
+        }
+    }
+    theirs
 }
 
 #[cfg(test)]
@@ -467,6 +570,29 @@ mod tests {
         }
         let opencode = AGENTS.iter().find(|agent| agent.id == "opencode").unwrap();
         assert!(opencode.needs_window > 10_300, "OpenCode's first question is about 10,300 tokens");
+    }
+
+    #[test]
+    fn an_agent_run_by_the_environment_asks_for_one_model_only() {
+        let env: BTreeMap<_, _> = claude_code_env("http://127.0.0.1:8765/v1", 24_576).into_iter().collect();
+        assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8765");
+        assert_eq!(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "24576");
+        assert!(env.iter().filter(|(name, _)| name.ends_with("_MODEL")).all(|(_, model)| model == MODEL_ID));
+    }
+
+    #[test]
+    fn crush_keeps_the_model_they_chose() {
+        let add = |settings: &mut Value| add_to_crush(settings, "http://127.0.0.1:8765/v1", 16_384, "Cube 4B");
+        let mut new = json!({});
+        assert_eq!(add(&mut new), None);
+        assert_eq!(new["models"]["large"]["provider"], PROVIDER_ID);
+        assert_eq!(new["models"]["small"]["model"], MODEL_ID);
+        assert_eq!(add(&mut new), None, "ours from the last time is not theirs");
+        let mut chosen = json!({ "models": { "large": { "model": "big", "provider": "own" } }, "providers": { "own": { "api_key": "k" } } });
+        assert_eq!(add(&mut chosen).as_deref(), Some("big"));
+        assert_eq!(chosen["models"]["large"]["model"], "big");
+        assert_eq!(chosen["providers"]["own"]["api_key"], "k");
+        assert_eq!(chosen["providers"][PROVIDER_ID]["models"][0]["context_window"], 16_384);
     }
 
     #[test]
