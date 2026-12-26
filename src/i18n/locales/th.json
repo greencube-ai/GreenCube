@@ -1718,5 +1718,7 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**ตารางในแชต** ขอตาราง แล้วตารางจะแสดงในคำตอบทันที แม้หลังจากที่คุณแก้ไขแล้ว",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**อีเมลฉบับแล้วฉบับเล่า** เมื่อเชื่อมต่อ Gmail อีเมลทุกฉบับที่คุณขอจะมีการ์ดของตัวเองพร้อมปุ่มส่ง",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**จำสิ่งที่คุณวางไว้** วางข้อความยาว แล้วถามถึงอีกครั้งในภายหลังในแชตได้",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**ตารางและการแก้โค้ดเร็วขึ้น** หลายโมเดลเขียนได้เร็วขึ้นบนการ์ดจอของคุณ หากใช้การ์ด NVIDIA GreenCube จะดาวน์โหลดเอนจินใหม่ครั้งเดียวในเบื้องหลัง"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**ตารางและการแก้โค้ดเร็วขึ้น** หลายโมเดลเขียนได้เร็วขึ้นบนการ์ดจอของคุณ หากใช้การ์ด NVIDIA GreenCube จะดาวน์โหลดเอนจินใหม่ครั้งเดียวในเบื้องหลัง",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B ของ Meta ในไฟล์ที่เล็กลง เก่งเรื่องเขียนโค้ด สำหรับการ์ดจอ 16 GB",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B ของ Meta เก่งเรื่องเขียนโค้ด สำหรับการ์ดจอ 24 GB"
 }

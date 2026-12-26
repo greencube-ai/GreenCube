@@ -1718,5 +1718,7 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Таблиці в чаті.** Попросіть таблицю, і вона з'явиться просто у відповіді, також після змін.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Лист за листом.** Якщо підключено Gmail, кожен лист отримує власну картку з кнопкою «Надіслати».",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Пам'ятає те, що ви вставили.** Вставте довгий текст і запитайте про нього знову пізніше в чаті.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Швидші таблиці та зміни коду.** Кілька моделей пишуть їх швидше на вашій відеокарті. З карткою NVIDIA GreenCube один раз завантажить новий рушій у фоні."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Швидші таблиці та зміни коду.** Кілька моделей пишуть їх швидше на вашій відеокарті. З карткою NVIDIA GreenCube один раз завантажить новий рушій у фоні.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B від Meta в меншому файлі. Сильний у програмуванні, для відеокарт на 16 ГБ.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B від Meta. Сильний у програмуванні, для відеокарт на 24 ГБ."
 }

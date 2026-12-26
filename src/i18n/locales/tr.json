@@ -1718,5 +1718,7 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Sohbette tablolar.** Bir tablo isteyin, doğrudan yanıtın içinde görünsün; değiştirdikten sonra da orada kalır.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Art arda e-postalar.** Gmail bağlıyken istediğiniz her e-posta, Gönder düğmesi olan kendi kartını alır.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Yapıştırdığınızı unutmaz.** Uzun bir metin yapıştırın ve sohbetin ilerleyen kısmında yeniden sorun.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Daha hızlı tablolar ve kod değişiklikleri.** Birkaç model bunları ekran kartınızda daha hızlı yazar. NVIDIA kartı varsa GreenCube yeni motoru arka planda bir kez indirir."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Daha hızlı tablolar ve kod değişiklikleri.** Birkaç model bunları ekran kartınızda daha hızlı yazar. NVIDIA kartı varsa GreenCube yeni motoru arka planda bir kez indirir.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "Meta'nın 30B modeli, daha küçük bir dosyada. Kodlamada güçlü, 16 GB ekran kartları için.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "Meta'nın 30B modeli. Kodlamada güçlü, 24 GB ekran kartları için."
 }
