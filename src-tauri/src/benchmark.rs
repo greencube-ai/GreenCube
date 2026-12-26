@@ -130,6 +130,7 @@ fn save_result(result: &BenchmarkResult) {
 /// (a friend's GTX 1650, 2026-09-23 log: 3-5 tok/s recorded, ~20 in real
 /// chats). With an engine already resident, use `benchmark_engine`.
 pub fn run_benchmark(model_path: &str) -> BenchmarkResult {
+    let _plain = crate::engine_tuning::plain();
     let mut result = new_result(model_path);
     let load_start = Instant::now();
     let loaded = match crate::runtime::load_model(model_path) {
@@ -199,6 +200,13 @@ pub(crate) fn benchmark_engine(
         result.error = Some(NOT_RESIDENT.to_string());
         return result;
     };
+    // An engine running as somebody set it says nothing about this computer: never timed on
+    // its own, and when asked for, shown but not kept.
+    let by_hand = crate::engine_tuning::runs_by_hand();
+    if by_hand && !wait {
+        result.error = Some(NOT_RESIDENT.to_string());
+        return result;
+    }
     result.model_load_ms = None;
     result.acceleration_mode = ls.acceleration().label().to_string();
     let on_gpu = ls.on_gpu();
@@ -206,6 +214,9 @@ pub(crate) fn benchmark_engine(
         return result;
     };
     drop(guard);
+    if by_hand {
+        return result;
+    }
     compare_with_processor(&mut result, model_path, on_gpu);
     finish(result, &sample)
 }

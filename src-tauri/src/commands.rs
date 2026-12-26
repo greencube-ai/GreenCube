@@ -720,6 +720,9 @@ pub fn ctx_size_for(model_path: &str) -> u32 {
         (None, Some(t)) => t,
         (None, None) => 8_192,
     };
+    if let Some(chosen) = crate::engine_tuning::window_for(filename) {
+        return limit.min(chosen);
+    }
     if let Some(card_window) = crate::runtime::window_on_card() {
         if !crate::runtime::is_partial_gpu_offload() {
             return limit.min(card_window);
@@ -20609,6 +20612,8 @@ fn load_model_with_fallback(path: &str) -> Result<LoadedModel, String> {
     if let Ok(mut slot) = FREE_BEFORE_LOAD.lock() {
         *slot = Some((path.to_string(), free_before));
     }
+    crate::engine_tuning::use_for(path);
+    let _trial = crate::engine_tuning::trial();
     let loaded = runtime::load_model(path).map_err(|e| e.to_string())?;
     log::info!("Model load path selected: {}", loaded.acceleration.label());
     let use_gpu = !matches!(loaded.acceleration, runtime::AccelerationMode::Cpu);
@@ -20616,6 +20621,9 @@ fn load_model_with_fallback(path: &str) -> Result<LoadedModel, String> {
         crate::cuda_check::model_loaded(path);
     }
     crate::inference::load_mtp_companion(loaded.backend, &loaded.model, path, use_gpu);
+    if crate::engine_tuning::window().is_some() {
+        crate::inference::make_room_for_chosen_window(loaded.backend, &loaded.model, ctx_size_for(path));
+    }
     Ok(LoadedModel {
         backend: loaded.backend,
         model: loaded.model,

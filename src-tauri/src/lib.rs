@@ -144,6 +144,7 @@ pub mod shortlist;
 pub mod draft_depth;
 pub mod cuda_check;
 pub mod engine_backends;
+pub mod engine_tuning;
 pub mod folder_tidy;
 pub mod mail_digest;
 pub mod pc_facts;
@@ -818,6 +819,9 @@ pub fn run() {
             commands::image_reading_available,
             commands::get_direct_mode_settings,
             commands::set_direct_mode_settings,
+            engine_tuning::get_engine_tuning,
+            engine_tuning::set_engine_tuning,
+            engine_tuning::restart_tuned_engine,
             commands::get_cloud_api_settings,
             commands::set_cloud_api_settings,
             commands::test_cloud_api_connection,

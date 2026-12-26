@@ -7,6 +7,7 @@ import { memoryNeededGb, runsOnThisPc } from "../../lib/modelFit";
 import { byPopularity } from "../../lib/modelPopularity";
 import ConfirmDialog from "../ConfirmDialog";
 import TurtleMood from "../brand/TurtleMood";
+import TunePage from "./TunePage";
 import { Btn, Card, Chip, Fine, Lead, LinkBtn, PageTitle, Problem, Row, gb, rawError } from "./ui";
 
 // "Engine": the AI that writes the answers. ONE setting. The picker in the chat
@@ -56,6 +57,7 @@ export default function EnginePage({
   const [replacingId, setReplacingId] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
   const [showFolders, setShowFolders] = useState(false);
+  const [tuning, setTuning] = useState(false);
 
   useEffect(() => {
     function read() {
@@ -148,6 +150,10 @@ export default function EnginePage({
       ? t("Picked for your {ram} GB of memory and {vram} GB graphics card.", { ram: hardware.total_ram_gb, vram: hardware.gpu_vram_gb })
       : t("Picked for your {ram} GB of memory.", { ram: hardware.total_ram_gb })
     : "";
+
+  if (tuning && answering) {
+    return <TunePage engine={answering} onBack={() => setTuning(false)} />;
+  }
 
   return (
     <>
@@ -301,6 +307,14 @@ export default function EnginePage({
       )}
 
       <Card>
+        {answering && (
+          <Row
+            label={t("Fine-tune")}
+            sub={t("Set the style, context length, KV cache, layers and more yourself.")}
+          >
+            <Btn onClick={() => setTuning(true)}>{t("Open")}</Btn>
+          </Row>
+        )}
         <Row
           label={t("More engines")}
           sub={t("Others that run on this PC, and ones that need a stronger one.")}
