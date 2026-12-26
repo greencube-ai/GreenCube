@@ -87,6 +87,11 @@ pub struct Served<'a> {
 pub trait ModelHost: Send + Sync + 'static {
     /// Lends the model to `reply`, or says why there is none (shown to the client).
     fn lend(&self, reply: &mut dyn FnMut(&Served)) -> Result<(), String>;
+
+    /// The window of the model in memory, when that is known without waiting for a reply to end.
+    fn window(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The app's model for coding agents (`coding_agents::coding_model`): the one chosen
@@ -109,6 +114,12 @@ impl ModelHost for AppModel {
             .ok_or("The model changed while this request waited. Send it again.")?;
         reply(&Served { backend: loaded.backend(), model: loaded.model(), n_ctx: loaded.context_size(), file: &path });
         Ok(())
+    }
+
+    fn window(&self) -> Option<u32> {
+        let state = self.0.state::<AppState>();
+        let loaded = state.loaded.try_lock().ok()?;
+        loaded.as_ref().map(|loaded| crate::inference::window_now(loaded.model(), loaded.context_size()))
     }
 }
 
@@ -388,11 +399,14 @@ fn answer(host: &dyn ModelHost, mut stream: TcpStream) {
     }
     match (request.method.as_str(), request.path.trim_end_matches('/')) {
         ("GET", "" | "/health" | "/v1") => send_json(&mut stream, 200, &json!({ "status": "ok", "model": MODEL_ID })),
-        ("GET", "/v1/models") => send_json(
-            &mut stream,
-            200,
-            &json!({ "object": "list", "data": [{ "id": MODEL_ID, "object": "model", "created": 0, "owned_by": "greencube" }] }),
-        ),
+        ("GET", "/v1/models") => {
+            let mut model = json!({ "id": MODEL_ID, "object": "model", "created": 0, "owned_by": "greencube" });
+            // Agents that ask plan their work to it; the rest would guess a far larger one.
+            if let Some(window) = host.window() {
+                model["context_length"] = json!(window);
+            }
+            send_json(&mut stream, 200, &json!({ "object": "list", "data": [model] }));
+        }
         ("POST", "/v1/messages/count_tokens") => chat(host, Format::Messages, true, &request.body, &mut stream),
         (method, path) => match Format::at(path).filter(|_| method == "POST") {
             Some(format) => chat(host, format, false, &request.body, &mut stream),
