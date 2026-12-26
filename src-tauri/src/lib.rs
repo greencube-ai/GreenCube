@@ -88,6 +88,7 @@ pub mod code_sandbox;
 pub mod code_templates;
 pub mod dav;
 pub mod mail;
+pub mod weekly_ping;
 pub mod pro_code;
 pub mod site_kit;
 pub mod pro_plan;
@@ -459,6 +460,10 @@ pub fn run() {
             );
 
             let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+            weekly_ping::start_background(
+                std::sync::Arc::clone(&db),
+                app.package_info().version.to_string(),
+            );
             commands::init_online_mode_from_settings(&db);
             // Load user-configured model folders BEFORE startup model discovery
             // so engines stored outside the default folder are found at launch.
@@ -890,6 +895,8 @@ pub fn run() {
             commands::save_logs_bundle,
             commands::online_feature_ready,
             commands::get_account_gate,
+            weekly_ping::get_anon_weekly_ping_enabled,
+            weekly_ping::set_anon_weekly_ping_enabled,
             commands::cache_account_entitlement,
             commands::clear_account_entitlement,
             commands::oauth_loopback_start,

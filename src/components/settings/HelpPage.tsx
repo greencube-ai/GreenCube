@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { t, tr } from "../../i18n";
 import { CHECK_FOR_UPDATE, UPDATE_CHECKED } from "../UpdateBanner";
 import ConfirmDialog from "../ConfirmDialog";
-import { Btn, Card, Fine, Lead, LinkBtn, PageTitle, Problem, Row, emailUs, rawError } from "./ui";
+import { Btn, Card, Fine, Lead, LinkBtn, PageTitle, Problem, Row, Seg, emailUs, rawError } from "./ui";
 
 // "Help": a person to write to, the logs to send them, the tour, the version
 // and updates, the licences, and deleting every chat. Short on purpose.
@@ -27,6 +27,7 @@ export default function HelpPage({
   const [savedTo, setSavedTo] = useState<string | null>(null);
   const [logsProblem, setLogsProblem] = useState<Trouble | null>(null);
   const [update, setUpdate] = useState<"idle" | "checking" | "latest" | "found" | "failed">("idle");
+  const [weeklyPingEnabled, setWeeklyPingEnabled] = useState<boolean | null>(null);
   // null = not counted (yet, or the count failed).
   const [chatCount, setChatCount] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -55,6 +56,22 @@ export default function HelpPage({
       .catch(() => setChatCount(null));
   }
   useEffect(countChats, []);
+
+  useEffect(() => {
+    invoke<boolean>("get_anon_weekly_ping_enabled")
+      .then(setWeeklyPingEnabled)
+      .catch(() => setWeeklyPingEnabled(true));
+  }, []);
+
+  async function toggleWeeklyPing(enabled: boolean) {
+    const previous = weeklyPingEnabled;
+    setWeeklyPingEnabled(enabled);
+    try {
+      await invoke("set_anon_weekly_ping_enabled", { enabled });
+    } catch {
+      setWeeklyPingEnabled(previous);
+    }
+  }
 
   async function saveLogs() {
     setLogsProblem(null);
@@ -177,6 +194,20 @@ export default function HelpPage({
           >
             {t("Check for updates")}
           </Btn>
+        </Row>
+        <Row
+          label={t("Anonymous weekly count")}
+          sub={t("Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.")}
+        >
+          <Seg
+            label={t("Anonymous weekly count")}
+            value={weeklyPingEnabled}
+            onChange={(next) => void toggleWeeklyPing(next)}
+            options={[
+              { value: true, label: t("On") },
+              { value: false, label: t("Off") },
+            ]}
+          />
         </Row>
         <Row label={t("Licenses")} sub={t("The open models and fonts inside GreenCube.")}>
           <Btn onClick={onOpenLicenses}>{t("Open")}</Btn>
