@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**جداول داخل المحادثة.** اطلب جدولًا فيظهر مباشرة في الإجابة، حتى بعد أن تغيّره.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**رسالة بعد أخرى.** عند ربط Gmail، تحصل كل رسالة تطلبها على بطاقتها الخاصة مع زر إرسال.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**يحتفظ بما تلصقه.** الصق نصًا طويلًا واسأل عنه مجددًا لاحقًا في المحادثة.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**جداول وتعديلات برمجية أسرع.** تكتبها عدة نماذج أسرع على بطاقة الرسوميات. ومع بطاقة NVIDIA، ينزّل GreenCube المحرك الجديد مرة واحدة في الخلفية."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**جداول وتعديلات برمجية أسرع.** تكتبها عدة نماذج أسرع على بطاقة الرسوميات. ومع بطاقة NVIDIA، ينزّل GreenCube المحرك الجديد مرة واحدة في الخلفية.",
+  "Free for personal use": "مجاني للاستخدام الشخصي",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "لا حاجة لحساب. كل شيء يعمل محليًا على هذا الحاسوب بلا حدود للاستخدام وبلا اشتراك.",
+  "Support GreenCube": "ادعم GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "تطبيق GreenCube مجاني. إذا ساعدك، يمكنك دعم عملنا بدعوتنا إلى فنجان قهوة.",
+  "Buy us a coffee": "ادعمنا بقهوة",
+  "We couldn't open the support page.": "تعذر فتح صفحة الدعم.",
+  "Anonymous weekly count": "إحصاء أسبوعي مجهول",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "مرة في الأسبوع، يرسل فقط إصدار التطبيق ونظام التشغيل وأسبوع التثبيت لنعرف عدد مستخدمي GreenCube. بلا حساب، بلا معرف جهاز، بلا تخزين عنوان IP، وبلا محادثات.",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "تسعى شركات التقنية الكبرى لامتلاك الذكاء الاصطناعي، وحصره خلف الاشتراكات، والتحكم في كيفية استخدام الجميع له. بنيتُ GreenCube لأن المستقبل ملك للجميع: ذكاء اصطناعي يعمل على حاسوبك الخاص، يحفظ خصوصية محادثاتك، يعمل دون إنترنت، ويعمل لأجلك حتى نزدهر جميعًا. إنه مجاني للاستخدام الشخصي، وهو لك.",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "كل حاسوب مختلف. إذا شعرت أن هناك أمرًا غير مناسب أو كانت لديك فكرة لتحسين GreenCube، راسلني مباشرة. أقرأ كل رسالة."
 }

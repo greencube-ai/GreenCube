@@ -38,7 +38,7 @@ We test models on real PCs and graphics cards and publish the results for free: 
 - **Linux:** the app builds on Ubuntu in our CI (steps below). Official Linux packages are coming soon.
 - **macOS:** coming soon. Mark your interest on [greencube.app/download](https://greencube.app/download).
 - **Build it yourself, free for personal use**, from this repository (steps below).
-- **Support our work:** GreenCube is free for personal use. Using GreenCube for a company or team? Email `support@greencube.app`.
+- **Support our work:** GreenCube is free for personal use. If it helps you, you can **[buy us a coffee](https://greencube.app/support)**. Using GreenCube for a company or team? Email `support@greencube.app`.
 
 ## Why the code is public
 

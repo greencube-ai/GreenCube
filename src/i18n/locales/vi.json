@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Bảng ngay trong trò chuyện.** Yêu cầu một bảng và bảng hiện ngay trong câu trả lời, kể cả sau khi bạn sửa.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Hết email này đến email khác.** Khi đã kết nối Gmail, mỗi email bạn yêu cầu có thẻ riêng với nút Gửi.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Nhớ những gì bạn dán.** Dán một văn bản dài rồi hỏi lại về nó sau đó trong trò chuyện.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Bảng và sửa mã nhanh hơn.** Một số mô hình viết chúng nhanh hơn trên card đồ họa của bạn. Với card NVIDIA, GreenCube tải bộ máy mới một lần, chạy nền."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Bảng và sửa mã nhanh hơn.** Một số mô hình viết chúng nhanh hơn trên card đồ họa của bạn. Với card NVIDIA, GreenCube tải bộ máy mới một lần, chạy nền.",
+  "Free for personal use": "Miễn phí cho mục đích cá nhân",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "Không cần tài khoản. Mọi thứ chạy cục bộ trên máy tính này, không giới hạn sử dụng và không đăng ký trả phí.",
+  "Support GreenCube": "Ủng hộ GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube miễn phí. Nếu ứng dụng hữu ích với bạn, bạn có thể mời chúng tôi một ly cà phê để ủng hộ.",
+  "Buy us a coffee": "Mời chúng tôi ly cà phê",
+  "We couldn't open the support page.": "Không thể mở trang ủng hộ.",
+  "Anonymous weekly count": "Thống kê ẩn danh hằng tuần",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "Mỗi tuần một lần, chỉ gửi phiên bản ứng dụng, hệ điều hành và tuần cài đặt để chúng tôi biết có bao nhiêu người dùng GreenCube. Không tài khoản, không ID thiết bị, không lưu IP, không gửi trò chuyện.",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "Các tập đoàn công nghệ lớn muốn sở hữu AI, khóa sau các gói thuê bao và kiểm soát cách mọi người sử dụng. Tôi xây dựng GreenCube vì tương lai thuộc về tất cả mọi người: một AI chạy ngay trên máy tính của bạn, giữ riêng tư cuộc trò chuyện, chạy ngoại tuyến và phục vụ bạn để tất cả chúng ta cùng phát triển. Hoàn toàn miễn phí cho mục đích cá nhân và thuộc về bạn.",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "Mỗi máy tính đều khác nhau. Nếu có điều gì chưa ổn hoặc bạn có ý tưởng giúp GreenCube tốt hơn, hãy gửi email trực tiếp cho tôi. Tôi đọc mọi tin nhắn."
 }

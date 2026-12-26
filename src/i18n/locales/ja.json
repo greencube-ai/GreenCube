@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**チャットの中に表。** 表を頼むと、回答の中にそのまま表示されます。変更した後も同じです。",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**メールを次々と。** Gmail を接続していれば、頼んだメールごとに送信ボタン付きのカードができます。",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**貼り付けた内容を覚えています。** 長い文章を貼り付けて、チャットの後のほうでもう一度質問できます。",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表とコードの変更がより速く。** いくつかのモデルは、グラフィックカードでこれらをより速く書きます。NVIDIA カードでは、GreenCube が新しいエンジンをバックグラウンドで一度だけダウンロードします。"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表とコードの変更がより速く。** いくつかのモデルは、グラフィックカードでこれらをより速く書きます。NVIDIA カードでは、GreenCube が新しいエンジンをバックグラウンドで一度だけダウンロードします。",
+  "Free for personal use": "個人利用は無料",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "アカウント不要。すべてこのPC上でローカル動作し、利用制限もサブスクリプションもありません。",
+  "Support GreenCube": "GreenCubeを応援する",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCubeは無料です。役に立ったら、コーヒー1杯分で開発を応援していただけます。",
+  "Buy us a coffee": "コーヒーをおごる",
+  "We couldn't open the support page.": "サポートページを開けませんでした。",
+  "Anonymous weekly count": "匿名の週間カウント",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "週に1回、アプリ版数・OS・インストール週だけを送信し、GreenCubeの利用者数を把握します。アカウントなし、端末IDなし、IP保存なし、チャット送信なし。",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "巨大テック企業はAIを独占し、サブスクリプションの奥に閉じ込め、みんなの使い方を支配しようとしています。未来はすべての人のものだと信じてGreenCubeを作りました。あなたのPC上で動き、チャットをプライベートに保ち、オフラインでも動き、みんなが豊かになるために働くAIです。個人利用は無料で、あなたのものです。",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "PCは一台ごとに違います。違和感があることや、GreenCubeをもっと良くするアイデアがあれば、直接メールしてください。すべてのメッセージを読んでいます。"
 }

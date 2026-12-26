@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**聊天中的表格。** 要一個表格，它就直接出現在回答裡，修改之後也一樣。",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**一封接一封的郵件。** 連接 Gmail 後，你要的每封郵件都有自己的卡片和傳送按鈕。",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**記得你貼上的內容。** 貼上一段長文字，之後在聊天中還可以再問。",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和程式碼修改更快。** 多個模型在你的顯示卡上寫得更快。使用 NVIDIA 顯示卡時，GreenCube 會在背景下載一次新引擎。"
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和程式碼修改更快。** 多個模型在你的顯示卡上寫得更快。使用 NVIDIA 顯示卡時，GreenCube 會在背景下載一次新引擎。",
+  "Free for personal use": "個人使用免費",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "無需帳號。所有功能都在這台電腦本機執行，沒有使用限制，也沒有訂閱費。",
+  "Support GreenCube": "支持 GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube 是免費的。如果它對你有幫助，歡迎請我們喝杯咖啡支持我們的工作。",
+  "Buy us a coffee": "請我們喝杯咖啡",
+  "We couldn't open the support page.": "無法開啟支持頁面。",
+  "Anonymous weekly count": "匿名每週計數",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "每週僅傳送一次應用程式版本、作業系統與安裝週次，讓我們了解有多少人在使用 GreenCube。無帳號、無裝置 ID、不儲存 IP、不傳送聊天內容。",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "科技巨頭想獨佔 AI，把它鎖在訂閱付費背後，並控制每個人如何使用它。我打造 GreenCube 是因為未來屬於每一個人：一個在你自己電腦上執行、保護聊天隱私、離線可用、為你服務、讓我們共同繁榮的 AI。它對個人使用免費，完全屬於你。",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "每台電腦都不一樣。如果有什麼地方不對勁，或者你有讓 GreenCube 變得更好的想法，請直接寄信給我。每一封我都會看。"
 }

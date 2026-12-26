@@ -250,7 +250,7 @@ export default function AccountPage() {
           </Row>
           <Row
             label={t("Support GreenCube")}
-            sub={t("GreenCube is free. If it helps you, you can support our work with an optional coffee.")}
+            sub={t("GreenCube is free. If it helps you, you can buy us a coffee to support our work.")}
           >
             <Btn
               onClick={() =>
@@ -259,7 +259,7 @@ export default function AccountPage() {
                 )
               }
             >
-              {t("Support GreenCube")}
+              {t("Buy us a coffee")}
             </Btn>
           </Row>
           {problem && <Problem detail={problem.detail}>{problem.text}</Problem>}

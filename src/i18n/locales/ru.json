@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Таблицы в чате.** Попросите таблицу, и она появится прямо в ответе, в том числе после изменений.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Письмо за письмом.** Если подключён Gmail, каждое письмо получает свою карточку с кнопкой «Отправить».",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Помнит то, что вы вставили.** Вставьте длинный текст и спросите о нём снова позже в чате.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Таблицы и правки кода быстрее.** Некоторые модели пишут их быстрее на вашей видеокарте. С картой NVIDIA GreenCube один раз скачает новый движок в фоне."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Таблицы и правки кода быстрее.** Некоторые модели пишут их быстрее на вашей видеокарте. С картой NVIDIA GreenCube один раз скачает новый движок в фоне.",
+  "Free for personal use": "Бесплатно для личного использования",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "Без аккаунта. Всё работает локально на этом ПК, без лимитов и без подписки.",
+  "Support GreenCube": "Поддержать GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube бесплатен. Если он помогает вам, вы можете угостить нас кофе в поддержку проекта.",
+  "Buy us a coffee": "Угостить кофе",
+  "We couldn't open the support page.": "Не удалось открыть страницу поддержки.",
+  "Anonymous weekly count": "Анонимный еженедельный подсчёт",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "Раз в неделю отправляет только версию приложения, ОС и неделю установки, чтобы мы знали, сколько людей пользуется GreenCube. Без аккаунта, без ID устройства, без сохранения IP и без чатов.",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "Крупные технокорпорации хотят владеть ИИ, закрыть его за подписками и контролировать, как им пользуются люди. Я создал GreenCube, потому что будущее принадлежит всем: ИИ, который работает на вашем ПК, хранит чаты приватно, работает без интернета и трудится на вас, чтобы мы все могли развиваться. Он бесплатен для личного использования и принадлежит вам.",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "Каждый компьютер разный. Если что-то работает не так или у вас есть идея, как сделать GreenCube лучше, напишите мне напрямую. Я читаю каждое сообщение."
 }

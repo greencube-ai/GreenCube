@@ -1718,5 +1718,15 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Tabele w czacie.** Poproś o tabelę, a pojawi się prosto w odpowiedzi, także po zmianach.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**E-mail za e-mailem.** Po połączeniu Gmaila każdy e-mail, o który poprosisz, ma własną kartę z przyciskiem Wyślij.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Pamięta to, co wklejasz.** Wklej długi tekst i zapytaj o niego ponownie później w czacie.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Szybsze tabele i zmiany w kodzie.** Kilka modeli pisze je szybciej na twojej karcie graficznej. Z kartą NVIDIA GreenCube pobiera nowy silnik raz, w tle."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Szybsze tabele i zmiany w kodzie.** Kilka modeli pisze je szybciej na twojej karcie graficznej. Z kartą NVIDIA GreenCube pobiera nowy silnik raz, w tle.",
+  "Free for personal use": "Darmowy do użytku osobistego",
+  "No account needed. Everything runs locally on this PC with no usage limits and no subscription.": "Bez konta. Wszystko działa lokalnie na tym komputerze, bez limitów użycia i bez subskrypcji.",
+  "Support GreenCube": "Wesprzyj GreenCube",
+  "GreenCube is free. If it helps you, you can buy us a coffee to support our work.": "GreenCube jest darmowy. Jeśli Ci pomaga, możesz postawić nam kawę, aby wesprzeć naszą pracę.",
+  "Buy us a coffee": "Postaw nam kawę",
+  "We couldn't open the support page.": "Nie udało się otworzyć strony wsparcia.",
+  "Anonymous weekly count": "Anonimowe cotygodniowe zliczanie",
+  "Once a week, sends only app version, OS, and install week so we know how many people use GreenCube. No account, no device ID, no IP stored, no chats.": "Raz w tygodniu wysyła tylko wersję aplikacji, system i tydzień instalacji, abyśmy wiedzieli, ile osób korzysta z GreenCube. Bez konta, bez ID urządzenia, bez zapisywania IP i bez czatów.",
+  "Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.": "Wielkie firmy technologiczne chcą zawłaszczyć AI, zamknąć ją za subskrypcjami i kontrolować, jak każdy z niej korzysta. Zbudowałem GreenCube, bo przyszłość należy do wszystkich: AI, która działa na Twoim komputerze, chroni prywatność czatów, działa offline i pracuje dla Ciebie, abyśmy wszyscy mogli się rozwijać. Jest darmowa do użytku osobistego i należy do Ciebie.",
+  "Every PC is different. If something feels off or you have an idea to make GreenCube better, email me directly. I read every message.": "Każdy komputer jest inny. Jeśli coś działa nie tak lub masz pomysł, jak ulepszyć GreenCube, napisz do mnie bezpośrednio. Czytam każdą wiadomość."
 }
