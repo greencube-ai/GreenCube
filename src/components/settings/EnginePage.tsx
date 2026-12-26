@@ -309,7 +309,7 @@ export default function EnginePage({
       <Card>
         {answering && (
           <Row
-            label={t("Fine-tune")}
+            label={t("Tune")}
             sub={t("Set the style, context length, KV cache, layers and more yourself.")}
           >
             <Btn onClick={() => setTuning(true)}>{t("Open")}</Btn>

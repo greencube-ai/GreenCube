@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import type { ModelStatus } from "../../types";
 import { Btn, Card, Chip, Fine, Lead, LinkBtn, PageTitle, Problem, Row, Seg, gb, rawError } from "./ui";
 
-// "Fine-tune": how one engine answers and runs, for people who want to set it
+// "Tune": how one engine answers and runs, for people who want to set it
 // themselves. Nobody has to open it: every setting starts on Automatic, which
 // is what GreenCube decides for this PC, and one click goes back there. Each
 // card shows its main setting and keeps the rest under "More".
@@ -102,7 +102,7 @@ export default function TunePage({ engine, onBack }: { engine: ModelStatus; onBa
     <>
       <LinkBtn onClick={onBack}>{t("Back to Engine")}</LinkBtn>
       <div className="mt-2">
-        <PageTitle>{t("Fine-tune")}</PageTitle>
+        <PageTitle>{t("Tune")}</PageTitle>
       </div>
       <Lead>{t("Set how {engine} answers and runs. What you leave on Automatic, GreenCube picks for this PC.", { engine: engine.display_name })}</Lead>
     </>

@@ -1,4 +1,4 @@
-//! What a person sets by hand for an engine (Settings > Engine > Fine-tune).
+//! What a person sets by hand for an engine (Settings > Engine > Tune).
 //!
 //! Every setting left alone is `None`, and `None` is exactly what GreenCube decides by
 //! itself: the hardware rules in `inference` and `runtime` stay the default for everybody.
@@ -492,7 +492,7 @@ pub(crate) fn runs_by_hand() -> bool {
     active().engine_part() != Tuning::default()
 }
 
-// ---- Settings > Engine > Fine-tune ----
+// ---- Settings > Engine > Tune ----
 
 /// What the screen needs to show one engine's settings truthfully.
 #[derive(Serialize)]
