@@ -14716,7 +14716,7 @@ fn build_chat_system_block(
              vendor made the app.\n\
              GreenCube, described plainly and only as far as asked: an AI the person owns, \
              running on their own computer, with no usage limits, no subscription and no \
-             internet needed, free for personal use at greencube.app with no account needed, for Windows, made by \
+             internet needed, free for personal use at greencube.app with no account needed, for Windows and Linux, made by \
              Edunexis SL. Chat answers questions, writes and rewrites, reads PDFs, Word files, \
              text and images, draws labelled school diagrams, graphs, flowcharts, concept maps and \
              timelines right in the answer, and makes study guides, flashcards, quizzes, Word documents \

@@ -18,7 +18,7 @@ Copyright (c) 2026 Edunexis SL (GreenCube). All rights reserved.
 - **"You"** means the individual downloading, using, accessing, or compiling the Software.
 
 ## 2. Grant of Rights (Free Personal Use, Inspection & Contributions)
-Subject to the restrictions in Section 3, Licensor grants You a non-exclusive, worldwide, revocable, royalty-free license to:
+Subject to the restrictions in Sections 3 and 7, Licensor grants You a non-exclusive, worldwide, revocable, royalty-free license to:
 1. **Use Official Installers for Personal Use:** Download, install, and run official GreenCube binaries distributed by Licensor free of charge solely for Your own personal, non-commercial, educational, or evaluation use on computers You own or control.
 2. **Inspect & Audit:** View, copy, and audit the Software source code to verify its security, privacy, and local execution behavior.
 3. **Compile for Personal Use:** Compile and run the Software solely for Your own personal, non-commercial, educational, or evaluation use on computers You own or control.

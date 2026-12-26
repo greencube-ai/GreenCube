@@ -11,7 +11,7 @@ import {
   type OAuthProvider,
 } from "../../lib/supabase";
 import { entitlementFromResponse, shouldCacheEntitlement, type EntitlementStatus } from "../../lib/entitlement";
-import { checkoutUrlFor } from "../../lib/checkout";
+import { SUPPORT_URL } from "../../lib/support";
 import { Btn, Card, Chip, Fine, Lead, LinkBtn, PageTitle, Problem, Row, emailUs, rawError } from "./ui";
 
 // "Account": your copy of GreenCube. The licence is read when the page opens:
@@ -308,7 +308,7 @@ export default function AccountPage() {
                   <Btn
                     kind="main"
                     onClick={() =>
-                      void invoke("open_external_url", { url: checkoutUrlFor(email) }).catch((error) =>
+                      void invoke("open_external_url", { url: SUPPORT_URL }).catch((error) =>
                         setProblem({ text: t("We couldn't open the checkout page."), detail: rawError(error) }),
                       )
                     }

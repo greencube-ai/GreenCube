@@ -1,30 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { entitlementFromResponse, shouldCacheEntitlement } from "../src/lib/entitlement";
-import { CHECKOUT_SOURCE, STRIPE_CHECKOUT_URL, checkoutUrlFor } from "../src/lib/checkout";
-
-test("buying from the app locks checkout to the signed-in address", () => {
-  const url = new URL(checkoutUrlFor("ana.garcia+uni@icloud.com"));
-  // LOCKED, not merely prefilled: a prefilled address can be edited, and an
-  // edited address is exactly the mismatch this exists to prevent.
-  assert.equal(url.searchParams.get("locked_prefilled_email"), "ana.garcia+uni@icloud.com");
-  assert.equal(url.searchParams.get("prefilled_email"), null);
-  // The "+" survives: unencoded, it would arrive as a space and Stripe would
-  // drop the whole address as invalid.
-  assert.ok(url.search.includes("%2B"), url.search);
-  assert.equal(`${url.origin}${url.pathname}`, STRIPE_CHECKOUT_URL);
-});
-
-test("no usable address falls back to the plain checkout link, tagged with where it came from", () => {
-  for (const email of [null, "", "   ", "not-an-address"]) {
-    const url = new URL(checkoutUrlFor(email));
-    assert.equal(`${url.origin}${url.pathname}`, STRIPE_CHECKOUT_URL);
-    assert.equal(url.searchParams.get("locked_prefilled_email"), null);
-    assert.equal(url.searchParams.get("client_reference_id"), CHECKOUT_SOURCE);
-  }
-  // Stripe accepts only letters, digits, - and _ here.
-  assert.match(CHECKOUT_SOURCE, /^app-[A-Za-z0-9_-]+$/);
-});
 
 // The lockout found by audit on 2026-09-22: any failure to reach Supabase was
 // read as "not paid", cached, and shown to paying customers as "this account

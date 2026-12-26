@@ -724,9 +724,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
     if any(&plain, &[" greencube", " la app", " this app", " l app"]) && any(&plain, &[" ram", " memoria", " memory", " requisitos", " requirements", " specs", " que vaya bien", " run well", " funcione bien"]) && !any(&plain, &[" how much ram does this", " cuanta ram tengo", " my pc has", " mi pc tiene"]) {
         let images = label("Images", "Imágenes");
         return Some(say(
-            format!("GreenCube runs on Windows 10 or 11 with **8 GB** of memory (RAM); **16 GB** is smoother and lets the bigger engine run. Pictures in {images} need **12 GB** or more. Any recent processor works; about 10 GB of free disk for the engines."),
-            format!("GreenCube funciona en Windows 10 u 11 con **8 GB** de memoria (RAM); con **16 GB** va más fluido y corre el motor más grande. Las imágenes en {images} necesitan **12 GB** o más. Cualquier procesador reciente vale; unos 10 GB de disco libre para los motores."),
-            format!("GreenCube funciona a Windows 10 o 11 amb **8 GB** de memòria (RAM); amb **16 GB** va més fluid i corre el motor més gran. Les imatges a {images} necessiten **12 GB** o més. Qualsevol processador recent serveix; uns 10 GB de disc lliure per als motors."),
+            format!("GreenCube runs on Windows 10/11 and Linux with **8 GB** of memory (RAM); **16 GB** is smoother and lets the bigger engine run. Pictures in {images} need **12 GB** or more. Any recent processor works; about 10 GB of free disk for the engines."),
+            format!("GreenCube funciona en Windows 10/11 y Linux con **8 GB** de memoria (RAM); con **16 GB** va más fluido y corre el motor más grande. Las imágenes en {images} necesitan **12 GB** o más. Cualquier procesador reciente vale; unos 10 GB de disco libre para los motores."),
+            format!("GreenCube funciona a Windows 10/11 i Linux amb **8 GB** de memòria (RAM); amb **16 GB** va més fluid i corre el motor més gran. Les imatges a {images} necessiten **12 GB** o més. Qualsevol processador recent serveix; uns 10 GB de disc lliure per als motors."),
         ));
     }
     // "imprímeme el borrador del essay" built a document: the app can't print.
@@ -795,9 +795,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
     }
     if other_platform(&plain) {
         return Some(say(
-            "GreenCube runs on Windows 10 and 11 PCs (Linux can be built from source; official Linux packages and a Mac version are coming). There's no iPhone or Android version yet.".to_string(),
-            "GreenCube funciona en PCs con Windows 10 y 11 (en Linux se puede compilar desde el código; los paquetes oficiales de Linux y la versión de Mac están en camino). Todavía no hay versión para iPhone ni Android.".to_string(),
-            "GreenCube funciona en PCs amb Windows 10 i 11 (a Linux es pot compilar des del codi; els paquets oficials de Linux i la versió de Mac estan en camí). Encara no hi ha versió per a iPhone ni Android.".to_string(),
+            "GreenCube runs on Windows 10/11 and Linux PCs (a Mac version is coming). There's no iPhone or Android version yet.".to_string(),
+            "GreenCube funciona en PCs con Windows 10/11 y Linux (la versión de Mac está en camino). Todavía no hay versión para iPhone ni Android.".to_string(),
+            "GreenCube funciona en PCs amb Windows 10/11 i Linux (la versió de Mac està en camí). Encara no hi ha versió per a iPhone ni Android.".to_string(),
         ));
     }
     // "wait whats that crdownload thing" got a made-up HTML attribute.

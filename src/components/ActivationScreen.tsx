@@ -10,7 +10,7 @@ import {
   type OAuthProvider,
 } from "../lib/supabase";
 import { invoke } from "@tauri-apps/api/core";
-import { checkoutUrlFor } from "../lib/checkout";
+import { SUPPORT_URL } from "../lib/support";
 import { errorMessage } from "../lib/errors";
 import { LANGUAGES, currentLanguage, loadLanguage, t, tr } from "../i18n";
 import TurtleMood, { type Mood } from "./brand/TurtleMood";
@@ -185,9 +185,9 @@ export default function ActivationScreen({
 
   // Checkout with the email LOCKED to the address they are signed in with, so
   // the purchase lands where GreenCube looks for it.
-  function handleBuy(forEmail: string) {
+  function handleBuy(_forEmail: string) {
     setProblem(null);
-    invoke("open_external_url", { url: checkoutUrlFor(forEmail) }).catch((e) =>
+    invoke("open_external_url", { url: SUPPORT_URL }).catch((e) =>
       setProblem({ text: t("We couldn't open the checkout page."), detail: errorMessage(e, "") || undefined }),
     );
   }
