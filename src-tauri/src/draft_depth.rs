@@ -276,11 +276,36 @@ pub struct BlockDraftGate {
 impl BlockDraftGate {
     const BASELINE_SAMPLES: u32 = 2;
     const WARMUP_ON_STEPS: u32 = 4;
+    const HIGH_RATIO_WARMUP_ON_STEPS: u32 = 2;
     const PROBE_EVERY: u32 = 24;
+    const HIGH_RATIO_PROBE_EVERY: u32 = 48;
+    const HIGH_COST_RATIO: f32 = 3.0;
     /// Keep drafting enabled as long as net speed is within 2% of baseline (avoids
     /// oscillating on Qwen 3.5 4B chat where DFlash is ~0.98x-1.08x).
     const KEEP_ON_RATIO: f32 = 0.98;
     const INITIAL_MEAN_TOKENS: f32 = 4.0;
+
+    fn is_high_cost_ratio(&self) -> bool {
+        self.off_samples >= Self::BASELINE_SAMPLES
+            && self.on_samples >= 2
+            && self.on_step_s > Self::HIGH_COST_RATIO * self.off_step_s
+    }
+
+    fn probe_interval(&self) -> u32 {
+        if self.is_high_cost_ratio() {
+            Self::HIGH_RATIO_PROBE_EVERY
+        } else {
+            Self::PROBE_EVERY
+        }
+    }
+
+    fn warmup_on_steps(&self) -> u32 {
+        if self.is_high_cost_ratio() {
+            Self::HIGH_RATIO_WARMUP_ON_STEPS
+        } else {
+            Self::WARMUP_ON_STEPS
+        }
+    }
 
     pub fn new(deepest: usize) -> Self {
         Self {
@@ -325,7 +350,7 @@ impl BlockDraftGate {
             return self.deepest;
         }
         self.resting_steps += 1;
-        if self.resting_steps >= Self::PROBE_EVERY {
+        if self.resting_steps >= self.probe_interval() {
             self.resting_steps = 0;
             return self.deepest;
         }
@@ -376,7 +401,7 @@ impl BlockDraftGate {
         let alpha = (1.0 / (self.on_steps_in_answer as f32 + 2.0)).max(0.2);
         self.mean_tokens += alpha * (produced - self.mean_tokens);
 
-        if self.on_steps_in_answer >= Self::WARMUP_ON_STEPS
+        if self.on_steps_in_answer >= self.warmup_on_steps()
             && self.on_samples >= 2
             && self.off_samples >= Self::BASELINE_SAMPLES
         {
@@ -634,6 +659,29 @@ mod tests {
         gate.begin_answer();
         assert!(!gate.is_resting());
         // Does not need to re-measure baseline steps on the next answer.
+        assert_eq!(gate.next(), 15);
+    }
+
+    #[test]
+    fn block_gate_cuts_probe_overhead_on_high_cost_ratio_cards() {
+        // Measured Qwen 4 35B MoE on older Turing T4: off=26 ms, on=103 ms (4x verify cost).
+        // High-cost ratio (>3x) should rest in 2 warmup steps and probe every 48 tokens.
+        let mut gate = BlockDraftGate::new(15);
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.026));
+        }
+        // Two low-acceptance full-block steps learn the 4x ratio and immediately rest.
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 15);
+            gate.learn(15, 1, Some(0.103));
+        }
+        assert!(gate.is_resting(), "4x verify ratio must rest after 2 warmup steps");
+        // No probe should fire for the first 47 resting tokens; probe fires on token 48.
+        for _ in 0..47 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.026));
+        }
         assert_eq!(gate.next(), 15);
     }
 }
