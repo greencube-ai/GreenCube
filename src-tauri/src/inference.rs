@@ -226,7 +226,7 @@ fn mtp_draft_slot() -> &'static Mutex<Option<MtpDraftSlot>> {
 pub(crate) fn mtp_enabled() -> bool {
     !cfg!(test)
         && !is_force_processor_only()
-        && !std::env::var("GREENCUBE_MTP").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+        && !crate::engine_tuning::helper_off()
 }
 
 /// Normalize a GGUF filename into lowercase alphanumeric tokens for general
@@ -1049,17 +1049,20 @@ fn disk_prompt_cache_enabled() -> bool {
             .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
 }
 
-fn disk_prompt_cache_dir() -> Option<std::path::PathBuf> {
-    let base = if let Some(dir) = std::env::var_os("GREENCUBE_DATA_DIR").filter(|v| !v.is_empty()) {
-        std::path::PathBuf::from(dir)
+/// The app's data folder, for the parts that run without the app around them.
+pub(crate) fn app_data_base() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("GREENCUBE_DATA_DIR").filter(|v| !v.is_empty()) {
+        Some(std::path::PathBuf::from(dir))
     } else if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-        std::path::PathBuf::from(appdata).join("com.greencube.desktop")
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        std::path::PathBuf::from(home).join(".local/share/com.greencube.desktop")
+        Some(std::path::PathBuf::from(appdata).join("com.greencube.desktop"))
     } else {
-        return None;
-    };
-    let dir = base.join("prompt_cache");
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+        Some(std::path::PathBuf::from(home).join(".local/share/com.greencube.desktop"))
+    }
+}
+
+fn disk_prompt_cache_dir() -> Option<std::path::PathBuf> {
+    let dir = app_data_base()?.join("prompt_cache");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -1088,10 +1091,10 @@ fn kv_cache_mode_tag(quantized_kv: bool) -> &'static str {
     if !quantized_kv {
         return "f16";
     }
-    match std::env::var("GREENCUBE_KV").as_deref().map(str::trim) {
-        Ok("q4") => "q4",
-        Ok("q8_q4") => "q8_q4",
-        _ => "q8",
+    use crate::engine_tuning::Cache;
+    match crate::engine_tuning::cache() {
+        Some(shrunk @ (Cache::Q4 | Cache::Q8Q4)) => shrunk.name(),
+        _ => Cache::Q8.name(),
     }
 }
 
@@ -1106,7 +1109,7 @@ fn disk_cache_model_sig(model: &LlamaModel, quantized_kv: bool) -> u64 {
     let step_back = if can_rewind(model) { 0 } else { step_back_room() };
     // A new llama.cpp reads the text itself: what another one computed is not quite the same.
     let engine = llama_cpp_2::LLAMA_CPP_VERSION;
-    let sig = format!("v{DISK_CACHE_VERSION}|{engine}|{arch}|{name}|{size}|{n_params}|{kv_tag}|cpu={cpu}|back={step_back}");
+    let sig = format!("v{DISK_CACHE_VERSION}|{engine}|{arch}|{name}|{size}|{n_params}|{kv_tag}|cpu={cpu}|back={step_back}{}", crate::engine_tuning::saved_chats_tag());
     fnv1a_64(sig.as_bytes())
 }
 
@@ -1749,8 +1752,12 @@ pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel, 
         && speculative_companion_path(model_path, true).is_some_and(|p| {
             llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&p).is_block_drafter()
         });
-    let copies = prompt_lookup_enabled() && copying_pays_with_running_state(crate::runtime::gpu_layers_in_use(), crate::runtime::experts_run_from_memory());
-    let needs_room = (copies || (has_block_drafter && copying_pays_with_running_state(crate::runtime::gpu_layers_in_use(), crate::runtime::experts_run_from_memory()))) && !can_rewind(model);
+    let auto_pays = copying_pays_with_running_state(
+        crate::runtime::gpu_layers_in_use(),
+        crate::runtime::experts_run_from_memory(),
+    );
+    let copies = crate::engine_tuning::copying().unwrap_or(auto_pays);
+    let needs_room = (copies || (has_block_drafter && auto_pays)) && !can_rewind(model);
     let room = if !needs_room {
         0
     } else if let Some(without) = bytes(0) {
@@ -1816,8 +1823,7 @@ fn copying_pays_with_running_state(layers: Option<(u32, u32)>, experts_in_memory
 }
 
 fn prompt_lookup_enabled() -> bool {
-    !std::env::var("GREENCUBE_PROMPT_LOOKUP")
-        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    crate::engine_tuning::copying() != Some(false)
 }
 
 /// Find the most recent occurrence of the trailing n-gram `[..., last_token]` inside
@@ -2208,26 +2214,17 @@ pub(crate) fn default_threads() -> i32 {
 /// topology `fast_decode_cores`, overridable via `GREENCUBE_DECODE_THREADS` or
 /// `GREENCUBE_THREADS` for sweeps).
 fn decode_threads(topology: crate::hardware::CpuTopology) -> i32 {
-    if let Some(n) = std::env::var("GREENCUBE_DECODE_THREADS")
-        .or_else(|_| std::env::var("GREENCUBE_THREADS"))
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .filter(|&n| n > 0)
-    {
-        return n;
-    }
-    topology.fast_decode_cores as i32
+    crate::engine_tuning::threads().unwrap_or(topology.fast_decode_cores as i32)
 }
 
 fn batch_threads(topology: crate::hardware::CpuTopology) -> i32 {
-    if let Some(n) = std::env::var("GREENCUBE_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<i32>().ok())
-        .filter(|&n| n > 0)
-    {
-        return n;
-    }
-    inference_threads(topology.physical_cores) as i32
+    crate::engine_tuning::reading_threads().unwrap_or(inference_threads(topology.physical_cores) as i32)
+}
+
+/// The threads an answer is written and read with now: what Settings shows.
+pub(crate) fn threads_now() -> (i32, i32) {
+    let topology = crate::hardware::cpu_core_topology();
+    (decode_threads(topology), batch_threads(topology))
 }
 
 /// Whether sliding-window attention layers (e.g. Gemma 4's 5:1 SWA layers) use
@@ -2235,8 +2232,7 @@ fn batch_threads(topology: crate::hardware::CpuTopology) -> i32 {
 /// `n_seq_max = 1` and validates `window_intact()` before prefix reuse. Set
 /// `GREENCUBE_SWA_FULL=1` to force full-size SWA caches for A/B benchmarks.
 pub(crate) fn use_compact_swa() -> bool {
-    !std::env::var("GREENCUBE_SWA_FULL")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    !crate::engine_tuning::full_sliding_window()
 }
 
 /// Device LRFU MoE expert cache size in bytes when routed experts live in system
@@ -2279,6 +2275,34 @@ fn note_answer_window(requested: u32, made: u32) {
     }
 }
 
+/// For Settings: what the conversation really runs with. Small side work says nothing about it.
+fn note_running(requested: u32, made: u32, quantized_kv: bool) {
+    if requested > 2_048 {
+        crate::engine_tuning::note_running(made, kv_cache_mode_tag(quantized_kv));
+    }
+}
+
+/// Right after an engine loads with a window chosen by hand: make a conversation that long
+/// once, so every message is sized to one there is really room for.
+pub(crate) fn make_room_for_chosen_window(backend: &LlamaBackend, model: &LlamaModel, asked: u32) {
+    // The conversation, or the part of it whose layers stayed behind, sits in the PC's memory
+    // beside the card, where nobody measured what a token costs.
+    let beside_the_card = (crate::engine_tuning::cache_in_memory() && !is_processor_only_context()) || crate::runtime::is_partial_gpu_offload();
+    let fits = if beside_the_card {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let free_gb = crate::hardware::available_memory_bytes(&sys) / (1024 * 1024 * 1024);
+        clamp_ctx_to_available_ram(asked, free_gb, should_use_quantized_kv(model))
+    } else {
+        crate::runtime::window_that_fits_in_ram(asked)
+    };
+    let made = new_side_context(backend, model, fits).map_or(crate::runtime::MIN_FIT_CONTEXT, |(_, window)| window);
+    if made < asked {
+        log::info!("Window chosen by hand: {asked} tokens, room for {made}");
+    }
+    crate::engine_tuning::note_window_made(made);
+}
+
 pub(crate) fn new_side_context<'a>(backend: &LlamaBackend, model: &'a LlamaModel, n_ctx: u32) -> Result<(LlamaContext<'a>, u32)> {
     let answer_window = LAST_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
     let made = new_context_with_fallback(backend, model, n_ctx);
@@ -2315,6 +2339,9 @@ pub fn window_now(model: &LlamaModel, n_ctx: u32) -> u32 {
 
 /// The largest window for an engine on a 16-bit cache (see `new_context_with_fallback`).
 fn f16_window_cap() -> u32 {
+    if let Some(chosen) = crate::engine_tuning::window() {
+        return chosen;
+    }
     // On the processor, a 16-bit window measured for this engine replaces the guess:
     // 8,192 was too short for a coding agent's first request (about 10,000 tokens).
     if crate::runtime::window_in_ram_kv() == Some(false) {
@@ -2381,15 +2408,19 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
     let is_partial = crate::runtime::is_partial_gpu_offload();
     let unclamped_env = std::env::var_os("GREENCUBE_WINDOW_SWEEP").is_some()
         || std::env::var_os("GREENCUBE_FIXED_WINDOW").is_some();
-    let safe_now = resolve_safe_context_window(
-        n_ctx,
-        card_window,
-        crate::runtime::window_in_ram(),
-        is_partial,
-        avail_gb,
-        quantized_kv,
-        unclamped_env,
-    );
+    let safe_now = match crate::engine_tuning::window() {
+        // Chosen by hand, and held to what fits when the engine came in.
+        Some(chosen) => n_ctx.min(chosen),
+        None => resolve_safe_context_window(
+            n_ctx,
+            card_window,
+            crate::runtime::window_in_ram(),
+            is_partial,
+            avail_gb,
+            quantized_kv,
+            unclamped_env,
+        ),
+    };
     let safe_ctx = steady_window_inner(n_ctx, quantized_kv, safe_now, commit_hysteresis);
 
     if commit_hysteresis && safe_ctx < n_ctx {
@@ -2433,6 +2464,17 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
     (params, safe_ctx)
 }
 
+/// The two types of a quantized cache: Q8_0 (about half of F16 per token) unless one was
+/// chosen by hand (`engine_tuning::Cache`).
+pub(crate) fn quantized_cache_types() -> (KvCacheType, KvCacheType) {
+    use crate::engine_tuning::Cache;
+    match crate::engine_tuning::cache() {
+        Some(Cache::Q4) => (KvCacheType::Q4_0, KvCacheType::Q4_0),
+        Some(Cache::Q8Q4) => (KvCacheType::Q8_0, KvCacheType::Q4_0),
+        _ => (KvCacheType::Q8_0, KvCacheType::Q8_0),
+    }
+}
+
 /// The answer's own context settings for a window of `window` tokens: threads, batch,
 /// cache type and attention, exactly as the engine will answer with them. Also what
 /// `runtime` measures a window's memory with, so the measurement matches the answer.
@@ -2448,30 +2490,23 @@ pub(crate) fn context_params_at(window: u32, quantized_kv: bool) -> LlamaContext
         .with_n_batch(safe_ctx.min(2048))
         .with_n_rs_seq(step_back_room())
         .with_swa_full(!use_compact_swa());
-    // Measuring only: a smaller micro-batch for the card's compute buffer.
-    if let Some(ubatch) = std::env::var("GREENCUBE_UBATCH").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+    // Smaller takes less of the card for work buffers.
+    if let Some(ubatch) = crate::engine_tuning::read_step() {
         params = params.with_n_ubatch(ubatch);
     }
 
     if quantized_kv {
-        // KV cache quantization: Q8_0 by default (~half the per-token memory of F16).
-        // Experimental overrides GREENCUBE_KV=q8_q4 (asymmetric K=Q8_0, V=Q4_0) and
-        // GREENCUBE_KV=q4 (K=Q4_0, V=Q4_0, ~4x smaller than F16) let us A/B test
-        // longer context windows on 8-16 GB machines. Quantized V requires flash attention.
-        let (type_k, type_v) = match std::env::var("GREENCUBE_KV").as_deref().map(str::trim) {
-            Ok("q4") => (KvCacheType::Q4_0, KvCacheType::Q4_0),
-            Ok("q8_q4") => (KvCacheType::Q8_0, KvCacheType::Q4_0),
-            _ => (KvCacheType::Q8_0, KvCacheType::Q8_0),
-        };
+        // Quantized V requires flash attention.
+        let (type_k, type_v) = quantized_cache_types();
         params = params
             .with_type_k(type_k)
             .with_type_v(type_v)
             .with_flash_attention_policy(1);
     }
 
-    // Measuring only (gpu kit): keep the conversation memory in RAM while the
-    // engine sits on the card, which frees card room for more layers.
-    if std::env::var("GREENCUBE_KV_IN_RAM").is_ok_and(|value| value.trim() == "1") {
+    // Keep the conversation memory in RAM while the engine sits on the card, which
+    // frees card room for more layers.
+    if crate::engine_tuning::cache_in_memory() {
         params = params.with_offload_kqv(false);
     }
 
@@ -2538,7 +2573,7 @@ pub(crate) fn f16_cache_attention(params: LlamaContextParams) -> LlamaContextPar
         cfg!(feature = "vulkan"),
         crate::hardware::nvidia_adapter_present(),
     );
-    let params = match policy {
+    let params = match crate::engine_tuning::flash_attention().map(i32::from).or(policy) {
         Some(p) => params.with_flash_attention_policy(p),
         None => params,
     };
@@ -2661,7 +2696,7 @@ fn decide_quantized_kv(
 }
 
 pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
-    let env_kv = std::env::var("GREENCUBE_KV").ok();
+    let chosen_kv = crate::engine_tuning::cache().map(crate::engine_tuning::Cache::name);
     let model_supported = model_supports_quantized_kv(model);
     let processor_only = is_processor_only_context();
     let fit_kv = crate::runtime::fit_kv_mode();
@@ -2673,7 +2708,7 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
 
     // The window in memory was measured for one cache type (`runtime::window_in_ram`): keep
     // it, or a 16-bit cache would be twice the size that window was fitted for.
-    if processor_only && env_kv.is_none() && model_supported {
+    if processor_only && chosen_kv.is_none() && model_supported {
         if let Some(q8) = crate::runtime::window_in_ram_kv() {
             return q8;
         }
@@ -2693,7 +2728,7 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
     };
 
     decide_quantized_kv(
-        env_kv.as_deref(),
+        chosen_kv,
         model_supported,
         processor_only,
         fit_kv,
@@ -2721,8 +2756,7 @@ pub(crate) fn architecture_supports_quantized_kv(arch: &str, on_graphics: bool) 
 }
 
 fn model_supports_quantized_kv(model: &LlamaModel) -> bool {
-    // Measuring only (probe_fa_hang): the 16-bit path for every engine.
-    if std::env::var("GREENCUBE_KV").is_ok_and(|value| value.trim() == "f16") {
+    if crate::engine_tuning::cache() == Some(crate::engine_tuning::Cache::F16) {
         return false;
     }
     match model.meta_val_str("general.architecture") {
@@ -2795,6 +2829,7 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                 Ok(ctx) => {
                     log::info!("Inference context: Q8_0 KV cache, window {q_window} tokens");
                     note_answer_window(n_ctx, q_window);
+                    note_running(n_ctx, q_window, true);
                     return Ok((ctx, q_window, true));
                 }
                 Err(err) => {
@@ -2857,6 +2892,7 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
             Ok(ctx) => {
                 log::info!("Inference context: F16 KV cache, window {f_window} tokens");
                 note_answer_window(n_ctx, f_window);
+                note_running(n_ctx, f_window, false);
                 return Ok((ctx, f_window, false));
             }
             Err(err) => {
@@ -2989,7 +3025,7 @@ thread_local! {
     static FORCE_PROCESSOR_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn is_force_processor_only() -> bool {
+pub(crate) fn is_force_processor_only() -> bool {
     FORCE_PROCESSOR_ONLY.with(|on| on.get())
 }
 
@@ -3353,6 +3389,30 @@ pub fn generate_form_watched(
     Ok(out)
 }
 
+/// The numbers an engine answers with when nothing is set by hand: what Settings shows
+/// beside "Automatic".
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct AutomaticSampling {
+    pub temperature: f32,
+    pub top_k: i32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub presence_penalty: f32,
+}
+
+pub(crate) fn automatic_sampling(architecture: &str) -> AutomaticSampling {
+    let profile = SamplingProfile::for_architecture(architecture);
+    AutomaticSampling {
+        temperature: profile.temp,
+        top_k: profile.top_k,
+        top_p: profile.top_p,
+        min_p: profile.min_p,
+        repeat_penalty: profile.repeat_penalty,
+        presence_penalty: profile.presence_penalty,
+    }
+}
+
 /// How many recent tokens the repeat rule looks back on.
 const REPEAT_WINDOW: i32 = 64;
 
@@ -3368,6 +3428,8 @@ struct SamplingProfile {
     repeat_penalty: f32,
     presence_penalty: f32,
     greedy: bool,
+    /// None: a new one for each answer.
+    seed: Option<u32>,
 }
 
 impl SamplingProfile {
@@ -3383,6 +3445,7 @@ impl SamplingProfile {
                         repeat_penalty: if anti_loop { 1.2 } else { 1.0 },
                         presence_penalty: 0.0,
                         greedy: true,
+                        seed: None,
                     };
                 }
                 "gemma_official" => {
@@ -3394,16 +3457,49 @@ impl SamplingProfile {
                         repeat_penalty: if anti_loop { 1.2 } else { 1.0 },
                         presence_penalty: if anti_loop { 0.4 } else { 0.0 },
                         greedy: false,
+                        seed: None,
                     };
                 }
                 _ => {}
             }
         }
-        let arch = model
-            .meta_val_str("general.architecture")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let mut p = if arch.contains("gemma4") || arch.contains("gemma") {
+        let mut p = Self::for_architecture(&model.meta_val_str("general.architecture").unwrap_or_default());
+        if let Some(t) = std::env::var("GREENCUBE_TEMP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+        {
+            p = p.at_temperature(t);
+        }
+        if anti_loop { p.against_loops() } else { p }
+    }
+
+    fn at_temperature(self, temp: f32) -> Self {
+        Self { greedy: temp <= 0.0, temp: temp.max(0.0), ..self }
+    }
+
+    fn against_loops(self) -> Self {
+        Self { repeat_penalty: self.repeat_penalty.max(1.2), presence_penalty: self.presence_penalty.max(0.4), ..self }
+    }
+
+    /// With what the person set by hand on top. Only for answers people read: the app's own
+    /// small questions to the engine (a title, what to remember) keep their numbers.
+    fn set_by_hand(self, tuning: &crate::engine_tuning::Tuning) -> Self {
+        let warm = tuning.temperature.map_or(self, |temp| self.at_temperature(temp));
+        Self {
+            top_k: tuning.top_k.unwrap_or(warm.top_k),
+            top_p: tuning.top_p.unwrap_or(warm.top_p),
+            min_p: tuning.min_p.unwrap_or(warm.min_p),
+            repeat_penalty: tuning.repeat_penalty.unwrap_or(warm.repeat_penalty),
+            presence_penalty: tuning.presence_penalty.unwrap_or(warm.presence_penalty),
+            seed: tuning.seed,
+            ..warm
+        }
+    }
+
+    /// The numbers GreenCube uses by itself for an engine of this architecture.
+    fn for_architecture(architecture: &str) -> Self {
+        let arch = architecture.to_ascii_lowercase();
+        if arch.contains("gemma") {
             // Tuned inside Google's Gemma 4 recipe (top_k=64, top_p=0.95) with
             // moderate temp + min_p + gentle repeat guard to keep facts sharp
             // while eliminating greedy repetition loops.
@@ -3415,6 +3511,7 @@ impl SamplingProfile {
                 repeat_penalty: 1.05,
                 presence_penalty: 0.0,
                 greedy: false,
+                seed: None,
             }
         } else if arch.contains("qwen") {
             // Matches Qwen 3 / 3.5 non-thinking recipe.
@@ -3426,6 +3523,7 @@ impl SamplingProfile {
                 repeat_penalty: 1.05,
                 presence_penalty: 0.0,
                 greedy: false,
+                seed: None,
             }
         } else if arch.contains("muse") {
             // Meta's own settings, also written in its files (general.sampling.*).
@@ -3448,33 +3546,20 @@ impl SamplingProfile {
                 repeat_penalty: 1.05,
                 presence_penalty: 0.0,
                 greedy: false,
-            }
-        };
-        if let Some(t) = std::env::var("GREENCUBE_TEMP")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-        {
-            if t <= 0.0 {
-                p.greedy = true;
-                p.temp = 0.0;
-            } else {
-                p.greedy = false;
-                p.temp = t;
+                seed: None,
             }
         }
-        if anti_loop {
-            p.repeat_penalty = p.repeat_penalty.max(1.2);
-            p.presence_penalty = p.presence_penalty.max(0.4);
-        }
-        p
     }
 
-    fn seed() -> u32 {
+    fn seed(&self) -> u32 {
         if let Some(s) = std::env::var("GREENCUBE_SEED")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
         {
             return s;
+        }
+        if let Some(chosen) = self.seed {
+            return chosen;
         }
         use std::time::{SystemTime, UNIX_EPOCH};
         let nanos = SystemTime::now()
@@ -3508,7 +3593,7 @@ impl SamplingProfile {
                 chain.push(LlamaSampler::min_p(self.min_p, 1));
             }
             chain.push(LlamaSampler::temp(self.temp));
-            chain.push(LlamaSampler::dist(Self::seed()));
+            chain.push(LlamaSampler::dist(self.seed()));
         }
         LlamaSampler::chain_simple(chain)
     }
@@ -3525,8 +3610,9 @@ impl SamplingProfile {
 
 /// Build the token sampler. Forced grammars (strict JSON cards/forms) remain
 /// greedy for structural reliability; normal chat and lazy-artifact replies use
-/// per-engine sampling profiles (`SamplingProfile::for_model`).
-fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &str, client: Option<&ClientTurn>) -> TokenPicker {
+/// per-engine sampling profiles (`SamplingProfile::for_model`). `in_chat`: the person reads
+/// this as the answer, so the numbers they set by hand count.
+fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &str, client: Option<&ClientTurn>, in_chat: bool) -> TokenPicker {
     if let Some(turn) = client {
         return client_sampler(model, turn);
     }
@@ -3550,7 +3636,13 @@ fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &st
     if anti_loop {
         log::info!("Repeats penalised for this generation (a retry after a loop)");
     }
-    let profile = SamplingProfile::for_model(model, anti_loop);
+    let mut profile = SamplingProfile::for_model(model, anti_loop);
+    if in_chat {
+        profile = profile.set_by_hand(&crate::engine_tuning::active());
+        if anti_loop {
+            profile = profile.against_loops();
+        }
+    }
     let (plain_prefix, banned) = bans(model, Some(prompt));
     let enough_scores = profile.enough_scores(banned);
     let plain = profile.build_chain(model, plain_prefix);
@@ -3572,10 +3664,10 @@ fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &st
     TokenPicker { plain, enough_scores, with_grammar: None }
 }
 
-/// A client's sampler: the engine's profile with what the client set on top, and
-/// the template's tool-call grammar when it has one.
+/// A client's sampler: the engine's profile, what the person set by hand, then what the
+/// client set, and the template's tool-call grammar when it has one.
 fn client_sampler(model: &LlamaModel, turn: &ClientTurn) -> TokenPicker {
-    let mut profile = SamplingProfile::for_model(model, false);
+    let mut profile = SamplingProfile::for_model(model, false).set_by_hand(&crate::engine_tuning::active());
     let asked = turn.sampling;
     if let Some(temp) = asked.temperature {
         profile.greedy = temp <= 0.0;
@@ -4343,7 +4435,7 @@ where
     F: FnMut(String) -> bool, // return false to stop early
 {
     let stops = keep_going.map(|check| (check, INTERRUPTIBLE_PREFILL_CHUNK));
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, stops, None, on_token)
+    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, stops, None, false, on_token)
 }
 
 /// The chat's own generation: Stop is honoured while the prompt is still
@@ -4369,8 +4461,14 @@ pub fn generate_streaming_stoppable<F>(
 where
     F: FnMut(String) -> bool,
 {
+    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, Some((keep_going, chat_prefill_chunk())), None, true, on_token)
+}
+
+/// How much of a message is read before Stop is looked at. A bigger reading step set by
+/// hand only pays when it is given that much at once.
+fn chat_prefill_chunk() -> usize {
     const CHAT_PREFILL_CHUNK: usize = 512;
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, Some((keep_going, CHAT_PREFILL_CHUNK)), None, on_token)
+    crate::engine_tuning::read_step().map_or(CHAT_PREFILL_CHUNK, |step| CHAT_PREFILL_CHUNK.max(step as usize))
 }
 
 /// Sampling a client asked for; what it leaves out comes from the engine's own profile.
@@ -4421,8 +4519,7 @@ pub fn generate_for_client<F>(
 where
     F: FnMut(String) -> bool,
 {
-    const CLIENT_PREFILL_CHUNK: usize = 512;
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, None, Some((keep_going, CLIENT_PREFILL_CHUNK)), Some(turn), on_token)
+    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, None, Some((keep_going, chat_prefill_chunk())), Some(turn), true, on_token)
 }
 
 /// Gemma 4 thinks in a channel of its own, `<|channel>thought\n ... <channel|>`, and so does gpt-oss, which names every
@@ -4514,6 +4611,7 @@ fn generate_with_stops<F>(
     artifact_grammar: Option<&str>,
     stops: Option<(&dyn Fn() -> bool, usize)>,
     client: Option<&ClientTurn>,
+    in_chat: bool,
     mut on_token: F,
 ) -> Result<StreamStop>
 where
@@ -4523,7 +4621,13 @@ where
     // engine's thinking marks: it gets the words exactly as written.
     let raw = client.is_some();
     let mut thought = ThoughtChannel::at_start(prompt);
-    let mut on_token = move |piece: String| if raw { on_token(piece) } else { on_token(thought.in_think_tags(piece)) };
+    let mut trial = crate::engine_tuning::trial();
+    let mut on_token = move |piece: String| {
+        if let Some(trial) = trial.take() {
+            trial.passed();
+        }
+        if raw { on_token(piece) } else { on_token(thought.in_think_tags(piece)) }
+    };
     let keep_going = stops.map(|(check, _)| check);
     // Every generation in the app funnels through here, which makes this the
     // one honest place to say "the engine is in use". The startup measurement
@@ -4610,9 +4714,7 @@ where
                     // Only the ceiling, the same for every computer: `DraftDepth`
                     // finds the best depth below it while writing (block drafters
                     // run their full trained block in one parallel pass).
-                    let n_max = std::env::var("GREENCUBE_MTP_N_MAX")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<i32>().ok())
+                    let n_max = crate::engine_tuning::helper_depth()
                         .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
                         .unwrap_or(DEEPEST_DRAFT);
                     let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
@@ -4687,7 +4789,7 @@ where
     let max_tokens = max_tokens.min(available_output as u32);
 
     let prefill_chunk = match stops {
-        Some((_, chunk)) => chunk,
+        Some((_, chunk)) => chunk.min(ctx_window as usize),
         None => ctx_window.min(2048) as usize,
     };
     let n_tokens = tokens.len();
@@ -4843,7 +4945,7 @@ where
         pos = end;
     }
 
-    let mut sampler = build_sampler(model, artifact_grammar, prompt, client);
+    let mut sampler = build_sampler(model, artifact_grammar, prompt, client, in_chat);
     let mut decoder = encoding_rs::UTF_8.new_decoder();
     let mut n_cur = n_prompt;
     let mut produced = String::new();
@@ -5353,6 +5455,21 @@ pub fn generate(model_path: &str, prompt: &str, max_tokens: u32) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_set_by_hand_sit_on_top_of_the_engine_s_own() {
+        use crate::engine_tuning::Tuning;
+        let own = SamplingProfile::for_architecture("qwen3");
+        let untouched = own.set_by_hand(&Tuning::default());
+        assert_eq!((untouched.temp, untouched.top_k, untouched.greedy, untouched.seed), (own.temp, own.top_k, false, None));
+
+        let set = own.set_by_hand(&Tuning { temperature: Some(1.1), seed: Some(7), ..Tuning::default() });
+        assert_eq!((set.temp, set.top_k, set.seed()), (1.1, own.top_k, 7));
+
+        // 0 is the likeliest word every time; a retry after a loop still guards against one.
+        let exact = own.set_by_hand(&Tuning { temperature: Some(0.0), repeat_penalty: Some(1.0), ..Tuning::default() });
+        assert!(exact.greedy && exact.against_loops().repeat_penalty >= 1.2);
+    }
 
     /// A window that is still safe stays; one that is no longer safe shrinks at once; a
     /// larger one comes back only after five checks in a row allow it (a tight moment at

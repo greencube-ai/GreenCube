@@ -84,6 +84,17 @@ pub fn disable_gpu_offload() {
     GPU_RELOAD_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Settings made by hand changed how the engine runs: it starts again before its next
+/// answer, on the card or not as they say.
+pub(crate) fn restart_before_next_answer() {
+    GPU_RELOAD_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The architecture, layer count and trained window an engine's file gives, without loading it.
+pub(crate) fn engine_file_facts(path: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    gguf_header(path).map(|header| (header.architecture, header.block_count, header.context_length))
+}
+
 /// True once, for whoever loads next.
 pub fn take_gpu_reload_pending() -> bool {
     GPU_RELOAD_PENDING.swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -563,6 +574,10 @@ pub fn window_on_card() -> Option<u32> {
     if let Some(window) = std::env::var("GREENCUBE_CARD_WINDOW").ok().and_then(|v| v.trim().parse().ok()) {
         return Some(window);
     }
+    // The conversation was put in the PC's memory by hand: the card says nothing about it.
+    if crate::engine_tuning::cache_in_memory() {
+        return None;
+    }
     card_window_for(
         DEDICATED_CARD.load(Relaxed),
         FIT_WINDOW.load(Relaxed),
@@ -610,11 +625,41 @@ fn layers_on_card(n_gpu_layers: u32, total: u32, drafting_blocks: u32) -> u32 {
     n_gpu_layers.saturating_sub(1).saturating_sub(drafting_blocks).min(total)
 }
 
-/// GREENCUBE_GPU_LAYERS, for experiments: how many layers to put on the card,
-/// bypassing the fitter. Unset in the app.
+/// How many layers to put on the card without asking the fitter: GREENCUBE_GPU_LAYERS for
+/// experiments, or what the person set, as llama.cpp counts them (the output layer is one).
 #[allow(dead_code)]
-fn forced_gpu_layers() -> Option<u32> {
-    std::env::var("GREENCUBE_GPU_LAYERS").ok()?.trim().parse().ok()
+fn forced_gpu_layers(path: &str) -> Option<u32> {
+    if let Some(layers) = std::env::var("GREENCUBE_GPU_LAYERS").ok().and_then(|v| v.trim().parse().ok()) {
+        return Some(layers);
+    }
+    let layers = crate::engine_tuning::active().gpu_layers?;
+    // An engine that fills all the memory a built-in chip can take froze the whole computer
+    // (`fills_shared_graphics`): no setting asks for that.
+    if layers > 0
+        && crate::inference::graphics_is_integrated()
+        && fills_shared_graphics(std::fs::metadata(path).map_or(0, |m| m.len()), crate::hardware::shared_graphics_bytes())
+    {
+        return None;
+    }
+    Some(layers_to_ask_for(layers))
+}
+
+fn layers_to_ask_for(layers: u32) -> u32 {
+    match layers {
+        0 => 0,
+        some if some >= crate::engine_tuning::ALL_LAYERS => crate::engine_tuning::ALL_LAYERS,
+        some => some + 1,
+    }
+}
+
+/// With the layers set by hand nobody measured what window the card has room for beside
+/// them: the one set by hand too, or a modest one.
+#[allow(dead_code)]
+fn keep_a_window_beside_forced_layers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::engine_tuning::active().gpu_layers.is_some() && DEDICATED_CARD.load(Relaxed) {
+        FIT_WINDOW.store(crate::engine_tuning::window().unwrap_or(GOOD_FIT_CONTEXT), Relaxed);
+    }
 }
 
 fn remember_gpu_layers(fitted: (u32, u32)) {
@@ -637,6 +682,8 @@ struct GgufHeader {
     /// Layers in the file, to tell "every layer fits" from "most do" when
     /// `fit_params` answers with a count. None if the file does not say.
     block_count: Option<u32>,
+    /// The longest conversation it was trained for. None if the file does not say.
+    context_length: Option<u32>,
 }
 
 /// Read the engine's architecture and layer count straight from a GGUF v2/v3
@@ -747,22 +794,27 @@ fn gguf_header_from_reader<R: std::io::Read + std::io::Seek>(reader: &mut R) -> 
     }
     let architecture = architecture?;
 
-    // The layer count sits among the architecture's own keys, before the word
-    // list. Not finding it is fine, so nothing from here on fails the read.
+    // The layer count and the window sit among the architecture's own keys, before the
+    // word list. Not finding them is fine, so nothing from here on fails the read.
     let block_count_key = format!("{architecture}.block_count");
-    let mut block_count = None;
+    let context_length_key = format!("{architecture}.context_length");
+    let (mut block_count, mut context_length) = (None, None);
     for _ in entries {
         let Some(key) = read_string(reader, 1_024) else { break };
         let Some(val_type) = read_u32(reader) else { break };
-        if key == block_count_key && val_type == 4 {
-            block_count = read_u32(reader);
-            break;
+        if val_type == 4 && (key == block_count_key || key == context_length_key) {
+            let Some(number) = read_u32(reader) else { break };
+            if key == block_count_key { block_count = Some(number) } else { context_length = Some(number) }
+            if block_count.is_some() && context_length.is_some() {
+                break;
+            }
+            continue;
         }
         if key.starts_with("tokenizer.") || skip_value(reader, val_type, 0).is_none() {
             break;
         }
     }
-    Some(GgufHeader { architecture, block_count })
+    Some(GgufHeader { architecture, block_count, context_length })
 }
 
 /// Whether a projector (mmproj) file can hear: its header carries
@@ -855,7 +907,7 @@ fn skip_gguf_value<R: std::io::Read + std::io::Seek>(r: &mut R, val_type: u32, d
 
 #[allow(dead_code)]
 fn header_supports_quantized_kv(header: Option<&GgufHeader>) -> bool {
-    if std::env::var("GREENCUBE_KV").is_ok_and(|value| value.trim() == "f16") {
+    if crate::engine_tuning::cache() == Some(crate::engine_tuning::Cache::F16) {
         return false;
     }
     // The fit is always for a graphics card, so the graphics-card list applies.
@@ -882,10 +934,8 @@ fn prefers_quantized_kv_for_path(allow_q8_kv: bool) -> bool {
     if !allow_q8_kv {
         return false;
     }
-    let env_wants_q = std::env::var("GREENCUBE_KV")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "q8" | "q8_q4" | "q4"));
-    env_wants_q || crate::inference::graphics_is_integrated()
+    let chosen = crate::engine_tuning::cache().is_some_and(|cache| cache != crate::engine_tuning::Cache::F16);
+    chosen || crate::inference::graphics_is_integrated()
 }
 
 #[allow(dead_code)]
@@ -1090,10 +1140,7 @@ fn build_fit_cache_key(path: &str, one_card: bool) -> Option<FitCacheKey> {
     let hw = crate::hardware::detect();
     // 2 GB buckets absorb normal OS jitter while invalidating on real memory drops.
     let free_ram_bucket_gb = hw.available_ram_gb / 2;
-    let kv_env = std::env::var("GREENCUBE_KV")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let kv_env = crate::engine_tuning::fit_key();
     Some(FitCacheKey {
         filename,
         file_size_bytes,
@@ -1598,9 +1645,12 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
         // shrinks the window down to the minimum it is given before spilling any.
         // Match inference's compact SWA policy so the ladder sees the real
         // sliding-window KV footprint on SWA models.
-        let base = LlamaContextParams::default()
+        let mut base = LlamaContextParams::default()
             .with_n_ctx(None)
             .with_swa_full(!crate::inference::use_compact_swa());
+        if crate::engine_tuning::cache_in_memory() {
+            base = base.with_offload_kqv(false);
+        }
         match kv {
             FitProbeKv::Preferred => {
                 if policy.prefer_f16_amd_vulkan {
@@ -1612,12 +1662,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                 }
             }
             FitProbeKv::Q8_0 => {
-                let (type_k, type_v) = match std::env::var("GREENCUBE_KV").as_deref().map(str::trim)
-                {
-                    Ok("q4") => (KvCacheType::Q4_0, KvCacheType::Q4_0),
-                    Ok("q8_q4") => (KvCacheType::Q8_0, KvCacheType::Q4_0),
-                    _ => (KvCacheType::Q8_0, KvCacheType::Q8_0),
-                };
+                let (type_k, type_v) = crate::inference::quantized_cache_types();
                 base.with_type_k(type_k)
                     .with_type_v(type_v)
                     .with_flash_attention_policy(1)
@@ -1643,6 +1688,15 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                 GOOD_FIT_CONTEXT
             }
             FitWindow::LastResort => MIN_FIT_CONTEXT,
+        };
+        // A window set by hand is kept, and the layers make room for it: with a fixed length
+        // `fit_params` never shortens it, it moves layers to memory instead.
+        let min_context = match crate::engine_tuning::window() {
+            Some(chosen) => {
+                cparams = cparams.with_n_ctx(std::num::NonZeroU32::new(chosen));
+                chosen
+            }
+            None => min_context,
         };
         let mut margins = vec![spec.margin_bytes; n_devices];
         let kv_label = match spec.kv {
@@ -1821,7 +1875,14 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
     // Mac that cannot take the model still runs, just slower.
     #[cfg(target_os = "macos")]
     if allow_gpu {
-        let fitted = fitted_gpu_params(path);
+        let fitted = match forced_gpu_layers(path) {
+            Some(0) => return load_on_cpu(backend, path, true, false),
+            Some(layers) => {
+                keep_a_window_beside_forced_layers();
+                Some((Box::pin(LlamaModelParams::default().with_n_gpu_layers(layers)), (layers, 0)))
+            }
+            None => fitted_gpu_params(path),
+        };
         let (gpu_params, fitted_layers) = match fitted {
             Some((params, layers)) => (params, Some(layers)),
             None => (Box::pin(LlamaModelParams::default().with_n_gpu_layers(999)), None),
@@ -1895,8 +1956,10 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
         }
         // The measurement decides where this engine is quicker on THIS machine,
         // and it is not always the card (benchmark::gpu_is_worth_it).
+        // Layers put on the card by hand go there whatever was measured.
+        let forced = forced_gpu_layers(path);
         let measured_against_gpu = !allow_gpu
-            || crate::benchmark::gpu_is_worth_it(path).is_some_and(|worth_it| !worth_it);
+            || (forced.is_none() && crate::benchmark::gpu_is_worth_it(path).is_some_and(|worth_it| !worth_it));
         if measured_against_gpu && allow_gpu {
             log::info!("Skipping Vulkan: measured slower than the processor for this engine here");
         }
@@ -1904,13 +1967,13 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
             && !gpu_offload_disabled()
             && !measured_against_gpu
         {
-            // Experiments only (the probes' sweep): a fixed number of layers on
-            // the card instead of the fitter's answer, to measure what each
-            // split is worth on a real machine. The app never sets it.
-            let fitted = match forced_gpu_layers() {
+            // A fixed number of layers on the card instead of the fitter's answer:
+            // set by hand, or by the probes to measure what each split is worth.
+            let fitted = match forced {
                 Some(0) => return load_on_cpu(backend, path, true, false),
                 Some(layers) => {
-                    log::info!("Experiment: {layers} layers forced onto the graphics card");
+                    log::info!("{layers} layers asked for on the graphics card");
+                    keep_a_window_beside_forced_layers();
                     Some((Box::pin(LlamaModelParams::default().with_n_gpu_layers(layers)), (layers, 0)))
                 }
                 None if crate::inference::graphics_is_integrated()
@@ -2103,6 +2166,31 @@ fn ram_window_ceiling(total: u64) -> u32 {
     } else {
         131_072
     }
+}
+
+/// The most of a window set by hand that the memory free now can hold. It may use most of
+/// what automatic leaves for other apps, never memory that is not there: that would stop
+/// the whole computer. Not measured for this engine (one on a card): as asked.
+pub(crate) fn window_that_fits_in_ram(asked: u32) -> u32 {
+    let Some(cost) = ram_cost() else { return asked };
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    chosen_window_from_cost(&cost, asked, crate::hardware::available_memory_bytes(&sys), sys.total_memory())
+}
+
+fn chosen_window_from_cost(cost: &RamCost, asked: u32, available: u64, total: u64) -> u32 {
+    let budget = available.saturating_sub(ram_margin(total) / 3 + cost.fixed + cost.mapped);
+    let window = u32::try_from(budget / cost.per_token.max(1)).unwrap_or(u32::MAX) / 256 * 256;
+    asked.min(window.max(MIN_FIT_CONTEXT))
+}
+
+/// What a longer conversation costs the engine at `path`, for Settings: bytes a token, and
+/// the memory free now. None when it was not measured.
+pub(crate) fn window_cost_for(path: &str) -> Option<(u64, u64)> {
+    let cost = ram_cost().filter(|cost| cost.path == path)?;
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    Some((cost.per_token, crate::hardware::available_memory_bytes(&sys)))
 }
 
 /// The window that fits now: free memory, less the margin and what the engine still needs,
@@ -3089,27 +3177,28 @@ mod tests {
         let without = synthetic_gguf_with_arch("gemma4");
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&without)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: None })
         );
 
         // Same file with one more entry: gemma4.block_count = 35.
         let mut with = without.clone();
-        with[16..24].copy_from_slice(&3u64.to_le_bytes());
-        let key = b"gemma4.block_count";
-        with.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        with.extend_from_slice(key);
-        with.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
-        with.extend_from_slice(&35u32.to_le_bytes());
+        with[16..24].copy_from_slice(&4u64.to_le_bytes());
+        for (key, number) in [("gemma4.context_length", 131_072u32), ("gemma4.block_count", 35)] {
+            with.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            with.extend_from_slice(key.as_bytes());
+            with.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+            with.extend_from_slice(&number.to_le_bytes());
+        }
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: Some(35) })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: Some(35), context_length: Some(131_072) })
         );
 
-        // Cut off in the middle of the count: the architecture still stands.
+        // Cut off in the middle of the count: what came before it still stands.
         with.truncate(with.len() - 2);
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: Some(131_072) })
         );
     }
 
@@ -3134,6 +3223,28 @@ mod tests {
         buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
         buf.extend_from_slice(arch.as_bytes());
         buf
+    }
+
+    #[test]
+    fn a_window_set_by_hand_goes_past_automatic_but_not_past_the_memory() {
+        const GB: u64 = 1 << 30;
+        let cost = RamCost { path: "any".into(), fixed: 640 << 20, per_token: 29 * 1024, q8: true, mapped: 0, window: 0, cap: u32::MAX, snapshots: 0 };
+        let automatic = window_from_cost(&cost, 4 * GB, 16 * GB);
+        let by_hand = chosen_window_from_cost(&cost, u32::MAX, 4 * GB, 16 * GB);
+        assert!(by_hand > automatic, "{by_hand} against {automatic}");
+        assert!(u64::from(by_hand) * cost.per_token + cost.fixed < 4 * GB, "never memory that is not there");
+        // A shorter one is kept as asked, and a full PC still gets one it can chat in.
+        assert_eq!(chosen_window_from_cost(&cost, 8_192, 4 * GB, 16 * GB), 8_192);
+        assert_eq!(chosen_window_from_cost(&cost, 65_536, GB / 2, 16 * GB), MIN_FIT_CONTEXT);
+    }
+
+    #[test]
+    fn layers_set_by_hand_land_on_the_card_as_counted() {
+        for asked in [1, 12, 34] {
+            assert_eq!(layers_on_card(layers_to_ask_for(asked), 35, 0), asked);
+        }
+        assert_eq!(layers_to_ask_for(0), 0);
+        assert_eq!(layers_on_card(layers_to_ask_for(crate::engine_tuning::ALL_LAYERS), 35, 0), 35);
     }
 
     #[test]
