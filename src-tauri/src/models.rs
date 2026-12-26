@@ -823,6 +823,13 @@ pub fn speculative_companion_asset(
             sha256: Some("56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7"),
             requires_discrete_gpu: true,
         },
+        "ornith1.5-9b" => SpeculativeCompanionAsset {
+            filename: "Ornith-1.5-9B-DFlash-IQ4_NL.gguf",
+            hf_url: "https://huggingface.co/aminya/Ornith-1.5-9B-DFlash-GGUF/resolve/main/Ornith-1.5-9B-DFlash-IQ4_NL.gguf",
+            size_bytes: 740_991_232,
+            sha256: Some("11c7b06b9caca5ca7c30cb17ca550ab0065ba072f4bb598f8df2508613b1d585"),
+            requires_discrete_gpu: true,
+        },
         "qwen4-35b-a3b" => SpeculativeCompanionAsset {
             filename: "dflash-Qwen4-35B-A3B-Q8_0.gguf",
             hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
@@ -2554,6 +2561,8 @@ mod tests {
         assert_eq!(mtp_companion_asset("qwen3.5-4b"), None);
         assert_eq!(speculative_companion_asset("qwen3.5-9b", false), None);
         assert_eq!(mtp_companion_asset("qwen3.5-9b"), None);
+        assert_eq!(speculative_companion_asset("ornith1.5-9b", false), None);
+        assert_eq!(mtp_companion_asset("ornith1.5-9b"), None);
         assert_eq!(speculative_companion_asset("qwen4-35b-a3b", false), None);
         assert_eq!(mtp_companion_asset("qwen4-35b-a3b"), None);
 
@@ -2561,6 +2570,7 @@ mod tests {
         for (id, fname, bytes) in [
             ("qwen3.5-4b", "qwen35-4b-dflash-Q8_0.gguf", 685_133_504u64),
             ("qwen3.5-9b", "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
+            ("ornith1.5-9b", "Ornith-1.5-9B-DFlash-IQ4_NL.gguf", 740_991_232u64),
             ("qwen4-35b-a3b", "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
             ("gemma4-26b-moe", "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
         ] {
