@@ -15,14 +15,15 @@ use crate::engine_backends::{gpu_engine, GpuEngine, HIP_PACK_FOLDER};
 /// Consecutive failed HIP starts before transparently falling back to Vulkan.
 pub const HIP_GIVE_UP_AFTER: u32 = 2;
 
-/// RDNA 2, RDNA 3, RDNA 3.5 (Ryzen AI / Strix Halo), and RDNA 4 targets compiled
-/// into GreenCube's Portable AMD HIP pack.
-/// Polaris (`gfx803`, RX 580) and RDNA 1 (`gfx1010`, RX 5700 XT) intentionally stay
-/// on Vulkan where they are faster and rock-solid on Windows.
+/// RDNA 2 (RX 6700/6800/6900), RDNA 3, RDNA 3.5 (Ryzen AI / Strix Halo), and RDNA 4
+/// targets compiled into GreenCube's Portable AMD HIP pack.
+/// Polaris (`gfx803`, RX 580), RDNA 1 (`gfx1010`, RX 5700 XT), and consumer Navi 23/24
+/// (`gfx1032` RX 6600/6650, `gfx1034` RX 6400/6500) intentionally stay on Vulkan on Windows:
+/// official Windows ROCm 10.0 (`amdhip64.dll`) returned an empty HIP device list on a real
+/// Radeon RX 6600 (Adrenalin 32.0.21045.35002), whereas Vulkan ran Qwen 3.5 4B at 57 tok/s.
 pub const SUPPORTED_HIP_TARGETS: &[&str] = &[
     "gfx1030", // RX 6800 / 6900 / 6950 XT (RDNA 2)
     "gfx1031", // RX 6700 XT (RDNA 2)
-    "gfx1032", // RX 6600 / 6600 XT (RDNA 2)
     "gfx1100", // RX 7900 XT / XTX (RDNA 3)
     "gfx1101", // RX 7700 XT / 7800 XT (RDNA 3)
     "gfx1102", // RX 7600 (RDNA 3)
@@ -67,12 +68,13 @@ pub fn adapter_name_supported(name: &str) -> bool {
     if BLOCKED.iter().any(|b| lower.contains(b)) {
         return false;
     }
-    // Allowlisted RDNA 2 / 3 / 3.5 / 4 consumer, workstation, and APU families.
+    // Allowlisted RDNA 2 (Navi 21/22) / 3 / 3.5 / 4 consumer, workstation, and APU families.
+    // Navi 23/24 (RX 6400/6500/6600/6650) stay on Vulkan until verified working on Windows ROCm.
     const ALLOWED: &[&str] = &[
-        "rx 6400", "rx 6500", "rx 6600", "rx 6650", "rx 6700", "rx 6750", "rx 6800", "rx 6900", "rx 6950",
+        "rx 6700", "rx 6750", "rx 6800", "rx 6900", "rx 6950",
         "rx 7600", "rx 7700", "rx 7800", "rx 7900",
         "rx 9060", "rx 9070",
-        "w6600", "w6800", "w7500", "w7600", "w7700", "w7800", "w7900", "r9700",
+        "w6800", "w7500", "w7600", "w7700", "w7800", "w7900", "r9700",
         "660m", "680m", "740m", "760m", "780m", "880m", "890m", "8050s", "8060s",
     ];
     ALLOWED.iter().any(|a| lower.contains(a))
@@ -272,25 +274,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rdna2_3_4_targets_supported_while_polaris_and_rdna1_stay_on_vulkan() {
-        assert!(target_supported("gfx1032")); // RX 6600
+    fn rdna2_3_4_targets_supported_while_polaris_rdna1_and_navi23_stay_on_vulkan() {
+        assert!(target_supported("gfx1030")); // RX 6800 / 6900
         assert!(target_supported("GFX1100")); // RX 7900 XTX
         assert!(target_supported("gfx1151")); // Strix Halo
         assert!(target_supported("gfx1201")); // RX 9070 XT
 
+        assert!(!target_supported("gfx1032")); // RX 6600 Navi 23 -> Vulkan (ROCm 10.0 Win empty list)
         assert!(!target_supported("gfx803")); // RX 580 Polaris -> Vulkan
         assert!(!target_supported("gfx1010")); // RX 5700 XT RDNA 1 -> Vulkan
         assert!(!target_supported(""));
     }
 
     #[test]
-    fn adapter_name_allowlist_separates_rdna2_plus_from_polaris_and_rdna1() {
-        assert!(adapter_name_supported("AMD Radeon RX 6600"));
+    fn adapter_name_allowlist_separates_verified_hip_from_vulkan_cards() {
+        assert!(adapter_name_supported("AMD Radeon RX 6800 XT"));
         assert!(adapter_name_supported("AMD Radeon RX 7900 XTX"));
         assert!(adapter_name_supported("AMD Radeon RX 9070 XT"));
         assert!(adapter_name_supported("AMD Radeon(TM) 8060S Graphics"));
         assert!(adapter_name_supported("AMD Radeon AI PRO R9700"));
 
+        assert!(!adapter_name_supported("AMD Radeon RX 6600"));
+        assert!(!adapter_name_supported("AMD Radeon RX 6650 XT"));
         assert!(!adapter_name_supported("Radeon RX 580 Series"));
         assert!(!adapter_name_supported("AMD Radeon RX 5700 XT"));
         assert!(!adapter_name_supported("AMD Radeon RX Vega 64"));
