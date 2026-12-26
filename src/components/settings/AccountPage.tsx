@@ -29,7 +29,6 @@ interface AccountGate {
 
 const REFUND_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const SUPPORT_URL = "https://greencube.app/support";
 
 interface Trouble {
   text: string;
