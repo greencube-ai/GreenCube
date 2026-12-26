@@ -8159,6 +8159,8 @@ export default function MainArea({
     since?: number;
     /** What the card said before that rewrite. */
     was?: string;
+    /** Who it went to before the message that asked for the rewrite moved it as well. */
+    movedFrom?: string;
     stage: "waiting" | "ready" | "sending" | "sent" | "dismissed" | "error";
     error?: string;
     /** Its kept copy in the chat (see `save_chat_card`). */
@@ -10622,7 +10624,10 @@ export default function MainArea({
           return;
         }
         if (mailDraft?.stage === "ready" && editsTheDraft) {
-          setMailDraft({ ...mailDraft, body: "", was: mailDraft.body, stage: "waiting", since: messages.length });
+          // "Not Ben, ana@example.com, and shorter": the changed email is Ana's.
+          const was = cardGoesTo ? await invoke<string>("email_for_another", { body: mailDraft.body, to: mailDraft.to }).catch(() => mailDraft.body) : mailDraft.body;
+          const moved = cardGoesTo ? { to: cardGoesTo, movedFrom: mailDraft.to } : { movedFrom: undefined };
+          setMailDraft({ ...mailDraft, ...moved, body: "", was, stage: "waiting", since: messages.length });
         }
         // A change to the project just offered to Code ("add dark mode", "it doesnt save, fix"): it
         // goes with the project, not to the chat, which said "I am a text-based assistant" (devil set,
@@ -11059,28 +11064,36 @@ export default function MainArea({
     const shaped = !known && (rewrite || !answers) ? last.content.match(SUBJECT_SHAPE) : null;
     const written = known || (shaped?.[1].trim() ?? "");
     if (!written && (rewrite || (!mailDraft.subject && !answers))) {
-      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, since: undefined, stage: "ready" } : null);
+      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, movedFrom: undefined, since: undefined, stage: "ready" } : null);
       return;
     }
     // "Make it room D" changes the subject too, unless the email answers or forwards another.
     const subject = answers ? mailDraft.subject || written : written || mailDraft.subject;
     const note = withoutToLine(withoutRecipientSignature(withoutAppNotes(replyTextFrom(shaped ? shaped[2] : last.content)), mailDraft.to), mailDraft.to);
     const body = mailDraft.forward ? `${note.trim()}\n\n${mailDraft.forward}` : note;
-    const ready = () => setMailDraft({ ...mailDraft, subject, body, was: undefined, stage: "ready" });
+    let stale = false;
+    const asked = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    // A changed email goes to the person it is now written to.
+    const ready = async () => {
+      const { to, movedFrom } = mailDraft;
+      const [goesTo, text] = rewrite ? await invoke<[string, string]>("changed_card", { prompt: asked, body, to, movedFrom: movedFrom ?? null }).catch(() => [to, body]) : [to, body];
+      if (!stale) setMailDraft({ ...mailDraft, to: goesTo, subject, body: text, was: undefined, movedFrom: undefined, stage: "ready" });
+    };
     if (answers) {
-      ready();
-      return;
+      void ready();
+      return () => {
+        stale = true;
+      };
     }
     // Two emails on one card would leave together with one press: they stay in the chat, and a card already there keeps its text.
-    let stale = false;
-    const message = rewrite ? "" : [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const message = rewrite ? "" : asked;
     void invoke<boolean>("more_than_one_email", { answer: last.content, body, to: mailDraft.to, message }).catch(() => true).then((two) => {
       if (stale) return;
       if (!two) {
-        ready();
+        void ready();
         return;
       }
-      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, since: undefined, stage: "ready" } : null);
+      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, movedFrom: undefined, since: undefined, stage: "ready" } : null);
       keepInChat(t("This looks like more than one email. Ask for one at a time to send them from here."));
     });
     return () => {

@@ -138,7 +138,7 @@ const ONE_THE_CHAT_HAS: &str = "the new email is one the chat has";
 /// Whether the second answer is good enough to stand for the first: asked again for Hugo's, Gemma E4B wrote "Hola Hugo,"
 /// and no more, and that went on the card.
 pub fn is_better(again: &str, asked: &Asked, order: &str, to: &str) -> bool {
-    opens_with_a_subject(again) && address_left_out(again, asked).is_none() && why_again(again, asked, order, to).is_none_or(|why| why == ONE_THE_CHAT_HAS)
+    opens_with_a_subject(again) && address_left_out(again, asked, to).is_none() && why_again(again, asked, order, to).is_none_or(|why| why == ONE_THE_CHAT_HAS)
 }
 
 /// Why the engine is asked once more for a new email to `to`, if it has to be; `order` is what it was told to do.
@@ -157,11 +157,19 @@ pub fn why_again(email: &str, asked: &Asked, order: &str, to: &str) -> Option<&'
 }
 
 /// The address a change was to put in the email, when it is still not there: asked to add that he can write to office@…,
-/// Gemma E2B wrote the same email again. One the email had before is on its way out.
-pub fn address_left_out(email: &str, asked: &Asked) -> Option<String> {
+/// Gemma E2B wrote the same email again. One the email had before is on its way out,
+/// and that of the person it goes to (`to`) or greets is where it goes, not what it says.
+pub fn address_left_out(email: &str, asked: &Asked, to: &str) -> Option<String> {
     let (_, old_body) = asked.before?;
     let (old, new) = (addresses_in(old_body), addresses_in(email));
-    addresses_in(asked.message).into_iter().find(|address| !old.contains(address) && !new.contains(address))
+    let goes_to = addresses_in(to);
+    addresses_in(asked.message).into_iter().find(|address| ![&old, &new, &goes_to].iter().any(|there| there.contains(address)) && !greets(email, address))
+}
+
+/// Whether a changed email, on a card to `to`, is now written to the person of the address `new`.
+pub fn is_now_theirs(body: &str, new: &str, to: &str) -> bool {
+    let greeting = body.lines().map(str::trim).find(|line| !line.is_empty()).filter(|line| has_few_words(line));
+    greeting.is_some_and(|line| who_is_named(line, new) == Named::All && who_is_named(line, to) == Named::Nobody) && !addresses_in(body).iter().any(|said| said == new)
 }
 
 /// Whether a text says the app's own order: asked to forward "the same thing", Gemma E4B took the order for that thing, and
@@ -504,7 +512,13 @@ fn without_made_up_name(body: &str, asked: &Asked) -> String {
     // So is this one: "Your name" is a blank to fill in.
     let a_blank = written.len() <= 3 && normalize(name).split_whitespace().any(|word| ["name", "nombre", "nom", "nome", "naam", "navn", "namn", "имя"].contains(&word));
     let goodbye = above.iter().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim());
-    let under_a_goodbye = goodbye.is_some_and(|line| line.ends_with([',', '，', '،']) && line.split_whitespace().count() <= 5);
+    let with_a_comma = goodbye.is_some_and(|line| line.ends_with([',', '，', '،']) && line.split_whitespace().count() <= 5);
+    // German has none: "Mit freundlichen Grüßen\nMax Mustermann", two lines of their own under a sentence that is finished.
+    let without_one = match above {
+        [.., text, blank, line] => blank.trim().is_empty() && text.trim_end().ends_with(['.', '!', '?']) && has_few_words(line) && line.trim_end().ends_with(char::is_alphabetic),
+        _ => false,
+    };
+    let under_a_goodbye = with_a_comma || without_one;
     // The app signs nobody's email, also where a goodbye has no comma: "Viele Grüße\nGreenCube".
     if normalize(name).trim() == "greencube" && !normalize(asked.said).contains("greencube") && goodbye.is_some_and(has_few_words) {
         return above.join("\n").trim_end().to_string();
@@ -702,11 +716,13 @@ mod tests {
 
     #[test]
     fn an_address_to_be_added_is_missed() {
-        let left_out = |message: &str, old: &str, new: &str| address_left_out(new, &Asked { message, said: "", given: "", before: Some(("Keys", old)), own_name: None });
+        let left_out = |message: &str, old: &str, new: &str| address_left_out(new, &Asked { message, said: "", given: "", before: Some(("Keys", old)), own_name: None }, "ben@example.org");
         let add = "say he can write to desk@example.org";
         assert_eq!(left_out(add, "The keys are here.", "Subject: Keys\n\nThe keys are here.").as_deref(), Some("desk@example.org"));
         assert_eq!(left_out(add, "The keys are here.", "Subject: Keys\n\nThe keys are here. Write to desk@example.org."), None);
         assert_eq!(left_out("take desk@example.org out", "Write to desk@example.org.", "Subject: Keys\n\nWrite."), None);
+        assert_eq!(left_out("not him, eva@example.org, and shorter", "The keys are here.", "Subject: Keys\n\nHi Eva,\n\nKeys here."), None, "it is hers now");
+        assert_eq!(left_out("not leo@example.org, ben@example.org", "Hi Leo at leo@example.org", "Subject: Keys\n\nKeys here."), None, "it goes there");
         assert_eq!(left_out("shorter", "The keys are here.", "Subject: Keys\n\nKeys here."), None);
     }
 
@@ -997,6 +1013,18 @@ mod tests {
         assert_eq!(new(&signed), email);
         let about_it = Asked { message: "tell eva@example.org i use GreenCube, sign it GreenCube", said: "tell eva@example.org i use GreenCube, sign it GreenCube", given: "", before: None, own_name: None };
         assert_eq!(ready(&signed, &about_it), signed, "asked for");
+    }
+
+    #[test]
+    fn a_goodbye_without_a_comma_is_one_too() {
+        let email = "Betreff: Miete\n\nGuten Tag Herr Roth,\n\ndie Miete ist noch offen.\n\nMit freundlichen Grüßen";
+        let signed = format!("{email}\nErika Beispiel");
+        assert_eq!(new(&signed), email);
+        let typed = "schreib ihm wegen der miete, ich bin erika";
+        assert_eq!(ready(&signed, &Asked { message: typed, said: typed, given: "", before: None, own_name: None }), signed, "she said so");
+        for kept in ["Subject: Picnic\n\nHi Bo,\n\nPlease bring:\n\nTwo chairs\nOlives", "Subject: Picnic\n\nHi Bo,\n\nIt is on.\n\nSee you there.\nOlives", "Subject: Picnic\n\nHi Bo,\n\nIt is on.\n\nThe old park\nis closed"] {
+            assert_eq!(new(kept), kept);
+        }
     }
 
     #[test]

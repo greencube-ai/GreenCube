@@ -135,12 +135,29 @@ fn copies_it(message: &str) -> bool {
 
 /// "To ana@example.com instead, and shorter": the card would go to her with its old text. The engine writes it anew.
 fn changes_it_too(message: &str, floor: f32) -> bool {
-    let after = after_the_address(message);
+    let (_, after) = around_the_address(message);
     after.split_whitespace().count() >= 2
         && crate::embed_router::for_classifier(after).is_some_and(|vector| {
             let (reply, sure) = likeliest(&vector);
             reply == Reply::Change && sure >= floor
         })
+}
+
+/// How sure "no, to ana@example.com" has to be when a change to the text follows it.
+const MOVE_AND_CHANGE_FLOOR: f32 = 0.8;
+
+/// Who the waiting email goes to from now on when a message moves it and changes its text too: "not Ben, ana@example.com,
+/// and cut it to one line" wrote "Hi Ana," on the card to Ben. The words up to the address say the one, those after it the
+/// other; read as a whole they drown each other.
+pub fn moves_and_changes(message: &str, goes_to: &str) -> Option<String> {
+    let to = another_address(&crate::mail_agent::addresses_in(message), goes_to)?;
+    let (move_it, _) = around_the_address(message);
+    let both = message.split_whitespace().count() <= MOST_WORDS
+        && about_the_address(move_it, MOVE_BIAS, &MOVE_WEIGHTS, MOVE_AND_CHANGE_FLOOR)
+        && !about_the_address(move_it, COPY_BIAS, &COPY_WEIGHTS, FLOOR)
+        && !about_the_address(move_it, IN_TEXT_BIAS, &IN_TEXT_WEIGHTS, FLOOR)
+        && changes_it_too(message, FLOOR);
+    both.then_some(to)
 }
 
 /// Whether "now Hugo's" asks for more than his email as it is: "but shorter", "and say he can sleep here". `name` is his.
@@ -160,10 +177,25 @@ fn after_the_name(message: &str, name: &str) -> String {
     at.map_or(String::new(), |at| words[at + 1..].join(" "))
 }
 
-/// The words after the last address typed.
-fn after_the_address(message: &str) -> &str {
+/// The words up to the last address typed, with it, and the words after it.
+fn around_the_address(message: &str) -> (&str, &str) {
     let end = message.rfind('@').and_then(|at| message[at..].find(char::is_whitespace).map(|space| at + space)).unwrap_or(message.len());
-    message[end..].trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '-'))
+    let mark = |c: char| c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '!' | '?' | '-');
+    (message[..end].trim_matches(mark), message[end..].trim_matches(mark))
+}
+
+/// The waiting email once the engine has changed it: who it goes to, and its text. `moved_from` is who it went to when the
+/// message moved it as well, who may still be greeted in it.
+#[tauri::command(async)]
+pub fn changed_card(prompt: String, body: String, to: String, moved_from: Option<String>) -> (String, String) {
+    if let Some(before) = moved_from {
+        return (to, crate::email_ready::email_for_another(body, before));
+    }
+    let greeted = another_address(&crate::mail_agent::addresses_in(&prompt), &to).filter(|new| crate::email_ready::is_now_theirs(&body, new, &to));
+    match greeted.filter(|_| !says_an_address(&prompt)) {
+        Some(new) => (new, body),
+        None => (to, body),
+    }
 }
 
 /// The same, for the screen: what the message does, and the address the waiting email (`goes_to`; None for WhatsApp)
@@ -171,13 +203,16 @@ fn after_the_address(message: &str) -> &str {
 #[tauri::command(async)]
 pub fn card_reply(prompt: String, goes_to: Option<String>, state: tauri::State<'_, crate::commands::AppState>) -> (&'static str, Option<String>) {
     let addresses = crate::mail_agent::addresses_in(&prompt);
-    if let Some(to) = goes_to.and_then(|goes_to| another_address(&addresses, &goes_to)) {
+    if let Some((goes_to, to)) = goes_to.and_then(|goes_to| another_address(&addresses, &goes_to).map(|to| (goes_to, to))) {
         // First the copy: "send it to Ana the same way" sounds like both, and moved, the email no longer goes to the first.
         if copies_it(&prompt) {
             return ("copy_to", Some(to));
         }
         if moves_it(&prompt) {
             return ("to_another", Some(to));
+        }
+        if let Some(to) = moves_and_changes(&prompt, &goes_to) {
+            return ("change", Some(to));
         }
     }
     let own = state.db.lock().ok().and_then(|db| crate::commands::address_mail_is_sent_from(&db));
@@ -227,6 +262,7 @@ mod tests {
         assert_eq!(another_address(&[], goes_to), None);
         assert!(!moves_it("no, to eva@example.org"), "never guessed without the meaning model");
         assert!(!copies_it("the same to eva@example.org"));
+        assert_eq!(moves_and_changes("no, to eva@example.org, and shorter", goes_to), None);
     }
 
     #[test]
@@ -239,10 +275,21 @@ mod tests {
 
     #[test]
     fn the_words_after_the_address_are_read_alone() {
-        assert_eq!(after_the_address("no, to eva@example.org, and make it shorter!"), "and make it shorter");
-        assert_eq!(after_the_address("not ben@example.org, eva@example.org"), "");
-        assert_eq!(after_the_address("mejor a eva@example.org. y en inglés"), "y en inglés");
-        assert_eq!(after_the_address("send it"), "");
+        assert_eq!(around_the_address("no, to eva@example.org, and make it shorter!"), ("no, to eva@example.org", "and make it shorter"));
+        assert_eq!(around_the_address("not ben@example.org, eva@example.org"), ("not ben@example.org, eva@example.org", ""));
+        assert_eq!(around_the_address("mejor a eva@example.org. y en inglés"), ("mejor a eva@example.org", "y en inglés"));
+        assert_eq!(around_the_address("send it"), ("send it", ""));
+    }
+
+    #[test]
+    fn a_changed_email_goes_to_whom_it_greets() {
+        let card = |prompt: &str, body: &str, from: Option<&str>| changed_card(prompt.into(), body.into(), if from.is_some() { "eva@example.org" } else { "ben@example.org" }.into(), from.map(String::from));
+        let ask = "shorter, and send it to eva@example.org instead";
+        assert_eq!(card(ask, "Hi Eva,\n\nIt is free.", None).0, "eva@example.org");
+        assert_eq!(card(ask, "Hi Ben,\n\nIt is free.", None).0, "ben@example.org");
+        assert_eq!(card(ask, "Hi Eva,\n\nWrite to eva@example.org.", None).0, "ben@example.org", "it is said in the text");
+        assert_eq!(card("shorter", "Hi Eva,\n\nIt is free.", None).0, "ben@example.org", "no address typed");
+        assert_eq!(card(ask, "Hi Ben,\n\nIt is free.", Some("ben@example.org")), ("eva@example.org".into(), "Hi,\n\nIt is free.".into()));
     }
 
     #[test]

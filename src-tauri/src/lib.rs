@@ -846,6 +846,7 @@ pub fn run() {
             commands::deck_needs_choice,
             commands::tidy_request,
             card_reply::card_reply,
+            card_reply::changed_card,
             commands::mail_request,
             commands::mail_google_available,
             commands::mail_action_plan,

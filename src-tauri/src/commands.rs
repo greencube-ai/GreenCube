@@ -5912,10 +5912,15 @@ fn plain_email_text(reply: &str) -> String {
 /// The email or WhatsApp card waiting in this chat that the message changes ("más corta", "añade al final que...", "no
 /// menciones lo del gato"): said as a change, with a card not yet sent.
 fn card_being_edited(state: &State<AppState>, conversation_id: Option<&str>, stored: usize, prompt: &str) -> Option<serde_json::Value> {
+    let said = prompt.rsplit("</file>").next().unwrap_or(prompt);
+    waiting_card(state, conversation_id, stored).filter(|_| crate::card_reply::to_the_card(said) == crate::card_reply::Reply::Change)
+}
+
+/// The last card of this chat, while it waits to be sent and is still talked about.
+fn waiting_card(state: &State<AppState>, conversation_id: Option<&str>, stored: usize) -> Option<serde_json::Value> {
     let (_, position, content) = state.db.lock().ok()?.list_chat_cards(conversation_id?).ok()?.pop()?;
     let card: serde_json::Value = serde_json::from_str(&content).ok()?;
-    let waiting = card["status"] == "draft" && card_still_talked_about(position, stored);
-    (waiting && crate::card_reply::to_the_card(prompt.rsplit("</file>").next().unwrap_or(prompt)) == crate::card_reply::Reply::Change).then_some(card)
+    (card["status"] == "draft" && card_still_talked_about(position, stored)).then_some(card)
 }
 
 /// A card is changed only from right under it, or one exchange later: with a deck made since, "add a slide about Rome" is
@@ -56243,7 +56248,7 @@ pub fn send_message_streaming(
                             plain = crate::email_ready::ready(&plain, &asked);
                             // No email, the app's own order, or the email before word for word: asked once more. The same again is what they want.
                             let why = crate::email_ready::why_again(&plain, &asked, WRITE_A_NEW_EMAIL, &new_email_goes_to).map(|why| (why, NEW_EMAIL_NOTE.to_string()));
-                            let left_out = crate::email_ready::address_left_out(&plain, &asked);
+                            let left_out = crate::email_ready::address_left_out(&plain, &asked, &new_email_goes_to);
                             let why = why.or_else(|| Some(("the change left the address out", format!("(The email has to say {}.)", left_out?))));
                             // "Now Hugo's" is the one they read above.
                             let answers = in_the_chat.iter().rev().filter(|m| m.role == "assistant").map(|m| m.content.as_str());

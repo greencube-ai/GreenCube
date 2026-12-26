@@ -17,6 +17,11 @@ impl Turn<'_> {
             log_activity("mail", "an address to say in the card on screen: nothing else read".to_string());
             return (changed_email_file(&card), None);
         }
+        // "Not Ben, ana@example.com, and shorter": the same email, changed, is Ana's now, on the screen too (card_reply.rs).
+        if let Some(card) = Some(self.typed).filter(|_| !self.has_file).and_then(|typed| self.waiting_for_another(typed)) {
+            log_activity("mail", "the card on screen goes to another address, and its text changes: nothing else read".to_string());
+            return (changed_email_file(&card), None);
+        }
         let block = if self.has_file || which_inbox || answered { None } else { self.read(last_asked_about) };
         let scam_reply = block.as_deref().and_then(|block| block.strip_prefix(SCAM_WARNING_MARK)).map(str::to_string);
         // "vale ahora añade al final que le pago los 200 con el alquiler de diciembre" under a reply card read the
@@ -39,6 +44,13 @@ impl Turn<'_> {
             }
         });
         (block, scam_reply)
+    }
+
+    /// The email waiting on screen, to the address a message moves it to while it changes its text.
+    fn waiting_for_another(&self, typed: &str) -> Option<serde_json::Value> {
+        let mut card = waiting_card(self.state, self.conversation_id, self.stored.as_ref().map_or(0, Vec::len)).filter(|card| card["kind"] == "mail")?;
+        card["to"] = crate::card_reply::moves_and_changes(typed, card["to"].as_str()?)?.into();
+        Some(card)
     }
 
     fn doing(&self, what: &str) {
