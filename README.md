@@ -14,7 +14,7 @@ Install it and start asking. GreenCube looks at your PC, picks a model that fits
 - **Study** from your own PDFs, with flashcards and quizzes.
 - **Make** presentations, Word documents and pictures.
 - **Sort out** your email and your folders. You see the plan before anything moves.
-- **Code** with your own model in OpenCode or Pi, in one click.
+- **Code** with your own model in Claude Code, Codex, OpenCode and five more, in one click.
 
 ## Which model runs on my PC?
 
