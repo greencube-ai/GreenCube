@@ -5,22 +5,34 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, Check, Copy, Download, FolderOpen, Plug, SquareTerminal } from "lucide-react";
 import ProjectTerminal from "../workbench/ProjectTerminal";
 import TurtleWorking from "../TurtleWorking";
-import { t } from "../../i18n";
+import { msg, t } from "../../i18n";
 import { CODING_OPEN_EVENT, folderName, readCoding, saveCoding, takePendingOpen, MAX_RECENT, type CodingStored as Stored } from "../../lib/codingFolders";
 
-// Code is the person's own coding agent (OpenCode, Pi, or any other they
-// bring) running on the model GreenCube runs on this PC. GreenCube makes the
-// model run well; the agent does the coding. Pick one, GreenCube adds itself
-// to that agent's settings, and the terminal opens with the agent running.
+// Code is the person's own coding agent (one from the list in
+// coding_agents.rs, or any other they bring) running on the model GreenCube
+// runs on this PC. GreenCube makes the model run well; the agent does the
+// coding. Pick one, GreenCube tells it about the model, and the terminal opens
+// with the agent running.
 
 interface AgentInfo {
   id: string;
   name: string;
-  blurb: string;
   installed: boolean;
   can_install: boolean;
   needs: string;
 }
+
+// What each agent is, in a few words. Its name comes from coding_agents.rs.
+const BLURBS: Record<string, string> = {
+  opencode: msg("Open source coding agent for the terminal"),
+  pi: msg("A small agent you make your own"),
+  claude: msg("Anthropic's coding agent"),
+  codex: msg("OpenAI's coding agent"),
+  crush: msg("A colourful agent for the terminal"),
+  goose: msg("Open source agent for code and other jobs"),
+  qwen: msg("The Qwen team's coding agent"),
+  kilo: msg("Open source agent that plans, codes and fixes"),
+};
 
 // The model GreenCube recommends for coding agents on this PC (coding_agents.rs
 // coding_pick): offered where agents run the model it was measured against.
@@ -394,7 +406,7 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
                   {agent.installed ? t("Installed") : agent.can_install ? t("Installs in the terminal") : t("Needs {needs}", { needs: agent.needs })}
                 </span>
               </span>
-              <span className="mt-1 text-[13px] leading-relaxed text-ink-soft">{t(agent.blurb)}</span>
+              <span className="mt-1 text-[13px] leading-relaxed text-ink-soft">{t(BLURBS[agent.id] ?? "")}</span>
             </button>
           ))}
           <button

@@ -1,10 +1,12 @@
 //! Coding agents on GreenCube's model: pick one, and it starts in the terminal.
 //!
 //! The agent is the person's own choice; GreenCube is the model under it (see
-//! `model_server`). Setting one up adds GreenCube to that agent's own settings
-//! as one more provider, merged into what is there: the person's other
-//! providers, keys and choices stay as they were. Then the terminal runs the
-//! agent's install when it is missing, and the agent on GreenCube's model.
+//! `model_server`). An agent that can be told by its terminal alone is told
+//! there, so outside GreenCube it stays exactly as the person had it. The rest
+//! get GreenCube as one more provider in their own settings, merged into what is
+//! there: the person's other providers, keys and choices stay as they were. Then
+//! the terminal runs the agent's install when it is missing, and the agent on
+//! GreenCube's model.
 //!
 //! Each agent's settings format comes from its own documentation (December
 //! 2026). An agent that changes its format again breaks only its own setup
@@ -29,17 +31,58 @@ const API_KEY: &str = "greencube";
 /// What one reply may write, told to agents that ask (the server caps the same).
 const MAX_OUTPUT: u32 = 8_192;
 
+/// What an agent is told about the model it gets.
+struct Given<'a> {
+    base_url: &'a str,
+    /// The window this PC gives the model.
+    window: u32,
+    /// The model's name as people see it.
+    shown: &'a str,
+    /// A folder of GreenCube's own, for settings that are not the person's.
+    own: PathBuf,
+}
+
+impl Given<'_> {
+    /// The server's address without `/v1`, for agents that add it themselves.
+    fn origin(&self) -> &str {
+        self.base_url.trim_end_matches("/v1")
+    }
+
+    /// The room for one reply: a small window keeps most of itself for the code.
+    fn output(&self) -> u32 {
+        MAX_OUTPUT.min(self.window / 4)
+    }
+}
+
+/// How an agent was told.
+#[derive(Default)]
+struct Told {
+    /// Set in its terminal, nowhere else.
+    env: Vec<(&'static str, String)>,
+    /// Something the person has to do by hand.
+    note: Option<String>,
+}
+
+impl Told {
+    fn in_terminal(env: Vec<(&'static str, String)>) -> Self {
+        Self { env, note: None }
+    }
+
+    fn by_hand(note: String) -> Self {
+        Self { env: Vec::new(), note: Some(note) }
+    }
+}
+
 struct Agent {
     id: &'static str,
     name: &'static str,
-    blurb: &'static str,
     exe: &'static str,
     install: &'static [&'static str],
+    /// What the install needs on the PC first; empty when Windows or Linux has it all.
+    needs: &'static str,
     launch: &'static str,
-    /// Adds GreenCube to the agent's settings, with the window this PC gives the
-    /// model and the model's name. Returns a note when the person has to do
-    /// something by hand.
-    setup: fn(&ServerInfo, u32, &str) -> Result<Option<String>, String>,
+    /// Tells the agent about GreenCube's model.
+    setup: fn(&Given) -> Result<Told, String>,
     /// The window its first question needs, with room for the answer. Measured on
     /// 17 Dec with Cube 4B: OpenCode sends about 10,300 tokens before the first word
     /// (12 tools), Pi about 1,500 (4 tools). Under this the agent cannot start, and
@@ -51,9 +94,9 @@ const AGENTS: &[Agent] = &[
     Agent {
         id: "opencode",
         name: "OpenCode",
-        blurb: "Open source coding agent for the terminal",
         exe: "opencode",
         install: &["npm install -g @opencode/cli"],
+        needs: NODE,
         // OpenCode's screen takes no model flag: its default model is set in its settings.
         launch: "opencode",
         setup: setup_opencode,
@@ -62,22 +105,93 @@ const AGENTS: &[Agent] = &[
     Agent {
         id: "pi",
         name: "Pi",
-        blurb: "A small agent you make your own",
         exe: "pi",
         install: &["npm install -g @earendil-works/pi-coding-agent"],
+        needs: NODE,
         launch: "pi --model greencube/greencube",
         setup: setup_pi,
         needs_window: 4_096,
     },
+    Agent {
+        id: "claude",
+        name: "Claude Code",
+        exe: "claude",
+        install: &["npm install -g @anthropic-ai/claude-code"],
+        needs: NODE,
+        launch: "claude --model greencube",
+        setup: setup_claude,
+        needs_window: 40_960,
+    },
+    Agent {
+        id: "codex",
+        name: "Codex",
+        exe: "codex",
+        install: &["npm install -g @openai/codex"],
+        needs: NODE,
+        launch: "codex --profile greencube",
+        setup: setup_codex,
+        needs_window: 16_384,
+    },
+    Agent {
+        id: "crush",
+        name: "Crush",
+        exe: "crush",
+        install: &["npm install -g @charmland/crush"],
+        needs: NODE,
+        launch: "crush",
+        setup: setup_crush,
+        needs_window: 12_288,
+    },
+    Agent {
+        id: "goose",
+        name: "Goose",
+        exe: "goose",
+        install: GOOSE_INSTALL,
+        needs: "",
+        launch: "goose session",
+        setup: setup_goose,
+        needs_window: 16_384,
+    },
+    Agent {
+        id: "qwen",
+        name: "Qwen Code",
+        exe: "qwen",
+        install: &["npm install -g @qwen-code/qwen-code"],
+        needs: NODE,
+        launch: "qwen --auth-type openai",
+        setup: setup_qwen,
+        needs_window: 16_384,
+    },
+    Agent {
+        id: "kilo",
+        name: "Kilo Code",
+        exe: "kilo",
+        install: &["npm install -g @kilocode/cli"],
+        needs: NODE,
+        launch: "kilo --model greencube/greencube",
+        setup: setup_kilo,
+        needs_window: 24_576,
+    },
 ];
+
+/// Goose is a program of its own, not an npm package: its makers' install script, without the questions it ends with. It
+/// downloads into the folder it runs in, which here is the person's project, so it runs in the temporary one. On Windows
+/// it closes its window when it fails, so it gets a window of its own.
+const GOOSE_INSTALL: &[&str] = if cfg!(windows) {
+    &[
+        "$env:CONFIGURE='false'",
+        "powershell -NoProfile -Command 'cd $env:TEMP; $ProgressPreference=0; irm https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1 | iex'",
+    ]
+} else {
+    &["(cd /tmp && curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash)"]
+};
 
 #[derive(Serialize)]
 pub struct AgentInfo {
     id: &'static str,
     name: &'static str,
-    blurb: &'static str,
     installed: bool,
-    /// False when Node.js, which installs it, is missing too.
+    /// False when what installs it (`needs`) is missing too.
     can_install: bool,
     needs: &'static str,
 }
@@ -170,10 +284,11 @@ pub struct AgentSetup {
     model: Option<String>,
 }
 
-/// Where npm installs agents for one person. Not always on the PATH GreenCube
-/// started with (Node.js installed after it, say).
+/// Where npm, and install scripts, put agents for one person. Not always on the PATH
+/// GreenCube started with (Node.js installed after it, say).
 fn install_folders() -> Vec<PathBuf> {
-    std::env::var_os("APPDATA").map(|app_data| PathBuf::from(app_data).join("npm")).into_iter().collect()
+    let npm = std::env::var_os("APPDATA").map(|app_data| PathBuf::from(app_data).join("npm"));
+    npm.into_iter().chain([home().join(".local").join("bin")]).collect()
 }
 
 /// The PATH folders, then the install folders the PATH lacks.
@@ -202,11 +317,12 @@ fn on_path(exe: &str) -> bool {
     search_folders().iter().any(|folder| names.iter().any(|name| folder.join(name).is_file()))
 }
 
-/// Both agents install with npm, which comes with Node.js.
-const NEEDS: &str = "Node.js";
+/// Most agents install with npm, which comes with Node.js.
+const NODE: &str = "Node.js";
 
-fn node_ready() -> bool {
-    on_path("npm")
+/// Whether what the agent's install needs is here.
+fn can_install(agent: &Agent) -> bool {
+    agent.needs.is_empty() || on_path("npm")
 }
 
 #[tauri::command]
@@ -216,10 +332,9 @@ pub fn coding_agents_list(app: AppHandle) -> CodingAgents {
         .map(|agent| AgentInfo {
             id: agent.id,
             name: agent.name,
-            blurb: agent.blurb,
             installed: on_path(agent.exe),
-            can_install: node_ready(),
-            needs: NEEDS,
+            can_install: can_install(agent),
+            needs: agent.needs,
         })
         .collect();
     let state = app.state::<AppState>();
@@ -270,21 +385,22 @@ fn setup(app: AppHandle, id: &str) -> Result<AgentSetup, String> {
     };
     let window = room_for(&app, agent, &path)?;
     let shown = model_name(&app).unwrap_or_else(|| "Local model".to_string());
-    let note = (agent.setup)(&server, window, &shown)?;
+    let own = app.path().app_data_dir().map(crate::data_dir_override).map_err(|error| error.to_string())?.join("agents").join(agent.id);
+    let told = (agent.setup)(&Given { base_url: &server.base_url, window, shown: &shown, own })?;
     let mut lines = Vec::new();
     if !on_path(agent.exe) {
-        if !node_ready() {
-            return Err(format!("{} installs with {NEEDS}. Install {NEEDS} from nodejs.org, then pick {} again.", agent.name, agent.name));
+        if !can_install(agent) {
+            return Err(format!("{} installs with {NODE}. Install {NODE} from nodejs.org, then pick {} again.", agent.name, agent.name));
         }
         lines.extend(agent.install.iter().map(|line| line.to_string()));
     }
     lines.push(agent.launch.to_string());
-    let mut env = BTreeMap::new();
+    let mut env: BTreeMap<String, String> = told.env.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
     if let Some(path) = agent_path() {
         env.insert("PATH".to_string(), path);
     }
     log::info!("Coding agent set up: {} on {}", agent.name, server.base_url);
-    Ok(AgentSetup { lines, env, note, server, window, model: Some(shown) })
+    Ok(AgentSetup { lines, env, note: told.note, server, window, model: Some(shown) })
 }
 
 /// The window for this agent, or why it cannot start. The window is fixed when the
@@ -378,11 +494,15 @@ fn merge_json(path: &Path, change: impl FnOnce(&mut Value)) -> Result<(), String
         }
     }
     change(&mut settings);
+    let text = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    save(path, &(text + "\n"))
+}
+
+fn save(path: &Path, text: &str) -> Result<(), String> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|error| format!("Could not create {}: {error}", folder.display()))?;
     }
-    let text = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
-    std::fs::write(path, text + "\n").map_err(|error| format!("Could not save {}: {error}", path.display()))
+    std::fs::write(path, text).map_err(|error| format!("Could not save {}: {error}", path.display()))
 }
 
 /// The object at `key`, made one if it is missing or not an object.
@@ -393,13 +513,14 @@ fn object_at<'a>(value: &'a mut Value, key: &str) -> &'a mut serde_json::Map<Str
     value[key].as_object_mut().expect("just made an object")
 }
 
-fn setup_opencode(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<String>, String> {
+fn setup_opencode(given: &Given) -> Result<Told, String> {
+    let (window, shown) = (given.window, given.shown);
     let folder = config_home().join("opencode");
     let plain = folder.join("opencode.json");
     if !plain.exists() && folder.join("opencode.jsonc").exists() {
-        return Ok(Some(format!(
+        return Ok(Told::by_hand(format!(
             "Your OpenCode settings have comments (opencode.jsonc), so GreenCube did not edit them. Add a provider \"greencube\" with the package @opencode/ai/providers/openai-compatible and baseURL {}.",
-            server.base_url
+            given.base_url
         )));
     }
     let mut kept_default = None;
@@ -419,17 +540,18 @@ fn setup_opencode(server: &ServerInfo, window: u32, shown: &str) -> Result<Optio
             json!({
                 "name": PROVIDER_NAME,
                 "package": "@opencode/ai/providers/openai-compatible",
-                "settings": { "baseURL": server.base_url, "apiKey": API_KEY },
+                "settings": { "baseURL": given.base_url, "apiKey": API_KEY },
                 "models": { MODEL_ID: { "name": shown, "limit": { "context": window, "output": MAX_OUTPUT } } }
             }),
         );
     })?;
-    Ok(kept_default.map(|theirs| {
+    let note = kept_default.map(|theirs| {
         format!("OpenCode still opens on your default model ({theirs}). Type /models and pick {shown} under {PROVIDER_NAME}.")
-    }))
+    });
+    Ok(Told { note, ..Told::default() })
 }
 
-fn setup_pi(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<String>, String> {
+fn setup_pi(given: &Given) -> Result<Told, String> {
     let folder = std::env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".pi").join("agent"));
@@ -437,14 +559,146 @@ fn setup_pi(server: &ServerInfo, window: u32, shown: &str) -> Result<Option<Stri
         object_at(settings, "providers").insert(
             PROVIDER_ID.to_string(),
             json!({
-                "baseUrl": server.base_url,
+                "baseUrl": given.base_url,
                 "api": "openai-completions",
                 "apiKey": API_KEY,
-                "models": [{ "id": MODEL_ID, "name": shown, "contextWindow": window, "maxTokens": MAX_OUTPUT }]
+                "models": [{ "id": MODEL_ID, "name": given.shown, "contextWindow": given.window, "maxTokens": MAX_OUTPUT }]
             }),
         );
     })?;
-    Ok(None)
+    Ok(Told::default())
+}
+
+/// All in its terminal: the address, a word for a key, this model for every job it gives a model, and the real window,
+/// which it cannot know for a model that is not its maker's. It sends nothing but the questions, and those come here.
+fn setup_claude(given: &Given) -> Result<Told, String> {
+    let ours = || MODEL_ID.to_string();
+    let folder = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
+    let mut told = Told::in_terminal(vec![
+        ("ANTHROPIC_BASE_URL", given.origin().to_string()),
+        ("ANTHROPIC_AUTH_TOKEN", API_KEY.to_string()),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", ours()),
+        ("ANTHROPIC_DEFAULT_SONNET_MODEL", ours()),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", ours()),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", ours()),
+        ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", given.window.to_string()),
+        ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", given.output().to_string()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
+        // Its first line changes with every version: without it the prompt already read is found again.
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
+    ]);
+    told.note = their_address(&folder.join("settings.json"));
+    Ok(told)
+}
+
+/// An address in the person's own settings is stronger than the terminal's: their questions would go there, not here.
+fn their_address(settings: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    let theirs = serde_json::from_str::<Value>(&text).ok()?;
+    let address = theirs["env"]["ANTHROPIC_BASE_URL"].as_str()?;
+    Some(format!("Your own settings send this agent to {address}, not to {PROVIDER_NAME}. To use {PROVIDER_NAME}, take ANTHROPIC_BASE_URL out of {}.", settings.display()))
+}
+
+/// A profile of its own beside the person's settings, used only when asked for by name. It asks before a command it is
+/// not sure of: left to itself, a Codex never set up before refuses those without a word (0.180, 26 Dec).
+fn setup_codex(given: &Given) -> Result<Told, String> {
+    let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
+    save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given))?;
+    // Without a key it asks the person to sign in first.
+    Ok(Told::in_terminal(vec![(CODEX_KEY, API_KEY.to_string())]))
+}
+
+/// The name Codex reads the key by.
+const CODEX_KEY: &str = "GREENCUBE_API_KEY";
+
+fn codex_profile(given: &Given) -> String {
+    format!(
+        "# Written by GreenCube, for Codex inside GreenCube.\n\
+         model = \"{MODEL_ID}\"\n\
+         model_provider = \"{PROVIDER_ID}\"\n\
+         model_context_window = {}\n\
+         approval_policy = \"on-request\"\n\
+         sandbox_mode = \"workspace-write\"\n\n\
+         [model_providers.{PROVIDER_ID}]\n\
+         name = \"{PROVIDER_NAME}\"\n\
+         base_url = \"{}\"\n\
+         wire_api = \"responses\"\n\
+         env_key = \"{CODEX_KEY}\"\n",
+        given.window, given.base_url
+    )
+}
+
+/// Crush remembers the last model picked and has no flag for one, so inside GreenCube it reads the person's settings
+/// with GreenCube added, from a folder of GreenCube's.
+fn setup_crush(given: &Given) -> Result<Told, String> {
+    let theirs = std::env::var_os("CRUSH_GLOBAL_CONFIG").map(PathBuf::from).unwrap_or_else(|| config_home().join("crush"));
+    let mut settings = std::fs::read_to_string(theirs.join("crush.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    object_at(&mut settings, "providers").insert(
+        PROVIDER_ID.to_string(),
+        json!({
+            "name": PROVIDER_NAME,
+            "type": "openai-compat",
+            "base_url": given.base_url,
+            "api_key": API_KEY,
+            "models": [{ "id": MODEL_ID, "name": given.shown, "context_window": given.window, "default_max_tokens": given.output() }]
+        }),
+    );
+    let ours = json!({ "model": MODEL_ID, "provider": PROVIDER_ID });
+    settings["models"] = json!({ "large": ours, "small": ours });
+    let text = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    save(&given.own.join("crush.json"), &(text + "\n"))?;
+    Ok(Told::in_terminal(vec![
+        ("CRUSH_GLOBAL_CONFIG", given.own.to_string_lossy().into_owned()),
+        ("CRUSH_GLOBAL_DATA", given.own.join("data").to_string_lossy().into_owned()),
+        ("CRUSH_DISABLE_METRICS", "1".to_string()),
+    ]))
+}
+
+fn setup_goose(given: &Given) -> Result<Told, String> {
+    Ok(Told::in_terminal(vec![
+        ("GOOSE_PROVIDER", "openai".to_string()),
+        ("GOOSE_MODEL", MODEL_ID.to_string()),
+        ("GOOSE_CONTEXT_LIMIT", given.window.to_string()),
+        ("GOOSE_TELEMETRY_ENABLED", "false".to_string()),
+        ("OPENAI_HOST", given.origin().to_string()),
+        ("OPENAI_API_KEY", API_KEY.to_string()),
+    ]))
+}
+
+/// It asks the server for the window itself.
+fn setup_qwen(given: &Given) -> Result<Told, String> {
+    Ok(Told::in_terminal(vec![
+        ("OPENAI_BASE_URL", given.base_url.to_string()),
+        ("OPENAI_API_KEY", API_KEY.to_string()),
+        ("OPENAI_MODEL", MODEL_ID.to_string()),
+    ]))
+}
+
+fn setup_kilo(given: &Given) -> Result<Told, String> {
+    let folder = config_home().join("kilo");
+    let plain = folder.join("kilo.json");
+    if !plain.exists() && folder.join("kilo.jsonc").exists() {
+        return Ok(Told::by_hand(format!(
+            "Your Kilo Code settings have comments (kilo.jsonc), so GreenCube did not edit them. Add a provider \"greencube\" with the package @ai-sdk/openai-compatible and baseURL {}.",
+            given.base_url
+        )));
+    }
+    merge_json(&plain, |settings| {
+        object_at(settings, "provider").insert(
+            PROVIDER_ID.to_string(),
+            json!({
+                "npm": "@ai-sdk/openai-compatible",
+                "name": PROVIDER_NAME,
+                "options": { "baseURL": given.base_url, "apiKey": API_KEY },
+                "models": { MODEL_ID: { "name": given.shown, "limit": { "context": given.window, "output": given.output() } } }
+            }),
+        );
+    })?;
+    Ok(Told::default())
 }
 
 #[cfg(test)]
@@ -467,6 +721,53 @@ mod tests {
         }
         let opencode = AGENTS.iter().find(|agent| agent.id == "opencode").unwrap();
         assert!(opencode.needs_window > 10_300, "OpenCode's first question is about 10,300 tokens");
+    }
+
+    fn given(window: u32) -> Given<'static> {
+        Given { base_url: "http://127.0.0.1:8484/v1", window, shown: "Cube 4B", own: PathBuf::new() }
+    }
+
+    #[test]
+    fn agents_told_in_the_terminal_get_the_address_they_expect() {
+        let value = |told: &Told, name: &str| told.env.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+        // These two add /v1 to the address themselves; the third wants it there.
+        let claude = setup_claude(&given(65_536)).unwrap();
+        assert_eq!(value(&claude, "ANTHROPIC_BASE_URL").as_deref(), Some("http://127.0.0.1:8484"));
+        assert_eq!(value(&claude, "CLAUDE_CODE_MAX_CONTEXT_TOKENS").as_deref(), Some("65536"));
+        let goose = setup_goose(&given(65_536)).unwrap();
+        assert_eq!(value(&goose, "OPENAI_HOST").as_deref(), Some("http://127.0.0.1:8484"));
+        let qwen = setup_qwen(&given(65_536)).unwrap();
+        assert_eq!(value(&qwen, "OPENAI_BASE_URL").as_deref(), Some("http://127.0.0.1:8484/v1"));
+    }
+
+    #[test]
+    fn an_address_in_their_own_settings_is_said() {
+        let folder = std::env::temp_dir().join(format!("gc-agents-{}", uuid::Uuid::new_v4().simple()));
+        let path = folder.join("settings.json");
+        save(&path, r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#).unwrap();
+        assert!(their_address(&path).unwrap().contains("https://gateway.example"));
+        save(&path, r#"{"model":"theirs"}"#).unwrap();
+        assert_eq!(their_address(&path), None);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(their_address(&path), None);
+    }
+
+    #[test]
+    fn a_small_window_keeps_room_for_the_code() {
+        assert_eq!(given(131_072).output(), MAX_OUTPUT);
+        assert_eq!(given(16_384).output(), 4_096);
+    }
+
+    #[test]
+    fn the_codex_profile_is_one_it_can_read() {
+        // What belongs to the provider comes after its heading, what belongs to the session before it.
+        let profile = codex_profile(&given(32_768));
+        let (session, provider) = profile.split_once("[model_providers.greencube]\n").unwrap();
+        assert!(session.lines().any(|line| line == "model_provider = \"greencube\""));
+        assert!(session.lines().any(|line| line == "model_context_window = 32768"));
+        assert!(session.lines().any(|line| line == "approval_policy = \"on-request\""));
+        assert!(provider.lines().any(|line| line == "base_url = \"http://127.0.0.1:8484/v1\""));
+        assert!(provider.lines().any(|line| line == "wire_api = \"responses\""));
     }
 
     #[test]

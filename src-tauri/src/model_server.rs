@@ -1,8 +1,9 @@
-//! GreenCube's model for other apps: a local server in OpenAI's chat format.
+//! GreenCube's model for other apps: a local server in the formats agents speak.
 //!
 //! Coding agents (OpenCode, Pi, Aider, Crush and the rest) talk to a model over
-//! `POST /v1/chat/completions`. This serves the model GreenCube runs for the
-//! chat, through the same engine path (the conversation kept in memory between
+//! `POST /v1/chat/completions`; some only over `/v1/responses` or `/v1/messages`,
+//! which `agent_formats` translates to and from the first. This serves the model
+//! GreenCube runs for the chat, through the same engine path (the conversation kept in memory between
 //! turns, the helper model writing ahead, the hardware rules), so an agent gets
 //! the same speed the chat does. Each request is rendered with the model's own
 //! template, tools included, and the reply is read back by that template's own
@@ -14,11 +15,12 @@
 //! header gets 403 (coding agents send none). One reply at a time, shared with
 //! the chat through the model lock.
 
+use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use llama_cpp_2::chat_oai::{ChatTemplates, OaiChat};
 use llama_cpp_2::llama_backend::LlamaBackend;
@@ -27,6 +29,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Manager};
 
+use crate::agent_formats::{self, Event, Finish, Format, Reply, Tools};
 use crate::commands::{self, AppState};
 use crate::llm_text::{AddBos, ModelText};
 use crate::inference::{self, ClientGrammar, ClientSampling, ClientTurn, StreamStop};
@@ -84,6 +87,11 @@ pub struct Served<'a> {
 pub trait ModelHost: Send + Sync + 'static {
     /// Lends the model to `reply`, or says why there is none (shown to the client).
     fn lend(&self, reply: &mut dyn FnMut(&Served)) -> Result<(), String>;
+
+    /// The window of the model in memory, when that is known without waiting for a reply to end.
+    fn window(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The app's model for coding agents (`coding_agents::coding_model`): the one chosen
@@ -106,6 +114,12 @@ impl ModelHost for AppModel {
             .ok_or("The model changed while this request waited. Send it again.")?;
         reply(&Served { backend: loaded.backend(), model: loaded.model(), n_ctx: loaded.context_size(), file: &path });
         Ok(())
+    }
+
+    fn window(&self) -> Option<u32> {
+        let state = self.0.state::<AppState>();
+        let loaded = state.loaded.try_lock().ok()?;
+        loaded.as_ref().map(|loaded| crate::inference::window_now(loaded.model(), loaded.context_size()))
     }
 }
 
@@ -271,7 +285,8 @@ fn send_json(stream: &mut TcpStream, status: u16, body: &Value) {
 
 fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
     let kind = if status >= 500 { "server_error" } else { "invalid_request_error" };
-    send_json(stream, status, &json!({ "error": { "message": message, "type": kind, "code": status } }));
+    // The outer "type" is how the Messages format knows an error.
+    send_json(stream, status, &json!({ "type": "error", "error": { "message": message, "type": kind, "code": status } }));
 }
 
 /// A streamed reply: server-sent events in HTTP chunks.
@@ -288,21 +303,84 @@ impl<'a> EventStream<'a> {
     }
 
     /// False once the client has gone: the reply then stops.
-    fn send(&mut self, data: &str) -> bool {
-        if !self.open {
-            return false;
+    fn send(&mut self, events: Vec<Event>) -> bool {
+        if !self.open || events.is_empty() {
+            return self.open;
         }
-        let event = format!("data: {data}\n\n");
+        let mut event = String::new();
+        for Event { name, data } in events {
+            if let Some(name) = name {
+                event.push_str(&format!("event: {name}\n"));
+            }
+            event.push_str(&format!("data: {data}\n\n"));
+        }
         let chunk = format!("{:x}\r\n{event}\r\n", event.len());
         self.open = self.stream.write_all(chunk.as_bytes()).and_then(|_| self.stream.flush()).is_ok();
         self.open
     }
 
     fn end(mut self) {
-        if self.send("[DONE]") {
+        if self.open {
             let _ = self.stream.write_all(b"0\r\n\r\n");
             let _ = self.stream.flush();
         }
+    }
+}
+
+/// The longest an agent waits without a word from here. Some leave after five minutes of silence, and then ask again
+/// from the start (two of ten tried on 25 Dec, on a processor that read their first question in eight).
+const SILENCE: Duration = Duration::from_secs(10);
+
+/// True once the client has closed its side of the connection.
+fn has_left(client: &TcpStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let left = match client.peek(&mut [0u8; 1]) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    let _ = client.set_nonblocking(false);
+    left
+}
+
+/// How long to write on before the reply is read again. Each reading starts from its first word, so it takes longer as
+/// the reply grows. This keeps the reading to a tenth of the time, however long the reply is.
+fn rest_after_reading(took: Duration) -> Duration {
+    took * 9
+}
+
+/// A reply on its way to the client: the events when it is streamed, nothing until the end when it is not.
+struct Outgoing<'a> {
+    events: Option<EventStream<'a>>,
+    /// The connection of a reply that is not streamed, to see whether the client is still there.
+    waiting: Option<TcpStream>,
+    reply: Reply,
+    last: Instant,
+}
+
+impl Outgoing<'_> {
+    /// False once the client has gone.
+    fn send(&mut self, new: Vec<Event>) -> bool {
+        // Words held back until a call is closed are still silence for the client.
+        if !new.is_empty() {
+            self.last = Instant::now();
+        }
+        self.events.as_mut().is_none_or(|events| events.send(new))
+    }
+
+    /// Asked while the prompt is read and while the reply is written: a sign of life after a silence. It also finds out
+    /// that the client has gone, so the model stops working for nobody.
+    fn still_wanted(&mut self) -> bool {
+        if self.last.elapsed() < SILENCE {
+            return true;
+        }
+        if self.events.is_none() {
+            self.last = Instant::now();
+            return !self.waiting.as_ref().is_some_and(has_left);
+        }
+        let sign = self.reply.still_coming();
+        self.send(sign)
     }
 }
 
@@ -321,13 +399,19 @@ fn answer(host: &dyn ModelHost, mut stream: TcpStream) {
     }
     match (request.method.as_str(), request.path.trim_end_matches('/')) {
         ("GET", "" | "/health" | "/v1") => send_json(&mut stream, 200, &json!({ "status": "ok", "model": MODEL_ID })),
-        ("GET", "/v1/models") => send_json(
-            &mut stream,
-            200,
-            &json!({ "object": "list", "data": [{ "id": MODEL_ID, "object": "model", "created": 0, "owned_by": "greencube" }] }),
-        ),
-        ("POST", "/v1/chat/completions" | "/chat/completions") => chat(host, &request.body, &mut stream),
-        _ => send_error(&mut stream, 404, "Not found. GreenCube serves /v1/models and /v1/chat/completions."),
+        ("GET", "/v1/models") => {
+            let mut model = json!({ "id": MODEL_ID, "object": "model", "created": 0, "owned_by": "greencube" });
+            // Agents that ask plan their work to it; the rest would guess a far larger one.
+            if let Some(window) = host.window() {
+                model["context_length"] = json!(window);
+            }
+            send_json(&mut stream, 200, &json!({ "object": "list", "data": [model] }));
+        }
+        ("POST", "/v1/messages/count_tokens") => chat(host, Format::Messages, true, &request.body, &mut stream),
+        (method, path) => match Format::at(path).filter(|_| method == "POST") {
+            Some(format) => chat(host, format, false, &request.body, &mut stream),
+            None => send_error(&mut stream, 404, "Not found. GreenCube serves /v1/models, /v1/chat/completions, /v1/responses and /v1/messages."),
+        },
     }
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -573,28 +657,39 @@ fn deltas(message: &Value, sent: &mut Sent, finished: bool) -> Vec<Value> {
     out
 }
 
-fn chat(host: &dyn ModelHost, body: &[u8], stream: &mut TcpStream) {
+/// `count_only` answers with the length of the request in tokens and writes no reply.
+fn chat(host: &dyn ModelHost, format: Format, count_only: bool, body: &[u8], stream: &mut TcpStream) {
     let request: Value = match serde_json::from_slice(body) {
         Ok(request) => request,
         Err(error) => return send_error(stream, 400, &format!("The request is not valid JSON: {error}")),
     };
-    if !request.get("messages").is_some_and(Value::is_array) {
-        return send_error(stream, 400, "The request needs a messages list.");
-    }
+    let (request, tools) = match agent_formats::into_chat(format, request) {
+        Ok(read) => read,
+        Err(error) => return send_error(stream, 400, &error),
+    };
     let mut for_template = Map::new();
     for key in ["messages", "tools", "tool_choice", "parallel_tool_calls"] {
         if let Some(value) = request.get(key).filter(|v| !v.is_null()) {
             for_template.insert(key.to_string(), value.clone());
         }
     }
-    let lent = host.lend(&mut |served| reply(served, &request, &for_template, stream));
+    let mut tools = Some(tools);
+    let lent = host.lend(&mut |served| reply(served, format, count_only, tools.take().unwrap_or_default(), &request, &for_template, stream));
     if let Err(error) = lent {
         send_error(stream, 503, &error);
     }
 }
 
 /// One reply with the lent model.
-fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, stream: &mut TcpStream) {
+fn reply(
+    served: &Served,
+    format: Format,
+    count_only: bool,
+    tools: Tools,
+    request: &Value,
+    base_template: &Map<String, Value>,
+    stream: &mut TcpStream,
+) {
     let model = served.model;
     let path = served.file.to_string();
     let mut for_template_map = base_template.clone();
@@ -649,8 +744,6 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
     let streaming = request.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let with_usage = request.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     let model_name = request.get("model").and_then(Value::as_str).unwrap_or(MODEL_ID).to_string();
-    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
-    let created = now_secs();
     let prompt_tokens = model.str_to_token(&prompt, AddBos::Always).map(|tokens| tokens.len()).unwrap_or(0);
     log::info!(
         "Model server: {} messages, {} tools, {prompt_tokens} prompt tokens, format {}",
@@ -659,15 +752,19 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
         rendered.get("format").and_then(Value::as_str).unwrap_or("?")
     );
 
-    let chunk = |delta: Value, finish: Option<&str>| {
-        json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name,
-            "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }] })
-        .to_string()
-    };
-    let mut events = streaming.then(|| EventStream::begin(stream));
-    if let Some(events) = events.as_mut() {
-        events.send(&chunk(json!({ "role": "assistant", "content": "" }), None));
+    if count_only {
+        return send_json(stream, 200, &json!({ "input_tokens": prompt_tokens }));
     }
+    let waiting = if streaming { None } else { stream.try_clone().ok() };
+    let mut outgoing = Outgoing {
+        waiting,
+        events: streaming.then(|| EventStream::begin(stream)),
+        reply: Reply::new(format, model_name, now_secs(), prompt_tokens, with_usage, tools),
+        last: Instant::now(),
+    };
+    let opening = outgoing.reply.open();
+    outgoing.send(opening);
+    let outgoing = RefCell::new(outgoing);
 
     if let Some(head) = next_request_at {
         inference::next_message_parts_after(head);
@@ -677,6 +774,7 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
     let mut text = address.to_string();
     let mut written = 0usize;
     let mut sent = Sent::default();
+    let mut read_again = Instant::now();
     let result = inference::generate_for_client(
         served.backend,
         model,
@@ -684,7 +782,11 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
         max_tokens,
         served.n_ctx,
         &turn,
-        &|| alive.load(Ordering::Relaxed),
+        &|| {
+            let wanted = alive.load(Ordering::Relaxed) && outgoing.borrow_mut().still_wanted();
+            alive.store(wanted, Ordering::Relaxed);
+            wanted
+        },
         |piece| {
             text.push_str(&piece);
             written += 1;
@@ -692,27 +794,37 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
                 text.truncate(cut);
                 return false;
             }
-            if let Some(events) = events.as_mut() {
-                if let Ok(message) = session.parse(&text, true).and_then(|m| serde_json::from_str::<Value>(&m).map_err(|e| e.to_string())) {
+            if streaming && Instant::now() >= read_again {
+                let began = Instant::now();
+                let message = session.parse(&text, true).and_then(|m| serde_json::from_str::<Value>(&m).map_err(|e| e.to_string()));
+                read_again = Instant::now() + rest_after_reading(began.elapsed());
+                if let Ok(message) = message {
                     for delta in deltas(&message, &mut sent, false) {
-                        if !events.send(&chunk(delta, None)) {
+                        let mut outgoing = outgoing.borrow_mut();
+                        let new = outgoing.reply.delta(delta);
+                        if !outgoing.send(new) {
                             alive.store(false, Ordering::Relaxed);
                             return false;
                         }
                     }
                 }
             }
-            true
+            // A reply can go on for minutes with nothing to show, a long call for one: the client hears that it is
+            // coming, and once the client has gone the model is free for the next request.
+            let wanted = outgoing.borrow_mut().still_wanted();
+            alive.store(wanted, Ordering::Relaxed);
+            wanted
         },
     );
 
+    let Outgoing { events, reply: mut answer, .. } = outgoing.into_inner();
     let stop = match result {
         Ok(stop) => stop,
         Err(error) => {
             log::warn!("Model server reply failed: {error}");
             match events {
                 Some(mut events) => {
-                    events.send(&json!({ "error": { "message": error.to_string(), "type": "server_error" } }).to_string());
+                    events.send(answer.fail(&error.to_string()));
                     events.end();
                 }
                 None => send_error(stream, 500, &error.to_string()),
@@ -731,27 +843,20 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
         .unwrap_or_else(|| json!({ "role": "assistant", "content": text }));
     let has_calls = message.get("tool_calls").and_then(Value::as_array).is_some_and(|calls| !calls.is_empty());
     let finish = if has_calls {
-        "tool_calls"
+        Finish::Calls
     } else if stop == StreamStop::Cap {
-        "length"
+        Finish::Cut
     } else {
-        "stop"
+        Finish::Said
     };
-    let usage = json!({ "prompt_tokens": prompt_tokens, "completion_tokens": written, "total_tokens": prompt_tokens + written });
-    log::info!("Model server: {written} tokens, finish {finish}");
+    log::info!("Model server: {written} tokens, finish {finish:?}");
 
     match events {
         Some(mut events) => {
             for delta in deltas(&message, &mut sent, true) {
-                events.send(&chunk(delta, None));
+                events.send(answer.delta(delta));
             }
-            events.send(&chunk(json!({}), Some(finish)));
-            if with_usage {
-                events.send(
-                    &json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model_name, "choices": [], "usage": usage })
-                        .to_string(),
-                );
-            }
+            events.send(answer.close(finish, written));
             events.end();
         }
         None => {
@@ -779,12 +884,7 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
                     .collect();
                 reply.insert("tool_calls".into(), Value::Array(calls));
             }
-            send_json(
-                stream,
-                200,
-                &json!({ "id": id, "object": "chat.completion", "created": created, "model": model_name,
-                    "choices": [{ "index": 0, "message": Value::Object(reply), "finish_reason": finish }], "usage": usage }),
-            );
+            send_json(stream, 200, &answer.whole(Value::Object(reply), finish, written));
         }
     }
 }
@@ -792,6 +892,42 @@ fn reply(served: &Served, request: &Value, base_template: &Map<String, Value>, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both ends of a connection on this machine.
+    fn connection() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    fn silent_since(seconds: u64) -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(seconds)).unwrap()
+    }
+
+    #[test]
+    fn a_client_that_waits_is_kept_and_one_that_left_is_noticed() {
+        let (client, server) = connection();
+        let reply = Reply::new(Format::Chat, "m".into(), 0, 0, false, Tools::default());
+        let mut outgoing = Outgoing { events: None, waiting: Some(server), reply, last: silent_since(11) };
+        assert!(outgoing.still_wanted());
+        drop(client);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(outgoing.still_wanted(), "asked only after a silence");
+        outgoing.last = silent_since(11);
+        assert!(!outgoing.still_wanted());
+    }
+
+    #[test]
+    fn words_held_back_do_not_count_as_a_sign_of_life() {
+        let (_client, mut server) = connection();
+        let reply = Reply::new(Format::Responses, "m".into(), 0, 0, false, Tools::default());
+        let last = silent_since(11);
+        let mut outgoing = Outgoing { events: Some(EventStream::begin(&mut server)), waiting: None, reply, last };
+        assert!(outgoing.send(Vec::new()));
+        assert_eq!(outgoing.last, last);
+        assert!(outgoing.still_wanted());
+        assert!(outgoing.last > last, "the silence was broken");
+    }
 
     #[test]
     fn the_next_request_parts_where_the_reply_opens() {
