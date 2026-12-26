@@ -96,7 +96,7 @@ fn without_an_earlier_person(body: String, asked: &Asked) -> String {
 
 /// The text without "(Note: I do not know your name, so…)" under it, said to the person: one press would have sent it, or
 /// it read as a second email and there was no card. Set apart by brackets or stars, or under the goodbye; a note the person
-/// asked for stays.
+/// asked for stays, and so does the email's only text: under "Hi Ana," alone, "Reminder: the meeting is…" is no remark.
 fn without_a_remark<'a>(body: &'a str, asked: &Asked) -> &'a str {
     let text = body.trim_end();
     let Some((above, last)) = text.rsplit_once("\n\n") else { return body };
@@ -107,7 +107,8 @@ fn without_a_remark<'a>(body: &'a str, asked: &Asked) -> &'a str {
     let label = inside.lines().next().and_then(subject_line).map(|(label, _)| normalize(label));
     let their_own = label.as_ref().is_some_and(|label| format!(" {} ", normalize(asked.message)).contains(&format!(" {} ", label.trim())));
     let a_remark = label.is_some() && !their_own && set_apart && !is_a_postscript(inside) && inside.split_whitespace().count() >= 8;
-    if a_remark && above.chars().any(char::is_alphanumeric) { above.trim_end() } else { body }
+    let text_is_above = above.lines().map(str::trim).any(|line| line.chars().any(char::is_alphanumeric) && !(line.ends_with([',', ':', '!']) && has_few_words(line)));
+    if a_remark && text_is_above { above.trim_end() } else { body }
 }
 
 /// What a change added under the goodbye, above it: "Best,\n\nAlso, you can write to…" read as two emails, and the change
@@ -806,6 +807,13 @@ mod tests {
         for kept in ["(PS: bring a coat, it will be cold out there at night.)", "(Phone: ask at the desk)", "(It leaves at 7 if the wind is as strong as it was last week.)"] {
             let whole = format!("{email}\n\n{kept}");
             assert_eq!(new(&whole), whole);
+        }
+        // The email's only text is no remark, whatever word it opens with.
+        for opens in ["Reminder: the choir meets on Friday at seven in the old hall.", "Actualización: el ensayo del viernes pasa a las siete en la sala vieja."] {
+            for greeting in ["Hi Ana,", "Hola Ana:", "¡Hola Ana!", "Hi Ana,\n\nHope you are well,"] {
+                let email = format!("Subject: Choir\n\n{greeting}\n\n{opens}");
+                assert_eq!(new(&email), email);
+            }
         }
     }
 
