@@ -975,6 +975,7 @@
   "Remove project": "移除项目",
   "\"{name}\" will be removed from this list. The folder and its files stay on this computer.": "“{name}”将从此列表中移除。文件夹及其中的文件仍保留在这台电脑上。",
   "Remove": "移除",
+  "Removing…": "正在移除…",
   "Connected": "已连接",
   "Forget": "忘记",
   "Connect": "连接",
@@ -1539,6 +1540,9 @@
   "Send email from your Gmail and save documents and slides to your Google Drive. You see each email before it goes.": "从你的 Gmail 发送邮件，并把文档和幻灯片保存到 Google 云端硬盘。每封邮件发出前你都会先看到。",
   "Finish signing in in your browser. This updates by itself.": "请在浏览器中完成登录。这里会自动更新。",
   "Email ready to send": "邮件已可发送",
+  "Fill in the words in [brackets] before you send it.": "发送前请填写 [方括号] 里的内容。",
+  "This looks like more than one email. Ask for one at a time to send them from here.": "这里似乎有不止一封邮件。请一次要一封，以便从这里发送。",
+  "This is the same text as your email to {to}.": "这与您写给 {to} 的邮件内容相同。",
   "Writing your email": "正在写你的邮件",
   "GreenCube will ask Google for permission to send the emails you approve.": "GreenCube 会请求 Google 允许它发送你批准的邮件。",
   "GreenCube does not read your Gmail: it only sends what you approve.": "GreenCube 不会读取你的 Gmail：只发送你批准的内容。",
@@ -1709,5 +1713,10 @@
   "**Faster on NVIDIA cards.** Where it helps, GreenCube downloads NVIDIA's own engine once, in the background, and uses it from the next start.": "**在 NVIDIA 显卡上更快。** 在有帮助的情况下，GreenCube 会在后台一次性下载 NVIDIA 自家的引擎，并从下次启动开始使用。",
   "**24 models to choose from.** One catalog, most popular first, that shows which ones run on your PC.": "**24 个模型任你选。** 一个目录，最受欢迎的排在前面，并标明哪些能在你的电脑上运行。",
   "**Your model stays yours.** GreenCube asks before it replaces the model you use.": "**你的模型由你决定。** GreenCube 在替换你正在使用的模型之前会先询问。",
-  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**能在更多电脑上启动。** Windows 打开 GreenCube 所需的一切现在都随应用一起提供。"
+  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**能在更多电脑上启动。** Windows 打开 GreenCube 所需的一切现在都随应用一起提供。",
+  "Tables in the chat, and an email card for every email": "聊天中的表格，每封邮件一张卡片",
+  "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**聊天中的表格。** 要一个表格，它就直接出现在回答里，修改之后也一样。",
+  "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**一封接一封的邮件。** 连接 Gmail 后，你要的每封邮件都有自己的卡片和发送按钮。",
+  "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**记得你粘贴的内容。** 粘贴一段长文字，之后在聊天中还可以再问。",
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**表格和代码修改更快。** 多个模型在你的显卡上写得更快。使用 NVIDIA 显卡时，GreenCube 会在后台下载一次新引擎。"
 }

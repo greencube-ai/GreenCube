@@ -975,6 +975,7 @@
   "Remove project": "प्रोजेक्ट हटाएँ",
   "\"{name}\" will be removed from this list. The folder and its files stay on this computer.": "“{name}” इस सूची से हटा दिया जाएगा। फ़ोल्डर और उसकी फ़ाइलें इसी कंप्यूटर पर रहेंगी।",
   "Remove": "हटाएँ",
+  "Removing…": "हटाया जा रहा है…",
   "Connected": "कनेक्ट है",
   "Forget": "भूल जाएँ",
   "Connect": "कनेक्ट करें",
@@ -1539,6 +1540,9 @@
   "Send email from your Gmail and save documents and slides to your Google Drive. You see each email before it goes.": "अपने Gmail से ईमेल भेजें और दस्तावेज़ व स्लाइड अपने Google Drive में सहेजें। हर ईमेल जाने से पहले आप उसे देखते हैं।",
   "Finish signing in in your browser. This updates by itself.": "अपने ब्राउज़र में साइन इन पूरा करें। यह अपने आप अपडेट हो जाएगा।",
   "Email ready to send": "ईमेल भेजने के लिए तैयार है",
+  "Fill in the words in [brackets] before you send it.": "भेजने से पहले [कोष्ठक] में दिए शब्द भरें।",
+  "This looks like more than one email. Ask for one at a time to send them from here.": "लगता है यहाँ एक से ज़्यादा ईमेल हैं। इन्हें यहाँ से भेजने के लिए एक-एक करके माँगें।",
+  "This is the same text as your email to {to}.": "यह वही टेक्स्ट है जो {to} को आपके ईमेल में है।",
   "Writing your email": "आपका ईमेल लिखा जा रहा है",
   "GreenCube will ask Google for permission to send the emails you approve.": "GreenCube आपकी स्वीकृत ईमेल भेजने के लिए Google से अनुमति माँगेगा।",
   "GreenCube does not read your Gmail: it only sends what you approve.": "GreenCube आपका Gmail नहीं पढ़ता: वह केवल वही भेजता है जिसे आप स्वीकृत करते हैं।",
@@ -1709,5 +1713,10 @@
   "**Faster on NVIDIA cards.** Where it helps, GreenCube downloads NVIDIA's own engine once, in the background, and uses it from the next start.": "**NVIDIA कार्ड पर और तेज़।** जहाँ फ़ायदा हो, GreenCube बैकग्राउंड में NVIDIA का अपना इंजन एक बार डाउनलोड करता है और अगली बार खुलने से उसका इस्तेमाल करता है।",
   "**24 models to choose from.** One catalog, most popular first, that shows which ones run on your PC.": "**चुनने के लिए 24 मॉडल।** एक ही कैटलॉग, सबसे लोकप्रिय पहले, जो दिखाता है कि कौन से आपके PC पर चलते हैं।",
   "**Your model stays yours.** GreenCube asks before it replaces the model you use.": "**आपका मॉडल आपका ही रहता है।** आप जो मॉडल इस्तेमाल करते हैं, उसे बदलने से पहले GreenCube पूछता है।",
-  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**ज़्यादा PC पर खुलता है।** GreenCube खोलने के लिए Windows को जो कुछ चाहिए, वह अब ऐप के साथ आता है।"
+  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**ज़्यादा PC पर खुलता है।** GreenCube खोलने के लिए Windows को जो कुछ चाहिए, वह अब ऐप के साथ आता है।",
+  "Tables in the chat, and an email card for every email": "चैट में तालिकाएँ, और हर ईमेल के लिए अपना कार्ड",
+  "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**चैट में तालिकाएँ.** तालिका माँगें और वह सीधे जवाब में दिखती है, उसे बदलने के बाद भी।",
+  "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**एक के बाद एक ईमेल.** Gmail जुड़ा होने पर, आपके माँगे हर ईमेल को भेजें बटन वाला अपना कार्ड मिलता है।",
+  "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**आपका चिपकाया पाठ याद रहता है.** लंबा पाठ चिपकाएँ और चैट में बाद में फिर उसके बारे में पूछें।",
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**तेज़ तालिकाएँ और कोड बदलाव.** कई मॉडल इन्हें आपके ग्राफ़िक्स कार्ड पर तेज़ी से लिखते हैं। NVIDIA कार्ड होने पर GreenCube नया इंजन पृष्ठभूमि में एक बार डाउनलोड करता है।"
 }
