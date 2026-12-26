@@ -174,11 +174,16 @@ const AGENTS: &[Agent] = &[
     },
 ];
 
-/// Goose is a program of its own, not an npm package: its makers' install script, without the questions it ends with.
+/// Goose is a program of its own, not an npm package: its makers' install script, without the questions it ends with. It
+/// downloads into the folder it runs in, which here is the person's project, so it runs in the temporary one. On Windows
+/// it closes its window when it fails, so it gets a window of its own.
 const GOOSE_INSTALL: &[&str] = if cfg!(windows) {
-    &["$env:CONFIGURE='false'; irm https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1 | iex"]
+    &[
+        "$env:CONFIGURE='false'",
+        "powershell -NoProfile -Command 'cd $env:TEMP; $ProgressPreference=0; irm https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1 | iex'",
+    ]
 } else {
-    &["curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash"]
+    &["(cd /tmp && curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash)"]
 };
 
 #[derive(Serialize)]
