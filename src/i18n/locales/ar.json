@@ -1718,5 +1718,7 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**جداول داخل المحادثة.** اطلب جدولًا فيظهر مباشرة في الإجابة، حتى بعد أن تغيّره.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**رسالة بعد أخرى.** عند ربط Gmail، تحصل كل رسالة تطلبها على بطاقتها الخاصة مع زر إرسال.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**يحتفظ بما تلصقه.** الصق نصًا طويلًا واسأل عنه مجددًا لاحقًا في المحادثة.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**جداول وتعديلات برمجية أسرع.** تكتبها عدة نماذج أسرع على بطاقة الرسوميات. ومع بطاقة NVIDIA، ينزّل GreenCube المحرك الجديد مرة واحدة في الخلفية."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**جداول وتعديلات برمجية أسرع.** تكتبها عدة نماذج أسرع على بطاقة الرسوميات. ومع بطاقة NVIDIA، ينزّل GreenCube المحرك الجديد مرة واحدة في الخلفية.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "نموذج 30B من Meta في ملف أصغر. قوي في البرمجة، لبطاقات الرسومات بسعة 16 غيغابايت.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "نموذج 30B من Meta. قوي في البرمجة، لبطاقات الرسومات بسعة 24 غيغابايت."
 }
