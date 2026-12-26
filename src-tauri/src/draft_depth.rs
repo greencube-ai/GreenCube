@@ -259,7 +259,8 @@ impl DraftDepth {
 /// prose on MoE or tiny models by 8% to 21% when average acceptance is ~2.1 tokens.
 /// `BlockDraftGate` measures real net tokens/sec for `OFF` vs `FULL_BLOCK`, rests on
 /// low-acceptance prose, and probes every 24 resting tokens so a mid-answer shift into
-/// code, JSON, or tables snaps back to full-block speed immediately.
+/// code, JSON, or tables snaps back to full-block speed immediately. Where a full block
+/// costs over five plain steps, each probe that does not pay doubles the wait for the next.
 #[derive(Debug, Clone)]
 pub struct BlockDraftGate {
     deepest: usize,
@@ -270,6 +271,7 @@ pub struct BlockDraftGate {
     mean_tokens: f32,
     on_steps_in_answer: u32,
     resting_steps: u32,
+    failed_probes: u32,
     resting: bool,
 }
 
@@ -280,6 +282,10 @@ impl BlockDraftGate {
     const PROBE_EVERY: u32 = 24;
     const HIGH_RATIO_PROBE_EVERY: u32 = 48;
     const HIGH_COST_RATIO: f32 = 3.0;
+    /// Over this the waits are 48, 96, then 192 steps (an RX 6600 pays 6.5 plain steps for a block). Under it
+    /// the longer waits would cost an answer that turns into code more than they save in chat.
+    const VERY_HIGH_COST_RATIO: f32 = 5.0;
+    const MOST_DOUBLINGS: u32 = 2;
     /// Keep drafting enabled as long as net speed is within 2% of baseline (avoids
     /// oscillating on Qwen 3.5 4B chat where DFlash is ~0.98x-1.08x).
     const KEEP_ON_RATIO: f32 = 0.98;
@@ -293,7 +299,8 @@ impl BlockDraftGate {
 
     fn probe_interval(&self) -> u32 {
         if self.is_high_cost_ratio() {
-            Self::HIGH_RATIO_PROBE_EVERY
+            let very_high = self.on_step_s > Self::VERY_HIGH_COST_RATIO * self.off_step_s;
+            Self::HIGH_RATIO_PROBE_EVERY << if very_high { self.failed_probes.min(Self::MOST_DOUBLINGS) } else { 0 }
         } else {
             Self::PROBE_EVERY
         }
@@ -317,6 +324,7 @@ impl BlockDraftGate {
             mean_tokens: Self::INITIAL_MEAN_TOKENS,
             on_steps_in_answer: 0,
             resting_steps: 0,
+            failed_probes: 0,
             resting: false,
         }
     }
@@ -334,6 +342,7 @@ impl BlockDraftGate {
         self.mean_tokens = Self::INITIAL_MEAN_TOKENS;
         self.on_steps_in_answer = 0;
         self.resting_steps = 0;
+        self.failed_probes = 0;
         self.resting = false;
     }
 
@@ -393,6 +402,9 @@ impl BlockDraftGate {
                 self.mean_tokens = produced.max(Self::INITIAL_MEAN_TOKENS);
                 self.on_steps_in_answer = 1;
                 self.resting_steps = 0;
+                self.failed_probes = 0;
+            } else {
+                self.failed_probes = self.failed_probes.saturating_add(1);
             }
             return;
         }
@@ -683,5 +695,32 @@ mod tests {
             gate.learn(0, 0, Some(0.026));
         }
         assert_eq!(gate.next(), 15);
+    }
+
+    #[test]
+    fn block_gate_looks_less_often_when_a_block_is_dear_and_never_pays() {
+        // Worked out from an RX 6600 on Vulkan, Qwen 3.5 4B: 17.5 ms plain, 115 ms a full block, about 2 tokens in chat.
+        let mut gate = BlockDraftGate::new(15);
+        let mut blocks_at = Vec::new();
+        for step in 0..600 {
+            let g = gate.next();
+            if g > 0 {
+                blocks_at.push(step);
+                gate.learn(g, 1, Some(0.115));
+            } else {
+                gate.learn(0, 0, Some(0.0175));
+            }
+        }
+        assert_eq!(blocks_at, [2, 3, 51, 147, 339, 531]);
+        // A probe that pays turns the helper on again, and the next rest starts from the short wait.
+        while gate.next() == 0 {
+            gate.learn(0, 0, Some(0.0175));
+        }
+        gate.learn(15, 14, Some(0.115));
+        assert!(!gate.is_resting());
+        while !gate.is_resting() {
+            gate.learn(15, 0, Some(0.115));
+        }
+        assert_eq!((1..).find(|_| gate.next() > 0), Some(48));
     }
 }
