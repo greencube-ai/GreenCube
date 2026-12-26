@@ -877,6 +877,15 @@ pub fn speculative_companion_asset(
             sha256: Some("641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"),
             requires_discrete_gpu: true,
         },
+        // One helper for both files. Compact on a T4: 10.9 GB on the card without it, 13.1 GB with it;
+        // the Auto-Fit Ladder leaves it out where the card has no room.
+        "muse-glimmer-1.5-30b-compact" | "muse-glimmer-1.5-30b" => SpeculativeCompanionAsset {
+            filename: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            size_bytes: 1_883_987_232,
+            sha256: Some("06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),
+            requires_discrete_gpu: true,
+        },
         _ => return None,
     };
     if asset.requires_discrete_gpu && !has_discrete_gpu {
@@ -2703,6 +2712,8 @@ mod tests {
             ("qwen3.5-9b", "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
             ("ornith1.5-9b", "Ornith-1.5-9B-DFlash-IQ4_NL.gguf", 740_991_232u64),
             ("qwen4-35b-a3b", "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
+            ("muse-glimmer-1.5-30b-compact", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
+            ("muse-glimmer-1.5-30b", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
             ("gemma4-26b-moe", "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
         ] {
             let asset = speculative_companion_asset(id, true)
