@@ -504,6 +504,10 @@ fn without_made_up_name(body: &str, asked: &Asked) -> String {
     let a_blank = written.len() <= 3 && normalize(name).split_whitespace().any(|word| ["name", "nombre", "nom", "nome", "naam", "navn", "namn", "имя"].contains(&word));
     let goodbye = above.iter().rev().find(|line| !line.trim().is_empty()).map(|line| line.trim());
     let under_a_goodbye = goodbye.is_some_and(|line| line.ends_with([',', '，', '،']) && line.split_whitespace().count() <= 5);
+    // The app signs nobody's email, also where a goodbye has no comma: "Viele Grüße\nGreenCube".
+    if normalize(name).trim() == "greencube" && !normalize(asked.said).contains("greencube") && goodbye.is_some_and(has_few_words) {
+        return above.join("\n").trim_end().to_string();
+    }
     // Without accents: people leave them out of their own name, and the engine puts them back.
     let own_words = |text: &str| -> Vec<String> {
         // Whole and in its parts: a name with a mark inside is also typed in one piece.
@@ -976,6 +980,15 @@ mod tests {
         assert!(ready("Topic: Tent\n\nHi Mia,\n\nIt is dry.\n\nCheers,\nKim", &said_before).ends_with("Kim"), "said earlier in the chat");
         assert!(signed("Olga", "and one to mia@example.com", None), "known to the engine");
         assert!(signed("The assistant cook", "to mia@example.com, i am the assistant cook", None), "their job");
+    }
+
+    #[test]
+    fn the_app_signs_no_email() {
+        let email = "Betreff: Samstag\n\nHallo Eva,\nkommst du am Samstag?\nViele Grüße";
+        let signed = format!("{email}\nGreenCube");
+        assert_eq!(new(&signed), email);
+        let about_it = Asked { message: "tell eva@example.org i use GreenCube, sign it GreenCube", said: "tell eva@example.org i use GreenCube, sign it GreenCube", given: "", before: None, own_name: None };
+        assert_eq!(ready(&signed, &about_it), signed, "asked for");
     }
 
     #[test]
