@@ -1,0 +1,45 @@
+name: My speed numbers
+description: How fast does a model run on your PC? Your numbers help everybody with the same card.
+title: "Speed: "
+labels: [speed]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card (or processor, if you have none)
+      placeholder: RTX 4060 8 GB
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Memory
+      placeholder: 32 GB
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and size of the file
+      placeholder: Gemma 4 12B, Q4_K_M
+    validations:
+      required: true
+  - type: input
+    id: speed
+    attributes:
+      label: Tokens per second
+      placeholder: "41"
+    validations:
+      required: true
+  - type: dropdown
+    id: app
+    attributes:
+      label: Measured with
+      options: [GreenCube, llama.cpp, Ollama, LM Studio, Another app]
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Version, settings, how long the text was.

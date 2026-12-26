@@ -1,0 +1,33 @@
+name: Something is broken
+description: Tell us what went wrong. Two lines are enough.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, and what did you see? A screenshot helps. Please leave out private chats and files.
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your computer
+      options: [Windows 11, Windows 10, Linux]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GreenCube version
+      description: You find it in Settings. Not sure? Leave it empty.
+  - type: input
+    id: hardware
+    attributes:
+      label: Memory and graphics card
+      placeholder: 16 GB, RTX 4060
+  - type: input
+    id: model
+    attributes:
+      label: Which model were you using?
+      placeholder: Gemma 4 E4B

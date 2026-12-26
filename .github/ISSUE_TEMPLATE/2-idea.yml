@@ -1,0 +1,11 @@
+name: I have an idea
+description: Something GreenCube should do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: Tell us what you want to get done. How it should look is up to you.
+    validations:
+      required: true

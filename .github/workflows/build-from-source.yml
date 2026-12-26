@@ -1,0 +1,48 @@
+# The two commands README.md gives people, run on clean machines: build.ps1 and build.sh.
+# Runs by hand, or when one of them changes.
+
+name: build-from-source
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    paths:
+      - build.ps1
+      - build.sh
+      - .github/workflows/build-from-source.yml
+
+concurrency:
+  group: build-from-source-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools a Windows PC gets from "build.ps1 -InstallTools"
+        run: choco install ninja -y --no-progress
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          install_runtime: true
+          cache: true
+      - name: One command
+        shell: cmd
+        run: powershell -ExecutionPolicy Bypass -File build.ps1
+
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: One command
+        run: ./build.sh --install-tools

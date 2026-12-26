@@ -1,24 +1,30 @@
-# GreenCube
+<p align="center"><img src=".github/greencube.png" alt="Run AI on your PC. Private, works offline, no limits, no account." width="860"></p>
 
-Run AI models on your PC, **free for personal use with no account needed**. GreenCube is a Windows desktop app for local LLMs that adapts to your computer: it measures your hardware, suggests a model that fits and sets it up to run the best way it can. Pick another of the 24 built-in models, bring any GGUF file, or connect your coding agent through a local OpenAI-style server. Everything runs on your computer.
+# GreenCube: run AI on your PC
 
-The engine underneath is [llama.cpp](https://github.com/ggml-org/llama.cpp).
+**Own your AI. Don't rent it.** Ask it anything, study, write emails, organise your PC. Your chats stay on your computer.
 
-**[Download Free (Windows)](https://greencube.app/download)** · **[GitHub Releases](https://github.com/greencube-ai/greencube/releases/latest)** · **[Local AI Index](https://greencube.app/local-ai-index)** (free speed data from real PCs) · **[What runs on my PC?](https://greencube.app/what-you-get)**
+### [Download for Windows](https://greencube.app/download) · [Download for Linux](https://greencube.app/download)
 
-## What it does
+Install it and start asking. GreenCube looks at your PC, picks a model that fits and sets it up. You don't need an account, and it works without internet. A Mac version is on its way.
 
-- **Fits your PC.** Reads your RAM, processor and graphics card, then picks the model, the context window and the engine settings. The context window is sized to the memory that is actually free once the model has loaded.
-- **Measures before it decides.** Checks whether your graphics card or your processor runs the model faster and keeps the faster one. Loads the fastest CPU build your processor supports (AVX2, AVX-VNNI or AVX-512).
-- **24 models, or your own.** Gemma 4, Qwen, gpt-oss, Inkling 2 Mini and more in one list, with the ones your PC can run on top. Or open any `.gguf` file, including the ones Ollama, LM Studio and Jan already downloaded. It asks before it replaces a model you picked.
-- **An engine for your graphics card.** CUDA on NVIDIA cards where it helps (downloaded once), Vulkan on the others, and the processor always.
-- **Big MoE models on smaller cards.** When a mixture-of-experts model does not fit on the card, its experts stay in RAM and the rest runs on the GPU.
-- **Your coding agent on your own model.** The Code tab sets up OpenCode or Pi in a terminal in one click.
-- **Chat with your files and your voice.** Ask about PDFs and documents, speak or drop in audio, and make flashcards, quizzes, Word documents and PowerPoints.
+## What you can do with it
 
-## Connect any app to your local model
+- **Chat** about anything, by typing or talking.
+- **Study** from your own PDFs, with flashcards and quizzes.
+- **Make** presentations, Word documents and pictures.
+- **Sort out** your email and your folders. You see the plan before anything moves.
+- **Code** with your own model in OpenCode or Pi, in one click.
 
-Open the Code tab and choose **Bring your own**. Point any app that speaks the OpenAI API at:
+## Which model runs on my PC?
+
+GreenCube picks one for you. You can choose another from more than 20 in the app, or open any `.gguf` file, also the ones Ollama, LM Studio and Jan already downloaded.
+
+Want to compare first? The [Local AI Index](https://greencube.app/local-ai-index) shows how smart each model is and how fast it runs on real PCs.
+
+## Connect another app
+
+Open the **Code** tab, choose **Bring your own**, and copy these three lines into any app that works with the OpenAI API:
 
 ```
 Base URL:  http://127.0.0.1:8484/v1
@@ -26,62 +32,69 @@ Model:     greencube
 API key:   greencube
 ```
 
-Only apps on your computer can reach it, and requests from web pages are refused. If port 8484 is busy, GreenCube takes the next free one and shows it on screen.
+Only apps on your own computer can use it. If another program already uses 8484, GreenCube shows you the number to use instead.
 
-## Free speed data: the Local AI Index
+## Help us make it better
 
-We test models on real PCs and graphics cards and publish the results for free: tokens per second, memory use, and which models fit. Browse it at [greencube.app/local-ai-index](https://greencube.app/local-ai-index).
+| | |
+|---|---|
+| Something is broken | [Tell us](https://github.com/greencube-ai/greencube/issues/new?template=1-bug.yml) |
+| I have an idea | [Write it down](https://github.com/greencube-ai/greencube/issues/new?template=2-idea.yml) |
+| I know how fast a model runs on my PC | [Send the numbers](https://github.com/greencube-ai/greencube/issues/new?template=3-speed.yml) |
+| I want to change the code | [Start here](CONTRIBUTING.md) |
 
-## Get GreenCube (Free for personal use)
+## Build it yourself
 
-- **Windows (`.exe`), free with no account needed:** download the official signed installer from **[greencube.app/download](https://greencube.app/download)** or **[GitHub Releases](https://github.com/greencube-ai/greencube/releases/latest)**. Includes automatic updates, ready-made CPU, Vulkan and CUDA engines, and fast model downloads.
-- **Linux:** the app builds on Ubuntu in our CI (steps below). Official Linux packages are coming soon.
-- **macOS:** coming soon. Mark your interest on [greencube.app/download](https://greencube.app/download).
-- **Build it yourself, free for personal use**, from this repository (steps below).
-- **Support our work:** GreenCube is free for personal use. If it helps you, you can **[buy us a coffee](https://greencube.app/support)**. Using GreenCube for a company or team? Email `support@greencube.app`.
+One command. It checks what your computer needs, tells you what is missing, and makes the installer.
+
+**Windows**
+
+```powershell
+git clone https://github.com/greencube-ai/greencube
+cd greencube
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+**Linux** (Ubuntu 22.04 or 24.04)
+
+```bash
+git clone https://github.com/greencube-ai/greencube
+cd greencube
+./build.sh
+```
+
+Something missing? `build.ps1 -InstallTools` or `./build.sh --install-tools` installs it for you.
+Working on the code? `-Dev` or `--dev` opens the app and shows your changes as you save.
+No graphics card? `-Cpu` or `--cpu` skips the Vulkan SDK.
+
+<details>
+<summary>What it needs, if you prefer to install it by hand</summary>
+
+- Node.js 20 or newer, and Rust
+- CMake, Ninja and a C++ compiler (Visual Studio Build Tools on Windows, Clang on Linux)
+- The Vulkan SDK, for the graphics card
+- On Linux also the development files of WebKitGTK 4.1, GTK 3, librsvg, libxdo, Ayatana AppIndicator and OpenSSL, and patchelf
+
+</details>
+
+<details>
+<summary>How it gets the speed out of your PC</summary>
+
+- **It measures first.** It checks whether your graphics card or your processor runs the model faster, and uses that one.
+- **The right engine for your card.** CUDA on NVIDIA cards where it helps, Vulkan on the others, and the fastest version your processor can run.
+- **The context window fits your memory.** It is sized to what is really free once the model has loaded.
+- **Big models on smaller cards.** Mixture-of-experts models that don't fit keep their experts in RAM, and the card does the rest.
+
+The engine underneath is [llama.cpp](https://github.com/ggml-org/llama.cpp).
+
+</details>
 
 ## Why the code is public
 
-When an app says your chats and files stay on your computer, you should be able to check. Read every line, audit every network call, and build it yourself. The [license](LICENSE.md) is source-available: free for personal use (both official installers and building from source); sharing modified builds or unlicensed commercial use is not allowed.
+We say your chats stay on your computer. Here you can check it. The app counts one anonymous tick a week, so we know how many people use it: no name, no ID, no chats. You can switch it off in Settings > Help, and [the code is here](src-tauri/src/weekly_ping.rs).
 
-## Build from source (personal use)
+## License
 
-### Prerequisites
-- Node.js 20+ and npm
-- Rust 1.77.2+ (`rustup`)
-- CMake, Ninja, and a C++ compiler (MSVC Build Tools on Windows, GCC/Clang on Linux)
-- Optional GPU support: Vulkan SDK (`glslc` and `libvulkan-dev` on Linux) or CUDA 12 Toolkit
+The code is source-available: read it, build it and use it for yourself. You can't share your own builds. For a company or a team, write to support@greencube.app. The full text is in [LICENSE.md](LICENSE.md), and the licenses of the parts we use are in [licenses/NOTICE.txt](licenses/NOTICE.txt).
 
-### Windows
-```powershell
-npm ci
-# CPU dev build
-npm run tauri dev
-# Release build with Vulkan
-npm run tauri build -- --features vulkan
-```
-
-### Linux (Ubuntu 22.04 / 24.04)
-```bash
-# Add the LunarG Vulkan SDK repo for glslc and spirv-headers, then install deps:
-sudo apt-get update && sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
-  libxdo-dev patchelf vulkan-sdk spirv-headers cmake ninja-build pkg-config \
-  libssl-dev libclang-dev clang build-essential
-
-npm ci
-npx tauri build --features vulkan --bundles appimage,deb
-```
-
-## Contributing
-
-Bug reports, speed numbers from your own hardware, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Questions and ideas go in [Issues](https://github.com/greencube-ai/greencube/issues).
-
-## License and notices
-
-- GreenCube app code: [GreenCube Source-Available License](LICENSE.md), Copyright © 2026 Edunexis SL.
-- Third-party open-source software and model licenses (`llama.cpp`, Tauri, Symphonia, and open-weight models): see `licenses/NOTICE.txt`.
-
-## Contributors
-
-Built by the GreenCube team with early contributions from [@Energyboy-OwO](https://github.com/Energyboy-OwO) on the automodel and hardware benchmark foundation.
+Thanks to [@Energyboy-OwO](https://github.com/Energyboy-OwO) for early work on choosing models and measuring PCs.
