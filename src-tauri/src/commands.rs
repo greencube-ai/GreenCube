@@ -56250,7 +56250,8 @@ pub fn send_message_streaming(
                             let theirs = crate::email_ready::theirs_in_the_chat(answers, &asked, &new_email_goes_to, why.is_some());
                             if let Some(theirs) = theirs {
                                 log::info!("[mail] the chat has the email for them already");
-                                plain = crate::email_ready::ready(&plain_email_text(&theirs), &asked);
+                                // It stands in what the engine was given: a name Qwen made up there ("Carlos") is no name it knew.
+                                plain = crate::email_ready::ready(&plain_email_text(&theirs), &crate::email_ready::Asked { given: "", ..asked });
                             } else if let Some((why, note)) = why {
                                 log::info!("[mail] {why}: asked once more");
                                 let stopped = || !generation_is_current() || stop_flag.load(Ordering::Relaxed);

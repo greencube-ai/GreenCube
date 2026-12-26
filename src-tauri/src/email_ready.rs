@@ -979,6 +979,15 @@ mod tests {
     }
 
     #[test]
+    fn a_name_made_up_in_the_chat_signs_nothing() {
+        let email = "Subject: Rent\n\nHi Lola,\n\nThe rent is paid.\n\nBest,\nCarlos";
+        let given = format!("user: one to lola@example.org, the rent is paid\nassistant: {email}");
+        let asked = Asked { message: "only hers", said: "one to lola@example.org, the rent is paid\nonly hers", given: &given, before: None, own_name: None };
+        assert_eq!(ready(email, &Asked { given: "", ..asked }), "Subject: Rent\n\nHi Lola,\n\nThe rent is paid.\n\nBest,");
+        assert!(ready(email, &Asked { given: "", own_name: Some("Carlos Roe"), ..asked }).ends_with("Carlos"), "their own");
+    }
+
+    #[test]
     fn an_email_of_the_chat_is_known_again() {
         let chat = "Topic: Tent\n\nIs the tent dry yet?\n\nuser: and thank kim@example.com for the soup";
         let repeats = |email: &str, message: &str, before| repeats_the_last(email, &Asked { message, said: message, given: chat, before, own_name: None });
