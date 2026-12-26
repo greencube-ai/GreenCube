@@ -104,7 +104,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "app"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-sys-2"
-version = "0.1.162"
+version = "0.1.162-b13604"
 dependencies = [
  "cc",
  "cmake",

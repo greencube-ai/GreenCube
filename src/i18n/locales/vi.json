@@ -975,6 +975,7 @@
   "Remove project": "Gỡ dự án",
   "\"{name}\" will be removed from this list. The folder and its files stay on this computer.": "“{name}” sẽ bị gỡ khỏi danh sách này. Thư mục và các tệp trong đó vẫn ở trên máy này.",
   "Remove": "Gỡ",
+  "Removing…": "Đang gỡ…",
   "Connected": "Đã kết nối",
   "Forget": "Quên",
   "Connect": "Kết nối",
@@ -1539,6 +1540,9 @@
   "Send email from your Gmail and save documents and slides to your Google Drive. You see each email before it goes.": "Gửi email từ Gmail và lưu tài liệu, trang trình bày vào Google Drive. Bạn xem từng email trước khi gửi đi.",
   "Finish signing in in your browser. This updates by itself.": "Hoàn tất đăng nhập trong trình duyệt. Mục này sẽ tự cập nhật.",
   "Email ready to send": "Email đã sẵn sàng để gửi",
+  "Fill in the words in [brackets] before you send it.": "Điền các chỗ trong [ngoặc] trước khi gửi.",
+  "This looks like more than one email. Ask for one at a time to send them from here.": "Có vẻ ở đây có nhiều hơn một email. Hãy yêu cầu từng email một để gửi từ đây.",
+  "This is the same text as your email to {to}.": "Nội dung này giống với email của bạn gửi đến {to}.",
   "Writing your email": "Đang viết email của bạn",
   "GreenCube will ask Google for permission to send the emails you approve.": "GreenCube sẽ xin Google quyền gửi những email bạn chấp thuận.",
   "GreenCube does not read your Gmail: it only sends what you approve.": "GreenCube không đọc Gmail của bạn: chỉ gửi những gì bạn chấp thuận.",
@@ -1709,5 +1713,10 @@
   "**Faster on NVIDIA cards.** Where it helps, GreenCube downloads NVIDIA's own engine once, in the background, and uses it from the next start.": "**Nhanh hơn trên card NVIDIA.** Khi có ích, GreenCube tải bộ máy riêng của NVIDIA một lần duy nhất ở chế độ nền và dùng nó từ lần mở tiếp theo.",
   "**24 models to choose from.** One catalog, most popular first, that shows which ones run on your PC.": "**24 mô hình để chọn.** Một danh mục duy nhất, phổ biến nhất xếp trước, cho biết mô hình nào chạy được trên PC của bạn.",
   "**Your model stays yours.** GreenCube asks before it replaces the model you use.": "**Mô hình của bạn vẫn là của bạn.** GreenCube hỏi trước khi thay mô hình bạn đang dùng.",
-  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**Mở được trên nhiều PC hơn.** Mọi thứ Windows cần để mở GreenCube giờ đã có sẵn trong ứng dụng."
+  "**Starts on more PCs.** Everything Windows needs to open GreenCube now comes with the app.": "**Mở được trên nhiều PC hơn.** Mọi thứ Windows cần để mở GreenCube giờ đã có sẵn trong ứng dụng.",
+  "Tables in the chat, and an email card for every email": "Bảng ngay trong trò chuyện, và một thẻ cho mỗi email",
+  "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Bảng ngay trong trò chuyện.** Yêu cầu một bảng và bảng hiện ngay trong câu trả lời, kể cả sau khi bạn sửa.",
+  "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Hết email này đến email khác.** Khi đã kết nối Gmail, mỗi email bạn yêu cầu có thẻ riêng với nút Gửi.",
+  "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Nhớ những gì bạn dán.** Dán một văn bản dài rồi hỏi lại về nó sau đó trong trò chuyện.",
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Bảng và sửa mã nhanh hơn.** Một số mô hình viết chúng nhanh hơn trên card đồ họa của bạn. Với card NVIDIA, GreenCube tải bộ máy mới một lần, chạy nền."
 }

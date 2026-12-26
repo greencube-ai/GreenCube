@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import { renderToStaticMarkup } from "react-dom/server";
+import { InlineMarkdown, Markdown, withoutLineBreakTags } from "../src/components/Markdown";
+
+const drawn = (content: string) => renderToStaticMarkup(<Markdown content={content} />);
+
+const table = drawn("| Tent | Notes |\n| --- | --- |\n| Dome | **Light.**<br>Two poles<BR/>one bag<br />easy |");
+assert.match(table, /<td><strong>Light\.<\/strong><br\/>\s*Two poles<br\/>\s*one bag<br\/>\s*easy<\/td>/);
+assert.ok(!table.includes("&lt;br"), table);
+assert.match(drawn("Dry it first.<br>Then fold it."), /first\.<br\/>\s*Then/);
+assert.match(renderToStaticMarkup(<InlineMarkdown content="Pole<br>Peg" />), /Pole<br\/>\s*Peg/);
+
+// A formula has no children, and says so by having no such field: given an empty one, the whole chat went down.
+for (const formula of ["$$\\frac{a}{b}$$", "$$\nx^2 + 1\n$$", "The area is \\(\\pi r^2\\).", "\\[E = mc^2\\]", "Half of $-8$ is $x_1$.", "| a | b |\n| --- | --- |\n| $$x^2$$<br>two | 3 |"]) {
+  assert.ok(drawn(formula).includes('class="katex'), formula);
+  assert.ok(renderToStaticMarkup(<InlineMarkdown content={formula} />).includes('class="katex'), formula);
+}
+// Everything else an answer holds.
+for (const other of ["# Title\n\n---\n\n> said\n\n- [x] done\n- [ ] not yet", "![a](https://example.com/a.png) [b][1] a[^1]\n\n[1]: https://example.com\n[^1]: note", "<div>block</div>\n\n~~old~~  \nnew", ""]) {
+  drawn(other);
+}
+
+// Code keeps its tags, and no other tag becomes one.
+assert.ok(drawn("Write `<br>` for a line break.").includes("<code>&lt;br&gt;</code>"));
+assert.ok(drawn("```html\n<p>a<br>b</p>\n```").includes("&lt;br&gt;"));
+for (const other of ["a <b>bold</b> b", "a <script>alert(1)</script> b", 'a <br onclick="x()"> b', "a <img src=x onerror=y> b"]) {
+  const html = drawn(other);
+  assert.ok(!/<(b|script|br|img)\b/.test(html) && html.includes("&lt;"), html);
+}
+
+assert.equal(withoutLineBreakTags("| a <br> b<br/>c | `<br>` |"), "| a b c | `<br>` |");
+console.log("line breaks: ok");

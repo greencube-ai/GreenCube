@@ -154,6 +154,13 @@ pub mod files_agent;
 pub mod mail_actions;
 pub mod subscriptions;
 pub mod agent_intent;
+pub mod card_reply;
+mod table_card;
+mod chat_table;
+mod card_reply_weights;
+pub mod new_email;
+mod email_ready;
+mod new_email_weights;
 pub mod agent_intent_weights;
 pub mod graph;
 pub mod flow;
@@ -752,6 +759,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_tray_words,
+            email_ready::more_than_one_email,
             commands::take_low_memory_warning,
             commands::log_ui_crash,
             commands::get_model_info,
@@ -836,6 +844,7 @@ pub fn run() {
             commands::webpage_needs_confirmation,
             commands::deck_needs_choice,
             commands::tidy_request,
+            card_reply::card_reply,
             commands::mail_request,
             commands::mail_google_available,
             commands::mail_action_plan,

@@ -34,7 +34,7 @@ import OnlineModeToggle from "./OnlineModeToggle";
 // (the little rotating cube), and `ModelInfo` is a different type in ../types.
 import type { ModelStatus as CatalogModel } from "../types";
 import { ConnectAppsBanner } from "./ConnectApps";
-import { Markdown, InlineMarkdown } from "./Markdown";
+import { Markdown, InlineMarkdown, withoutLineBreakTags } from "./Markdown";
 import { RELEASE_FEATURES } from "../releaseScope";
 import TurtleWorking, { type TurtleScene } from "./TurtleWorking";
 import AppPasswordSteps from "./AppPasswordSteps";
@@ -67,6 +67,7 @@ import BetterEngineCard from "./home/BetterEngineCard";
 import MonthRecap from "./home/MonthRecap";
 import { speak, stopSpeaking } from "../lib/voice";
 import { FIRST_TRY_READY_EVENT, TRY_PROMPT_EVENT, firstMessageSent, madeOnPcShown, markFirstMessageSent, markMadeOnPcShown, pickedPrompt } from "../lib/firstTry";
+import { sameTextAsTo } from "../lib/sameEmail";
 
 const HOME_PLACEHOLDER = msg("How can I help you today?");
 
@@ -5383,8 +5384,8 @@ function AssistantBubble({
       {stripped.hadFooter && <VerifyFooter text={stripped.footerText} />}
       {stripped.body && (
         <span className="inline-flex items-center gap-1.5">
-          <CopyReplyButton text={stripped.body} />
-          <ReadAloudButton text={stripped.body} />
+          <CopyReplyButton text={withoutLineBreakTags(stripped.body)} />
+          <ReadAloudButton text={withoutLineBreakTags(stripped.body)} />
         </span>
       )}
     </div>
@@ -5492,6 +5493,13 @@ function replyTextFrom(content: string): string {
   return withoutReplyFraming(text);
 }
 
+/// "Subject: Running late", in the languages of the app.
+const SUBJECT_LINE = /^\s*\**(subject|asunto|assumpte|objet|sujet|oggetto|betreff|assunto|onderwerp|temat|konu|тема|件名|제목|主题|主旨|主題|الموضوع|विषय|subjek|perihal|เรื่อง|หัวข้อ|tiêu đề|chủ đề)\**\s*[:：]\s*\**([^\n]*?)\**\s*$/im;
+
+/// The same by its shape, for an answer asked for with a subject: a word or two, a colon and a short text, alone above
+/// the email. A list of words never has every language (`new_email::opens_with_a_subject` reads it the same way).
+const SUBJECT_SHAPE = /^\s*\**[\p{L}\p{M}]{1,16}(?: [\p{L}\p{M}]{1,16})?\**\s*[:：]\s*\**([^\n]{1,150}?)\**\s*\n\s*\n([\s\S]*\S)/u;
+
 /// The engine's words to the person around the email, not the email: "Here is a reply to
 /// Marcos:" went out as the first line of the real reply (test mailbox, 16 Nov). An opening
 /// line that speaks about the reply and ends with a colon, and a closing line offering changes,
@@ -5500,10 +5508,9 @@ function withoutReplyFraming(text: string): string {
   let parts = text.split(/\n\s*\n/);
   // A "Subject:" line in the first paragraphs: everything up to it is the engine talking to
   // the person, and the line itself is shown by the card (Cube 2B, Qwen, test mailbox, 17 Nov).
-  const subjectLine = /^\s*\**(subject|asunto|assumpte|objet|oggetto|betreff|assunto)\**\s*:[^\n]*$/im;
-  const at = parts.slice(0, 3).findIndex((p) => subjectLine.test(p));
+  const at = parts.slice(0, 3).findIndex((p) => SUBJECT_LINE.test(p));
   if (at >= 0) {
-    const rest = parts[at].replace(subjectLine, "").replace(/^\s*\n/, "");
+    const rest = parts[at].replace(SUBJECT_LINE, "").replace(/^\s*\n/, "");
     parts = (rest.trim() ? [rest] : []).concat(parts.slice(at + 1));
   }
   // "Hola Héctor, aquí tienes una versión más corta y amable, sin mencionar el gato:" went into the
@@ -5577,12 +5584,18 @@ function withoutRecipientSignature(text: string, to: string): string {
   return text;
 }
 
+/// A "To: ana@example.com" line the engine began the email with: the card shows who it goes to.
+function withoutToLine(text: string, to: string): string {
+  const [first, ...rest] = text.trimStart().split("\n");
+  const label = first.toLowerCase().replace(to.toLowerCase(), "").replace(/[<>*]/g, "").trim();
+  return first.toLowerCase().includes(to.toLowerCase()) && /^\p{L}{1,10}\s*:$/u.test(label) ? rest.join("\n").trimStart() : text;
+}
+
 /// The subject the engine wrote for a new email ("Subject: Running late"), which
 /// `withoutReplyFraming` keeps out of the text; "" when it wrote none.
 function draftSubjectFrom(content: string): string {
   const text = content.replace(/<greencube_artifact>[\s\S]*?<\/greencube_artifact>/gi, "");
-  const subjectLine = /^\s*\**(subject|asunto|assumpte|objet|oggetto|betreff|assunto)\**\s*:\s*\**([^\n]*?)\**\s*$/im;
-  const found = text.split(/\n\s*\n/).slice(0, 3).map((p) => p.match(subjectLine)).find(Boolean);
+  const found = text.split(/\n\s*\n/).slice(0, 3).map((p) => p.match(SUBJECT_LINE)).find(Boolean);
   return found ? found[2].trim() : "";
 }
 
@@ -5600,16 +5613,19 @@ function whichInboxLabels(text: string): string[] | null {
 
 function MailSendCard({
   draft,
+  cards,
   onSend,
   onDismiss,
 }: {
   draft: { to: string; subject: string; inReplyTo: string; body: string; stage: string; error?: string };
+  cards: SavedCard[];
   onSend: (body: string, subject: string) => void;
   onDismiss: () => void;
 }) {
   const [body, setBody] = useState(draft.body);
   // A reply's subject comes from the email answered; a new email's from the engine, or typed.
   const [subject, setSubject] = useState(draft.subject);
+  const sameAs = sameTextAsTo(body, draft.to, cards);
   const button =
     "gc-artifact-card flex items-center gap-2 rounded-xl border border-[var(--border-strong)] px-4 py-2 text-[13.5px] font-semibold text-ink transition-all duration-base ease-spring hover:-translate-y-0.5 hover:border-[var(--m-sage-deep)] disabled:opacity-50";
   if (draft.stage === "sent") {
@@ -5635,6 +5651,8 @@ function MailSendCard({
         value={body}
         onChange={(e) => setBody(e.target.value)}
       />
+      {/\[[^[\]\n]{2,40}\]/.test(`${subject}\n${body}`) && <div className="mt-1 text-[13px] font-semibold">{t("Fill in the words in [brackets] before you send it.")}</div>}
+      {sameAs && <div className="mt-1 text-[13px] font-semibold">{t("This is the same text as your email to {to}.", { to: sameAs })}</div>}
       {draft.error && <div className="mt-1 text-[13px]">{draft.error}</div>}
       <div className="mt-3 flex gap-3">
         <button type="button" className={button} disabled={draft.stage === "sending" || !body.trim() || !subject.trim()} onClick={() => onSend(body, subject.trim())}>
@@ -5651,17 +5669,29 @@ function MailSendCard({
 /// A WhatsApp message to check before it goes: who it is for, the text (editable), and Send. With a
 /// number, Send opens that chat and sends it; without one, it opens WhatsApp with the text to pick
 /// the chat there.
-/** The answer above a Send card, or a later answer repeating its text: one line pointing at the card.
+/** An answer without its copy of the email on a card, however the lines are broken, and without that copy's subject line. */
+function withoutCopyOf(email: string, answer: string): string {
+  const words = email.trim().split(/\s+/).map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return answer
+    .replace(new RegExp(words.join("\\s+"), "iu"), "")
+    .split("\n")
+    .filter((line) => !SUBJECT_LINE.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** The answer above a Send card, or a later answer repeating its whole text: one line pointing at the card. An answer that
+ *  only starts like it is shown: "on the card above" stood over a card that still had the old date.
  *  The email showed twice, in the answer and on the card; a rewrite printed it again (Hector, 24 Nov).
- *  The line is in the language the person asked in. */
+ *  The line is in the language the person writes in, read from their last messages: "ana@example.com" alone has none. */
 function withoutCardText(content: string, cards: SavedCard[], index: number, asked: string): string {
   const flat = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
   const below = cards.find((c) => c.kind === "mail" && c.position === index + 1);
-  const above = below ? undefined : [...cards].reverse().find((c) => c.kind === "mail" && c.position <= index && c.body.trim().length >= 12 && flat(content).includes(flat(c.body).slice(0, 30)));
+  const above = below ? undefined : [...cards].reverse().find((c) => c.kind === "mail" && c.position <= index && c.body.trim().length >= 12 && flat(content).includes(flat(c.body)));
   if (!below && !above) return content;
-  const said = `${asked} ${content}`;
-  const catalan = /\b(els|amb|perquè|teu|teva|aquí tens|respon|digues|escriu|dissabte|diumenge|dimecres|dijous|divendres|fes-ho|més|l'|d'|m'|t'|a l')/i.test(said);
-  const spanish = !catalan && /[áéíóúñ¿¡]|\b(el|la|que|para|tu|hola|dile|contesta|responde|escribe|hazlo|más)\b/i.test(said);
+  const catalan = /(?<!\p{L})((els|amb|perquè|teu|teva|aquí tens|respon|digues|escriu|dissabte|diumenge|dimecres|dijous|divendres|fes-ho|més)(?!\p{L})|[ldmt]'\p{L})/iu.test(asked);
+  const spanish = !catalan && /[áéíóúñ¿¡]|\b(el|la|que|para|tu|hola|dile|contesta|responde|escribe|hazlo|más)\b/i.test(asked);
   const again = below && cards.some((c) => c.kind === "mail" && c.status === "replaced" && c.position <= index);
   if (again) {
     return catalan
@@ -5677,11 +5707,15 @@ function withoutCardText(content: string, cards: SavedCard[], index: number, ask
         ? "El correo está en la tarjeta de abajo: revísalo y pulsa **Enviar**."
         : "The email is on the card below: check it and press **Send**.";
   }
+  // "Yes, I can send emails" with the card's text printed under it: the answer stays, the copy goes.
+  const besides = above && content.trim().search(SUBJECT_LINE) !== 0 ? withoutCopyOf(above.body, content) : "";
+  if ((besides.match(/\p{L}+/gu) ?? []).length >= 4) return besides;
+  // The card said again and nothing else: a change the engine did not make. "Check it and press Send" stood over the old text.
   return catalan
-    ? "He canviat la targeta de dalt: revisa-la i prem **Envia**."
+    ? "El correu de la targeta de dalt continua igual. Per canviar-lo, digues-m'ho amb altres paraules o escriu a la targeta."
     : spanish
-      ? "He cambiado la tarjeta de arriba: revísala y pulsa **Enviar**."
-      : "I've updated the card above: check it and press **Send**.";
+      ? "El correo de la tarjeta de arriba sigue igual. Para cambiarlo, dímelo con otras palabras o escribe en la tarjeta."
+      : "The email on the card above is still the same. To change it, tell me in other words or write on the card.";
 }
 
 /** A Send card kept in its chat (see `save_chat_card`): an email or a WhatsApp, as it was last. */
@@ -8122,6 +8156,8 @@ export default function MainArea({
     forward?: string;
     /** Messages on screen when a rewrite was asked: the card waits for the reply after them. */
     since?: number;
+    /** What the card said before that rewrite. */
+    was?: string;
     stage: "waiting" | "ready" | "sending" | "sent" | "dismissed" | "error";
     error?: string;
     /** Its kept copy in the chat (see `save_chat_card`). */
@@ -10166,10 +10202,12 @@ export default function MainArea({
 
     // Let the pending bubble actually paint before the classifier saturates
     // the CPU — otherwise the webview renderer is starved and the feedback
-    // shows up seconds late.
-    await new Promise<void>((resolve) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-    );
+    // shows up seconds late. Never longer than a moment: with the engine at work on the graphics chip the screen shares,
+    // no frame comes until it is done, and it only makes way for a message it has been given.
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      setTimeout(resolve, 100);
+    });
 
     // Auto-route: the model classifies the message into chat / desktop.
     // Browser automation is disabled until it is reliable enough for launch.
@@ -10447,6 +10485,13 @@ export default function MainArea({
       if (isTextOnly && !options?.deckMode) {
         const said = draftText.trim().toLowerCase();
         const short = said.split(/\s+/).length <= 6;
+        // What it does to the email or WhatsApp card waiting on screen, heard by meaning (see card_reply.rs).
+        // Only from right under it, or one exchange later: with a deck made since, "add a slide" is about the deck.
+        const cardWaits = [mailDraft, waDraft].some((draft) => {
+          const kept = draft?.stage === "ready" && savedCards.find((c) => c.id === draft.cardId);
+          return !!kept && messages.length - kept.position <= 2;
+        });
+        const toCard = cardWaits ? await invoke<string>("card_reply", { prompt: draftText }).catch(() => "other") : "other";
         const hedged = /\b(no|not|don'?t|but|pero|però|wait|espera|menos|except|excepto|keep|deja|primero|first)\b/.test(said);
         const goAhead = short && !hedged && /^(ok(ay)?|vale|va|venga|dale|s[ií]|yes|yep|yeah|sure|go|adelante|endavant|d'acord|perfect[oe]?|confirm[oa]?|hazlo|do it|fes-?ho)\b/.test(said);
         const undo = /\b(undo|deshaz(lo)?|desfes|desfés|desfes-ho|put (them|it|everything) back|como estaba|com estava|as it was|revert)\b/.test(said);
@@ -10455,7 +10500,7 @@ export default function MainArea({
         const tidyUndoable = tidy && (tidy.stage === "done" || (tidy.stage === "ready" && (tidy.plan?.moves.length ?? 0) === 0));
         if (undo && mailAction?.stage === "ready" && mailAction.plan) {
           const es = mailAction.spanish;
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           keepInChat(es ? "No se había hecho nada todavía: quito el plan y todo sigue como estaba." : t("Nothing had been done yet: I've dropped the plan, and everything is as it was."));
           setMailAction({ ...mailAction, stage: "dismissed" });
           return;
@@ -10464,13 +10509,13 @@ export default function MainArea({
         // m38, 24 Nov: the engine asked "what do you want me to undo?").
         if (undo && tidy?.stage === "ready") {
           const es = tidy.spanish;
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           keepInChat(es ? "No se había movido nada todavía: quito el plan y la carpeta sigue como estaba." : t("Nothing had been moved yet: I've dropped the plan, and the folder is as it was."));
           setTidy({ ...tidy, stage: "dismissed" });
           return;
         }
         if (undo && tidyUndoable) {
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           void undoTidy();
           return;
         }
@@ -10478,7 +10523,7 @@ export default function MainArea({
         if (leavesOut && tidy?.stage === "ready" && tidy.plan) {
           const { folder, spanish } = tidy;
           tidyPromptRef.current = `${tidyPromptRef.current} ${draftText}`.trim();
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           const before = tidy.plan.moves.length;
           invoke<NonNullable<typeof tidy>["plan"]>("tidy_plan", { folder, prompt: tidyPromptRef.current })
             .then((plan) => {
@@ -10494,7 +10539,7 @@ export default function MainArea({
           return;
         }
         if (goAhead && tidy?.stage === "ready") {
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           void applyTidy();
           return;
         }
@@ -10519,13 +10564,12 @@ export default function MainArea({
               : spanishSaid || catalanSaid
                 ? `Ese número tiene ${digits.length} cifras y parece incompleto. ¿Me lo pasas entero?`
                 : t("That number has {n} digits and looks incomplete. Can you send me the whole number?", { n: String(digits.length) });
-            setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: reply }] as typeof prev);
+            answerHere(draftText, reply);
             if (phone) setWaDraft({ ...waDraft, phone, stage: "ready" });
             return;
           }
         }
-        // "send it to me instead" changes who the card goes to (below), it is no typed send.
-        const typedSend = short && !hedged && !/(to me\b|to myself|to my (own )?(email|address)|m[aá]ndamelo|env[ií]amelo|reenv[ií]amelo|a m[ií] (mismo|misma|mejor|en vez)|envia-?me-?l)/.test(said) && /\b(send( it)?|sent|env[ií]a(lo|la|le)?|m[aá]nda(lo|la|le)?|envia-?l[ao]?|envia'l|ja pots enviar)\b/.test(said);
+        const typedSend = toCard === "send";
         if (typedSend && (mailDraft?.stage === "ready" || waDraft?.stage === "ready")) {
           const spanishAsk = /[áéíóúñ]|\b(env[ií]a|m[aá]nda|vale|venga|dale|ya)\b/.test(said);
           const catalanAsk = /\b(envia-?l|envia'l|ja pots|va,?)\b/.test(said);
@@ -10534,23 +10578,23 @@ export default function MainArea({
             : spanishAsk
               ? "Pulsa **Enviar** en la tarjeta de arriba: solo envío cuando haces clic, nunca cuando me lo escribes."
               : t("Press **Send** on the card above: I only send when you click it, never from a typed message.");
-          setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: reply }] as typeof prev);
+          answerHere(draftText, reply);
           return;
         }
         // A change to the email on the Send card ("make it more formal and in spanish pls"): the
         // rewrite becomes the card's text, still to the same person, still not sent (devil set, m32,
         // 22 Nov: the card kept the old text and the chat wrote about PowerPoint).
-        const editsTheDraft = /^(make it|more|less|shorter|longer|rewrite|change|add|say|put|in (spanish|english|catalan)|en (espa[ñn]ol|ingl[eé]s|catal[aà])|hazlo|ponlo|ponle|m[aá]s |menos|cambia|a[ñn]ade|quita|reescribe|fes-?ho|fes-lo|tradu|tradueix|escr[ií]belo|que sea)\b/.test(said);
+        const editsTheDraft = toCard === "change";
         // The same for the WhatsApp card ("ponlo más simpático"): the rewrite becomes its message.
-        if (waDraft?.stage === "ready" && editsTheDraft && said.split(/\s+/).length <= 20) {
+        if (waDraft?.stage === "ready" && editsTheDraft) {
           setWaDraft({ ...waDraft, stage: "waiting", since: messages.length });
         }
         // "actually no, not Marcos, send it to me instead": the waiting card goes to their own address.
         // A deck was edited and "the change came out broken" (fresh set e, m37, 24 Nov).
-        const toThemselves = /(send it to me\b|to me instead|to myself|to my (own )?(email|address|inbox)|a m[ií] (mismo|misma|mejor|en vez|en lugar)|m[aá]ndamelo|env[ií]amelo|reenv[ií]amelo|a mi (propio )?correo|envia-?me-?l|reenvia-?me-?l|a mi mateix|a mi mateixa)/.test(said);
-        if (mailDraft?.stage === "ready" && toThemselves && said.split(/\s+/).length <= 16) {
+        const toThemselves = toCard === "to_themselves";
+        if (mailDraft?.stage === "ready" && toThemselves) {
           const draft = mailDraft;
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           void invoke<[boolean, string | null, string]>("mail_request", { prompt: draftText })
             .then(([, own]) => {
               const spanishSaid = /[áéíóúñ]|\b(a mi|mismo|misma|correo|mejor)\b/.test(said);
@@ -10564,8 +10608,8 @@ export default function MainArea({
             .catch(() => null);
           return;
         }
-        if (mailDraft?.stage === "ready" && editsTheDraft && said.split(/\s+/).length <= 20) {
-          setMailDraft({ ...mailDraft, body: "", stage: "waiting", since: messages.length });
+        if (mailDraft?.stage === "ready" && editsTheDraft) {
+          setMailDraft({ ...mailDraft, body: "", was: mailDraft.body, stage: "waiting", since: messages.length });
         }
         // A change to the project just offered to Code ("add dark mode", "it doesnt save, fix"): it
         // goes with the project, not to the chat, which said "I am a text-based assistant" (devil set,
@@ -10577,7 +10621,7 @@ export default function MainArea({
         if (codeOffer && RELEASE_FEATURES.workbenchAgents && changesTheProject && !editsAWaitingCard && said.split(/\s+/).length <= 15) {
           const spanishAsk = /[áéíóúñ¿¡]|\b(a[ñn]ade|ponle|haz|arregla|cambia|tambi[eé]n)\b/.test(said);
           setCodeOffer(`${codeOffer}\n\n${draftText.trim()}`);
-          setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: spanishAsk ? "Eso va con el proyecto de arriba: pulsa «Ábrelo en Código» y lo hace con este cambio incluido." : t("That goes with the project above: press Open it in Code and Code builds it with this change included.") }] as typeof prev);
+          answerHere(draftText, spanishAsk ? "Eso va con el proyecto de arriba: pulsa «Ábrelo en Código» y lo hace con este cambio incluido." : t("That goes with the project above: press Open it in Code and Code builds it with this change included."));
           return;
         }
         // A change to the waiting mail card, in words: "wait keep the music one", "actually keep tech
@@ -10607,7 +10651,7 @@ export default function MainArea({
           if (folderAsk && folderAsk[1]) {
             const raw = draftText.trim().slice(-folderAsk[1].length).trim();
             const folder = raw.charAt(0).toUpperCase() + raw.slice(1);
-            setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? `Cambiado: ahora van a «${folder}». No pasa nada hasta que confirmes.` : t(`Changed: they now go to "${folder}". Nothing happens until you confirm.`) }] as typeof prev);
+            answerHere(draftText, es ? `Cambiado: ahora van a «${folder}». No pasa nada hasta que confirmes.` : t(`Changed: they now go to "${folder}". Nothing happens until you confirm.`));
             setMailAction({ ...mailAction, plan: { ...plan, action: { kind: "move", folder } } });
             return;
           }
@@ -10626,14 +10670,14 @@ export default function MainArea({
               // Nothing matched: said so, the list stays, and a typed "ok" won't run it (see mailKeepUnresolvedRef).
               mailKeepUnresolvedRef.current = true;
               const senders = Array.from(new Set(plan.items.map((item) => item.from.replace(/<.*$/, "").trim() || item.from))).join(", ");
-              setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? `No sé cuál quieres dejar fuera: ninguno coincide. En la lista están: ${senders}. Dime cuál, como sale ahí. No pasa nada hasta que confirmes en la tarjeta.` : t(`I can't tell which one to leave out: none matches. The list has: ${senders}. Tell me which, as it's written there. Nothing happens until you confirm on the card.`) }] as typeof prev);
+              answerHere(draftText, es ? `No sé cuál quieres dejar fuera: ninguno coincide. En la lista están: ${senders}. Dime cuál, como sale ahí. No pasa nada hasta que confirmes en la tarjeta.` : t(`I can't tell which one to leave out: none matches. The list has: ${senders}. Tell me which, as it's written there. Nothing happens until you confirm on the card.`));
               return;
             }
             if (targets.length > 0 && kept.length > 0) {
               mailKeepUnresolvedRef.current = false;
               const left = plan.items.filter((item) => !kept.includes(item));
               const who = Array.from(new Set(kept.map((item) => item.from.replace(/<.*$/, "").trim() || item.from))).join(", ");
-              setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? `Quitado del plan: ${who}. Quedan ${left.length}. No pasa nada hasta que confirmes.` : t(`Taken off the plan: ${who}. ${left.length} left. Nothing happens until you confirm.`) }] as typeof prev);
+              answerHere(draftText, es ? `Quitado del plan: ${who}. Quedan ${left.length}. No pasa nada hasta que confirmes.` : t(`Taken off the plan: ${who}. ${left.length} left. Nothing happens until you confirm.`));
               setMailAction({ ...mailAction, plan: { ...plan, items: left } });
               return;
             }
@@ -10651,7 +10695,7 @@ export default function MainArea({
               mailKeepUnresolvedRef.current = false;
               const off = plan.items.filter((item) => !has(item));
               const who = Array.from(new Set(off.map((item) => item.from.replace(/<.*$/, "").trim() || item.from))).join(", ");
-              setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? `Quitado del plan: ${who}. Quedan ${keptHere.length}. No pasa nada hasta que confirmes.` : t(`Taken off the plan: ${who}. ${keptHere.length} left. Nothing happens until you confirm.`) }] as typeof prev);
+              answerHere(draftText, es ? `Quitado del plan: ${who}. Quedan ${keptHere.length}. No pasa nada hasta que confirmes.` : t(`Taken off the plan: ${who}. ${keptHere.length} left. Nothing happens until you confirm.`));
               setMailAction({ ...mailAction, plan: { ...plan, items: keptHere } });
               return;
             }
@@ -10663,7 +10707,7 @@ export default function MainArea({
               const more = await invoke<MailPlan | null>("mail_action_plan", { prompt: verb }).catch(() => null);
               const fresh = (more?.items ?? []).filter((item) => !plan.items.some((have) => have.id === item.id));
               if (fresh.length > 0) {
-                setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? `Añadidos al plan: ${fresh.length}. No pasa nada hasta que confirmes.` : t(`Added to the plan: ${fresh.length}. Nothing happens until you confirm.`) }] as typeof prev);
+                answerHere(draftText, es ? `Añadidos al plan: ${fresh.length}. No pasa nada hasta que confirmes.` : t(`Added to the plan: ${fresh.length}. Nothing happens until you confirm.`));
                 setMailAction({ ...mailAction, plan: { ...plan, items: [...plan.items, ...fresh] } });
                 return;
               }
@@ -10673,10 +10717,10 @@ export default function MainArea({
         if (goAhead && mailAction?.stage === "ready" && mailAction.plan && mailAction.plan.items.length > 0) {
           if (mailKeepUnresolvedRef.current) {
             const es = mailAction.spanish;
-            setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: es ? "Antes dime cuál dejar fuera, o pulsa Confirmar en la tarjeta si la lista ya está bien." : t("First tell me which one to leave out, or press Confirm on the card if the list is right as it is.") }] as typeof prev);
+            answerHere(draftText, es ? "Antes dime cuál dejar fuera, o pulsa Confirmar en la tarjeta si la lista ya está bien." : t("First tell me which one to leave out, or press Confirm on the card if the list is right as it is."));
             return;
           }
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           void applyMailPlan(mailAction.spanish, mailAction.plan, false);
           return;
         }
@@ -10694,7 +10738,7 @@ export default function MainArea({
           return;
         }
         if (planned.error || planned.plan) {
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           // Allowed always for this sender, inbox and action: done now, with Undo on the card.
           if (planned.plan && planned.plan.items.length > 0 && mailAlwaysAllowed(planned.plan)) {
             void applyMailPlan(spanish, planned.plan, true);
@@ -10710,7 +10754,7 @@ export default function MainArea({
         const adds = await invoke<boolean>("mail_adds_inbox", { prompt: draftText }).catch(() => false);
         if (adds) {
           const spanish = /[áéíóúñ¿¡]|\b(correos?|conecta|añade|mis?|trabajo|escuela)\b/i.test(draftText);
-          setMessages((prev) => [...prev, { role: "user", content: draftText }] as typeof prev);
+          keepAsked(draftText);
           setMailConnect({ text: draftText, spanish, adding: true });
           return;
         }
@@ -10744,7 +10788,7 @@ export default function MainArea({
             notes.push(spanish ? "Ordeno por tipo (fotos, documentos, música…), todavía no por fecha." : t("I sort by kind (photos, documents, music…), not by date yet."));
           }
           if (notes.length > 0) {
-            setMessages((prev) => [...prev, { role: "user", content: draftText }, { role: "assistant", content: notes.join(" ") }] as typeof prev);
+            answerHere(draftText, notes.join(" "));
           }
           setTidy({ folder, spanish, stage: "planning" });
           invoke<NonNullable<typeof tidy>["plan"]>("tidy_plan", { folder, prompt: draftText })
@@ -10919,6 +10963,17 @@ export default function MainArea({
     if (conversationId) void invoke("save_card_note", { conversationId, content: text }).catch(() => null);
   }
 
+  /// A message the app answers itself, without the engine: it is on screen from the moment it was sent, and this keeps
+  /// it in the chat. Added to the screen again it showed twice, and every card after it sat one place off.
+  function keepAsked(asked: string) {
+    if (conversationId) void invoke("save_card_note", { conversationId, content: asked, byUser: true }).catch(() => null);
+  }
+
+  function answerHere(asked: string, answer: string) {
+    keepAsked(asked);
+    keepInChat(answer);
+  }
+
   function tidyPlanText(t: NonNullable<typeof tidy>): string {
     const es = t.spanish;
     const name = t.folder.split(/[\\/]/).filter(Boolean).pop() ?? t.folder;
@@ -10983,11 +11038,41 @@ export default function MainArea({
     if (mailDraft.since !== undefined && messages.length < mailDraft.since + 2) return;
     const last = messages[messages.length - 1];
     if (!last || last.role !== "assistant") return;
-    // A new email has no subject yet: the engine's "Subject:" line, if it wrote one.
-    const subject = mailDraft.subject || draftSubjectFrom(last.content);
-    const note = withoutRecipientSignature(withoutAppNotes(replyTextFrom(last.content)), mailDraft.to);
+    // A new email and a rewrite are asked for with a "Subject:" line. An answer without one is no email: "which neighbour
+    // do you mean?" went on the card, ready to send. It stays in the chat, and a card already there keeps its text.
+    const rewrite = mailDraft.was !== undefined;
+    const answers = !!(mailDraft.inReplyTo || mailDraft.forward);
+    const known = draftSubjectFrom(last.content);
+    const shaped = !known && (rewrite || !answers) ? last.content.match(SUBJECT_SHAPE) : null;
+    const written = known || (shaped?.[1].trim() ?? "");
+    if (!written && (rewrite || (!mailDraft.subject && !answers))) {
+      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, since: undefined, stage: "ready" } : null);
+      return;
+    }
+    // "Make it room D" changes the subject too, unless the email answers or forwards another.
+    const subject = answers ? mailDraft.subject || written : written || mailDraft.subject;
+    const note = withoutToLine(withoutRecipientSignature(withoutAppNotes(replyTextFrom(shaped ? shaped[2] : last.content)), mailDraft.to), mailDraft.to);
     const body = mailDraft.forward ? `${note.trim()}\n\n${mailDraft.forward}` : note;
-    setMailDraft({ ...mailDraft, subject, body, stage: "ready" });
+    const ready = () => setMailDraft({ ...mailDraft, subject, body, was: undefined, stage: "ready" });
+    if (answers) {
+      ready();
+      return;
+    }
+    // Two emails on one card would leave together with one press: they stay in the chat, and a card already there keeps its text.
+    let stale = false;
+    const message = rewrite ? "" : [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    void invoke<boolean>("more_than_one_email", { answer: last.content, body, to: mailDraft.to, message }).catch(() => true).then((two) => {
+      if (stale) return;
+      if (!two) {
+        ready();
+        return;
+      }
+      setMailDraft(rewrite ? { ...mailDraft, body: mailDraft.was ?? "", was: undefined, since: undefined, stage: "ready" } : null);
+      keepInChat(t("This looks like more than one email. Ask for one at a time to send them from here."));
+    });
+    return () => {
+      stale = true;
+    };
   }, [mailDraft, streaming, messages]);
 
   useEffect(() => {
@@ -11053,7 +11138,7 @@ export default function MainArea({
     if (card.kind === "mail" && mailDraft && mailDraft.cardId === card.id && mailDraft.stage !== "waiting" && mailDraft.stage !== "dismissed" && mailDraft.stage !== "sent" && !streaming) {
       return (
         <div key={`card-${card.id}`} className="animate-fade-up flex justify-start">
-          <MailSendCard draft={mailDraft} onSend={(body, subject) => void sendMailDraft(body, subject)} onDismiss={dismissMailDraft} />
+          <MailSendCard draft={mailDraft} cards={savedCards} onSend={(body, subject) => void sendMailDraft(body, subject)} onDismiss={dismissMailDraft} />
         </div>
       );
     }
@@ -11620,7 +11705,7 @@ export default function MainArea({
                       />
                     ) : (
                       <AssistantBubble
-                        content={withoutCardText(msg.content, savedCards, i, [...messages.slice(0, i)].reverse().find((m) => m.role === "user")?.content ?? "")}
+                        content={withoutCardText(msg.content, savedCards, i, messages.slice(0, i).filter((m) => m.role === "user").slice(-4).map((m) => m.content).join(" "))}
                         artifactKey={String(i)}
                         openArtifactKey={openArtifact?.key ?? null}
                         onOpenArtifact={(key, artifact) => setOpenArtifact({ key, artifact })}
@@ -11697,7 +11782,7 @@ export default function MainArea({
 
             {mailDraft && mailDraft.cardId === undefined && mailDraft.stage !== "waiting" && mailDraft.stage !== "dismissed" && !streaming && (
               <div className="animate-fade-up flex justify-start">
-                <MailSendCard draft={mailDraft} onSend={(body, subject) => void sendMailDraft(body, subject)} onDismiss={dismissMailDraft} />
+                <MailSendCard draft={mailDraft} cards={savedCards} onSend={(body, subject) => void sendMailDraft(body, subject)} onDismiss={dismissMailDraft} />
               </div>
             )}
 

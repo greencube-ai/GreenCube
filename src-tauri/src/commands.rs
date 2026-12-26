@@ -2,6 +2,7 @@ use crate::llm_text::ModelText;
 use std::cell::Cell;
 use crate::no_window::NoConsoleWindow;
 use crate::connections::*;
+use crate::table_card::{cells_between_gaps, rows_cut_to_width};
 use crate::web_search::*;
 use std::collections::{HashMap, HashSet};
 use std::net::TcpListener;
@@ -452,6 +453,36 @@ const MIN_BELIEVABLE_PREFILL_TOK_PER_SEC: f64 = 20.0;
 /// conversation is never the only thing cut to nothing (97 turns in the logs
 /// reached the engine with no history, 11-10).
 const EXCHANGE_ROOM_TOKENS: usize = 350;
+
+/// Emails that went on a Send card, as one line each, all but the newest, which a change needs whole. After six emails
+/// word for word in one chat, Gemma E2B wrote an email to every message, "can you send emails?" too.
+///
+/// For the next email (`writing` is its ask) the older ones go, with what asked for them: the fourth in one chat, a
+/// thank-you, came out as the second person's unpaid invoice. One whose person the ask names stays ("same as Tom's").
+fn emails_as_lines(history: Vec<db::StoredMessage>, cards: &[(i64, i64, String)], writing: Option<&str>) -> Vec<db::StoredMessage> {
+    let mails: Vec<serde_json::Value> =
+        cards.iter().filter_map(|(_, _, card)| serde_json::from_str(card).ok()).filter(|card: &serde_json::Value| card["kind"] == "mail").collect();
+    let on_a_card = |m: &db::StoredMessage| {
+        let holds = |card: &&serde_json::Value| card["body"].as_str().map(str::trim).is_some_and(|body| !body.is_empty() && m.content.contains(body));
+        (m.role == "assistant").then(|| mails.iter().find(holds)).flatten()
+    };
+    let newest = history.iter().rposition(|m| on_a_card(m).is_some());
+    let asks = writing.map(|ask| format!(" {} ", crate::routing::normalize(ask).replace(|c: char| !c.is_alphanumeric(), " ")));
+    let in_the_way = |i: usize| {
+        let Some(card) = history.get(i).and_then(on_a_card).filter(|_| Some(i) != newest) else { return false };
+        let person = card["to"].as_str().unwrap_or_default().split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_lowercase();
+        asks.as_ref().is_some_and(|ask| person.is_empty() || !ask.contains(&format!(" {person} ")))
+    };
+    let kept: Vec<bool> = (0..history.len()).map(|i| !(in_the_way(i) || history[i].role == "user" && in_the_way(i + 1))).collect();
+    let shorten = |(i, m): (usize, db::StoredMessage)| match on_a_card(&m).filter(|_| Some(i) != newest) {
+        Some(card) => db::StoredMessage {
+            content: format!("[a mail was made here: \"{}\", to {}]", card["subject"].as_str().unwrap_or_default(), card["to"].as_str().unwrap_or_default()),
+            ..m
+        },
+        None => m,
+    };
+    history.into_iter().enumerate().zip(kept).filter(|(_, kept)| *kept).map(|(message, _)| shorten(message)).collect()
+}
 
 /// Cards in the history as one line each, all but the newest: the engine only
 /// edits the newest, and a deck's or quiz's whole JSON earlier in the chat
@@ -1890,7 +1921,7 @@ fn startup_report() -> String {
 /// card, so a plain question does not carry the formats for four artifact types
 /// it will never emit. When it is absent the model simply answers inline, which
 /// is the preferred default anyway.
-pub const GENERAL_ARTIFACT_BLOCK: &str = "\n- ARTIFACTS are GreenCube's signature — and they land because they're used with TASTE, not sprayed everywhere. Make one only when the reply is a real, self-contained thing the user will keep, follow, revise, or study from, AND it is substantial (about a screenful or more): a study guide or notes, a full set of flashcards or a quiz, a plan or schedule they'll actually follow, a comparison worth keeping. Writing someone asked you to write — an essay, a letter, a summary, an explanation — goes straight into the chat as the answer itself, unless they ask for a document or a file. Everything else stays INLINE as normal prose — short answers, quick explanations, brief lists, a few facts, anything conversational. When unsure, stay inline. NEVER force an artifact, never wrap a small reply in one, and never make one just to show off — a forced card is worse than none. When you do make one, make it excellent: the single best-fitting type, fully populated with real content (never blank, never padded to hit a number), exactly one per reply, and NEVER both: if you make an artifact, the chat holds only a warm one-line lead-in — never write the content out in the chat and then again in the artifact. Wrapped EXACTLY as <greencube_artifact>JSON</greencube_artifact> — never print the JSON, the tags, or a code block; the app renders it.\n- JSON shapes (exact, no extra fields): flashcards {\"type\":\"flashcards\",\"title\":\"..\",\"cards\":[{\"front\":\"..\",\"back\":\"..\"}]} | quiz {\"type\":\"quiz\",\"title\":\"..\",\"questions\":[{\"question\":\"..\",\"choices\":[\"..\"],\"answerIndex\":0,\"explanation\":\"..\"}]} | table {\"type\":\"table\",\"title\":\"..\",\"columns\":[\"..\",\"..\"],\"rows\":[[\"..\",\"..\"]]} | document {\"type\":\"document\",\"title\":\"..\",\"markdown\":\"..\"}.\n- A study guide, revision notes, a summary or an explanation is a DOCUMENT. Do NOT answer one of those with a plan plus flashcards plus quiz questions bundled together: that takes minutes to write on a slow machine and is not what was asked for. Build the combined set ONLY when the user actually asks for several of those things at once.";
+pub const GENERAL_ARTIFACT_BLOCK: &str = "\n- ARTIFACTS are GreenCube's signature — and they land because they're used with TASTE, not sprayed everywhere. Make one only when the reply is a real, self-contained thing the user will keep, follow, revise, or study from, AND it is substantial (about a screenful or more): a study guide or notes, a full set of flashcards or a quiz, a plan or schedule they'll actually follow. Writing someone asked you to write — an essay, a letter, a summary, an explanation — goes straight into the chat as the answer itself, unless they ask for a document or a file. Everything else stays INLINE as normal prose — short answers, quick explanations, brief lists, tables, a few facts, anything conversational. When unsure, stay inline. NEVER force an artifact, never wrap a small reply in one, and never make one just to show off — a forced card is worse than none. When you do make one, make it excellent: the single best-fitting type, fully populated with real content (never blank, never padded to hit a number), exactly one per reply, and NEVER both: if you make an artifact, the chat holds only a warm one-line lead-in — never write the content out in the chat and then again in the artifact. Wrapped EXACTLY as <greencube_artifact>JSON</greencube_artifact> — never print the JSON, the tags, or a code block; the app renders it.\n- JSON shapes (exact, no extra fields): flashcards {\"type\":\"flashcards\",\"title\":\"..\",\"cards\":[{\"front\":\"..\",\"back\":\"..\"}]} | quiz {\"type\":\"quiz\",\"title\":\"..\",\"questions\":[{\"question\":\"..\",\"choices\":[\"..\"],\"answerIndex\":0,\"explanation\":\"..\"}]} | document {\"type\":\"document\",\"title\":\"..\",\"markdown\":\"..\"}.\n- A study guide, revision notes, a summary or an explanation is a DOCUMENT. Do NOT answer one of those with a plan plus flashcards plus quiz questions bundled together: that takes minutes to write on a slow machine and is not what was asked for. Build the combined set ONLY when the user actually asks for several of those things at once.";
 
 /// The WEB PAGE instructions: ~705 tokens, previously shipped on EVERY turn.
 ///
@@ -1949,11 +1980,6 @@ fn wants_artifact_instructions(message: &str) -> bool {
         "notes",
         "summar", // summary / summarise / summarize
         "cheat sheet",
-        "table",
-        "compare",
-        "comparison",
-        "vs ",
-        "versus",
         "plan",
         "schedule",
         "timetable",
@@ -1973,13 +1999,11 @@ fn wants_artifact_instructions(message: &str) -> bool {
         "tipo test",
         "preguntas de práctica",
         "examen de práctica",
-        "tabla",
         "guía",
         "guia de",
         "apuntes",
         "resumen",
         "esquema",
-        "compara",
         "horario",
         "documento",
         "descargar",
@@ -2173,11 +2197,22 @@ fn reply_changes_a_card(reply: &str) -> bool {
 /// instead ("### Tarjeta 1…"): written again, once, under a grammar that
 /// allows only the card. Engines that already write the card never get here.
 /// `chat_prompt` is the prompt the reply was written from.
-/// Rows in the table card a reply holds, if it holds one that reads.
+/// The number of rows of the reply's table, when it holds one table and it can be shown.
 fn table_rows_written(reply: &str) -> Option<usize> {
-    let json = reply.split("<greencube_artifact>").nth(1)?.split("</greencube_artifact>").next()?.trim();
-    let card: serde_json::Value = serde_json::from_str(json).ok()?;
-    (card["type"].as_str() == Some("table")).then(|| card["rows"].as_array().map_or(0, Vec::len))
+    let tables = tables_written(reply);
+    let [table] = tables.as_slice() else { return None };
+    crate::table_card::holds(table).then(|| table["rows"].as_array().map_or(0, Vec::len))
+}
+
+/// The tables a reply holds, put right where code can, whether they can be shown or not.
+fn tables_written(reply: &str) -> Vec<serde_json::Value> {
+    crate::chat_table::tables(with_table_cards_repaired(reply).as_deref().unwrap_or(reply))
+}
+
+/// The reply with its tables in the chat and their totals added up (see `chat_table`), or None when it stays as it is.
+fn with_tables_in_the_chat(reply: &str, at_last: bool) -> Option<String> {
+    let added_up = crate::table_totals::with_totals_checked(reply);
+    crate::chat_table::in_the_chat(added_up.as_deref().unwrap_or(reply), at_last).or(added_up)
 }
 
 /// How many rows a table request names: "5 rows", or the number of what it
@@ -2189,10 +2224,11 @@ fn asked_row_count(message: &str) -> Option<usize> {
     const NUMBER_WORDS: &[(&str, usize)] = &[
         ("three", 3), ("four", 4), ("five", 5), ("six", 6), ("seven", 7), ("eight", 8), ("nine", 9), ("ten", 10),
         ("tres", 3), ("cuatro", 4), ("cinco", 5), ("seis", 6), ("siete", 7), ("ocho", 8), ("nueve", 9), ("diez", 10),
+        ("quatre", 4), ("cinc", 5), ("sis", 6), ("vuit", 8), ("deu", 10),
     ];
     let plain = crate::routing::normalize(message);
     let words: Vec<&str> = plain.split_whitespace().collect();
-    if !words.iter().any(|word| matches!(*word, "table" | "tables" | "tabla" | "tablas")) {
+    if !words.iter().any(|word| matches!(*word, "table" | "tables" | "tabla" | "tablas" | "taula" | "taules")) {
         return None;
     }
     // Numbers that are the table's data are not its size: "rent 650, groceries 280,
@@ -2201,12 +2237,50 @@ fn asked_row_count(message: &str) -> Option<usize> {
     if words.iter().filter(|word| word.chars().any(|c| c.is_ascii_digit())).count() >= 3 {
         return None;
     }
-    words.iter().find_map(|word| {
+    words.iter().enumerate().filter(|(at, _)| counts_what_is_listed(&words, *at)).find_map(|(_, word)| {
         word.parse::<usize>()
             .ok()
             .or_else(|| NUMBER_WORDS.iter().find(|(w, _)| w == word).map(|(_, n)| *n))
             .filter(|n| (2..=40).contains(n))
     })
+}
+
+/// Whether the number at `at` counts the things a table is to list ("the ten longest rivers", "a table of 5 lakes") and
+/// not a time, a price or a size ("what it costs over 8 years", "tents under 90 euros"). In doubt it does not: a good table was
+/// written again, and worse, to have as many rows as there were years.
+fn counts_what_is_listed(words: &[&str], at: usize) -> bool {
+    const THE: &[&str] = &[
+        "the", "top", "first", "last", "my", "our", "los", "las", "primeros", "primeras", "ultimos", "ultimas", "mis", "els", "les", "primers", "primeres",
+    ];
+    const LISTS: &[&str] = &[
+        "of", "with", "table", "tables", "list", "me", "give", "show", "name", "de", "con", "tabla", "tablas", "lista", "dame", "amb", "taula", "taules", "llista", "dona",
+    ];
+    const UNITS: &[&str] = &[
+        "column", "columns", "columna", "columnas", "columnes", "euro", "euros", "eur", "dollar", "dollars", "usd", "pounds", "gbp", "percent", "por", "per",
+        "second", "seconds", "minute", "minutes", "min", "mins", "hour", "hours", "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "segundos", "minutos", "hora", "horas", "dia", "dias", "semanas", "mes", "meses", "ano", "anos", "segons", "minuts", "hores", "dies", "setmanes", "mesos", "anys",
+        "people", "persons", "person", "personas", "persones", "adults", "kids", "guests", "am", "pm", "gb", "mb", "tb", "kg", "g", "mg", "km", "m", "cm", "mm", "ml", "l",
+        "meters", "metres", "metros", "metres", "miles", "litros", "litres", "liters", "kcal", "calories", "calorias", "degrees", "grados", "graus",
+    ];
+    let named = words[..at].iter().rev().take_while(|word| THE.contains(word)).count();
+    let before = (at - named).checked_sub(1).map(|i| words[i]);
+    let unit = words.get(at + 1).is_none_or(|next| UNITS.contains(next));
+    // "The 12 months of the year" are what is listed.
+    let of_a_whole = named > 0 && matches!(words.get(at + 2), Some(&("of" | "de" | "del")));
+    let listed = before.is_none_or(|word| LISTS.contains(&word)) || (named > 0 && !NO_COUNT_AFTER.contains(&before.unwrap_or_default()));
+    listed && (!unit || of_a_whole)
+}
+
+/// Words before a number that counts no rows, an article between them or not.
+const NO_COUNT_AFTER: &[&str] = &[
+    "over", "for", "under", "before", "after", "at", "least", "most", "in", "within", "during", "than", "until", "by", "every", "from", "to", "about", "around", "between",
+    "a", "en", "para", "antes", "despues", "menos", "mas", "que", "durante", "hasta", "desde", "cada", "entre", "sobre", "per", "abans", "menys", "mes", "fins", "des",
+];
+
+/// A message that says "table", asked for or not.
+fn names_a_table(message: &str) -> bool {
+    let plain = format!(" {} ", crate::routing::normalize(message));
+    [" table ", " tables ", " tabla ", " tablas ", " taula ", " taules ", " cuadro comparativo ", " comparison chart "].iter().any(|word| plain.contains(word))
 }
 
 /// A message that asks for a table, not one about a table: "make a table of
@@ -2218,11 +2292,11 @@ fn asks_for_a_table(message: &str) -> bool {
     let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     const VERBS: &[&str] = &[
         "make", "create", "give", "draw", "write", "build", "put", "show", "do", "generate",
-        "haz", "hazme", "crea", "creame", "dame", "pon", "ponlo", "escribe", "dibuja", "genera", "muestrame",
+        "haz", "hazme", "crea", "creame", "dame", "pon", "ponlo", "escribe", "dibuja", "genera", "muestrame", "fes", "posa", "dona",
     ];
     const ARTICLES: &[&str] = &["a", "me", "us", "una", "la", "the"];
     words.iter().enumerate().any(|(i, word)| {
-        if !matches!(*word, "table" | "tabla") {
+        if !matches!(*word, "table" | "tabla" | "taula") {
             return false;
         }
         let before = |back: usize| i.checked_sub(back).map(|j| words[j]);
@@ -2258,14 +2332,15 @@ pub(crate) fn forced_card_for(
     user_message: &str,
     reply: &str,
     context_size: u32,
+    // The message changes the table the last reply holds in the chat.
+    changes_a_table: bool,
 ) -> Option<String> {
     if reply_changes_a_card(reply) {
         return None;
     }
     // A card the engine already wrote, in a shape the screen does not take: the document in its own "<document>" tag,
-    // the table asked for as a table in the text (E2B, 2 of each in the card bench, 2026-10-13). Made into the card
-    // here, with no second pass. Our own tag around something that is not a card counts as no card: E2B put a table
-    // written as text inside it.
+    // or in a code box (E2B, card bench, 2026-10-13). Made into the card here, with no second pass. Our own tag around
+    // something that is not a card counts as no card.
     let has_a_card = reply
         .split("<greencube_artifact>")
         .nth(1)
@@ -2275,10 +2350,7 @@ pub(crate) fn forced_card_for(
     // instructions): written again as a document, from the engine's own lead-in (enemy set E07, Qwen, m78 + m81).
     let placeholder_lead = (!has_a_card).then(|| placeholder_card_lead(reply)).flatten();
     if !has_a_card {
-        if let Some(card) = card_in_another_wrapper(reply)
-            .or_else(|| document_in_its_own_tag(reply))
-            .or_else(|| table_card_from_text(user_message, reply))
-        {
+        if let Some(card) = card_in_another_wrapper(reply).or_else(|| document_in_its_own_tag(reply)) {
             log::info!("[card] the reply held a card in another shape; shown as the card ({} chars)", card.len());
             return Some(card);
         }
@@ -2286,11 +2358,28 @@ pub(crate) fn forced_card_for(
     // A table of fewer rows than asked: "the 5 largest countries in Europe"
     // came back as Russia and Canada, twice (E4B, 2026-10-24). Only a table the
     // engine already wrote: "explain the periodic table" stays prose.
-    let short_table = asked_row_count(user_message)
-        .is_some_and(|asked| table_rows_written(reply).is_some_and(|rows| rows < asked));
+    let table_named = names_a_table(user_message);
+    let tables = tables_written(reply);
+    // Written in a code box: shown as the table it is, unless its source is what they asked for.
+    if tables.is_empty() && asks_for_a_table(user_message) {
+        if let Some(shown) = crate::chat_table::out_of_its_box(reply) {
+            let plain = format!(" {} ", crate::routing::normalize(user_message));
+            return (![" markdown ", " code ", " codigo ", " codi "].iter().any(|word| plain.contains(word))).then_some(shown);
+        }
+    }
+    // In a change a number is no number of rows: "delete row 5", "put 20 instead of 15".
+    let rows_asked = asked_row_count(user_message).filter(|_| !changes_a_table);
+    let short_table = table_named && rows_asked.is_some_and(|asked| table_rows_written(reply).is_some_and(|rows| rows < asked));
     // No table at all for a table asked for: Qwen3.5 listed "table of the first 10 elements of the periodic table" as
     // ten numbered lines.
-    let short_table = short_table || (!has_a_card && asks_for_a_table(user_message) && table_rows_written(reply).is_none());
+    let short_table = short_table || (!has_a_card && asks_for_a_table(user_message) && tables.is_empty());
+    // A table with rows that do not fit its columns. One nobody asked for is not worth a second writing: it gets a
+    // heading for every cell (see `chat_table`).
+    let broken_table = (table_named || has_a_card) && matches!(tables.as_slice(), [table] if !crate::table_card::holds(table));
+    if broken_table {
+        log::info!("[card] the table's rows do not fit its columns: written again");
+    }
+    let short_table = short_table || broken_table;
     // Slides too, where this computer is given decks at all: E2B answered all five deck requests with an outline in
     // text.
     let kind = direct_artifact_request(user_message)
@@ -2306,7 +2395,7 @@ pub(crate) fn forced_card_for(
     // A number of slides is a wish, not a count to hold the deck to.
     let asked = match kind {
         "slides" => None,
-        "table" => asked_row_count(user_message),
+        "table" => rows_asked,
         _ => asked_item_count(user_message).map(|n| n as usize),
     };
     // Kept as written when it is a readable card of the right size. Otherwise
@@ -2354,7 +2443,7 @@ pub(crate) fn forced_card_for(
         });
         // A one-slide "deck" is a title card, not a presentation.
         let deck_holds = kind != "slides" || card["slides"].as_array().is_some_and(|slides| slides.len() >= 4);
-        if questions_hold && deck_holds && (asked.is_none() || items == asked) {
+        if questions_hold && deck_holds && !broken_table && (asked.is_none() || items == asked) {
             // Cut off part-way: what was whole is shown, closed.
             return closed.as_ref().map(|closed| {
                 log::info!("[card] kept the {} whole items of a card cut off part-way", items.unwrap_or(0));
@@ -2363,6 +2452,21 @@ pub(crate) fn forced_card_for(
         }
         log::info!("[card] the {kind} written was not kept: {items:?} items for {asked:?} asked, answers hold {questions_hold}, deck holds {deck_holds}");
     }
+    // Put right; a table goes into the chat, in the place of the one it is written for, unless that one was better.
+    let finished = |card: String| {
+        let card = with_table_cards_repaired(&card).unwrap_or(card);
+        if kind != "table" {
+            return Some(card);
+        }
+        let new = tables_written(&card);
+        let kept = |old: &serde_json::Value| new.first().is_some_and(|new| crate::table_card::goes_on_from(old, new));
+        let good_one_lost = matches!(tables.as_slice(), [old] if crate::table_card::holds(old) && !kept(old));
+        if !tables.is_empty() && (good_one_lost || table_rows_written(&card) <= table_rows_written(reply)) {
+            log::info!("[table] the one written again is no better: the first one stays");
+            return None;
+        }
+        Some(crate::chat_table::replaced(reply, &with_tables_in_the_chat(&card, true).unwrap_or(card)))
+    };
     let lead = placeholder_lead.filter(|_| kind == "document").map(|lead| format!("{lead}\n\n")).unwrap_or_default();
     if !lead.is_empty() {
         log::info!("[card] the card held no JSON; writing the document again under the card grammar");
@@ -2386,14 +2490,12 @@ pub(crate) fn forced_card_for(
             return None;
         }
         log::info!("[card] kept the {} whole items of the {kind} written again; {} of its {} chars were cut off", items.len(), json.len().saturating_sub(closed.len()), json.len());
-        let card = format!("{lead}<greencube_artifact>{closed}</greencube_artifact>");
-        return Some(with_table_cards_repaired(&card).unwrap_or(card));
+        return finished(format!("{lead}<greencube_artifact>{closed}</greencube_artifact>"));
     }
     log::info!("[card] the reply had no {kind}; wrote it under the card grammar ({} chars)", json.len());
     // The grammar keeps a row a list, not a row's length: "solo lo de 1978 en una tabla" came back as three columns
     // with two events run into one row of six.
-    let card = format!("{lead}<greencube_artifact>{json}</greencube_artifact>");
-    Some(with_table_cards_repaired(&card).unwrap_or(card))
+    finished(format!("{lead}<greencube_artifact>{json}</greencube_artifact>"))
 }
 
 /// The lead-in above a reply's only card when that card holds no JSON at all: our tag around a word or nothing
@@ -2975,7 +3077,7 @@ pub fn forced_card_for_bench(
     reply: &str,
     context_size: u32,
 ) -> Option<String> {
-    forced_card_for(backend, model, chat_prompt, user_message, reply, context_size)
+    forced_card_for(backend, model, chat_prompt, user_message, reply, context_size, false)
 }
 
 /// A whole card in a tag or fence of the engine's own ("<document>{…}",
@@ -2989,15 +3091,19 @@ fn card_in_another_wrapper(reply: &str) -> Option<String> {
     if !wrapped {
         return None;
     }
-    let card: serde_json::Value = match serde_json::Deserializer::from_str(&reply[start..]).into_iter().next()? {
+    let mut card: serde_json::Value = match serde_json::Deserializer::from_str(&reply[start..]).into_iter().next()? {
         Ok(card) => card,
         Err(_) => document_with_loose_quotes(&reply[start..])?,
     };
+    // A table is judged once it is put right; one that cannot be is written again (see `forced_card_for`).
+    if let Some(right) = Some(&card).filter(|card| card["type"] == "table").and_then(|card| crate::table_card::put_right(card, &reply[start..])) {
+        card = right;
+    }
     let holds = match card["type"].as_str()? {
         "document" => card["markdown"].as_str().is_some_and(|text| !text.trim().is_empty()),
         "flashcards" => card["cards"].as_array().is_some_and(|items| !items.is_empty()),
         "quiz" => card["questions"].as_array().is_some_and(|items| !items.is_empty()),
-        "table" => card["rows"].as_array().is_some_and(|items| !items.is_empty()),
+        "table" => crate::table_card::holds(&card),
         "slides" => card["slides"].as_array().is_some_and(|items| !items.is_empty()),
         _ => false,
     };
@@ -3065,58 +3171,6 @@ fn document_with_loose_quotes(text: &str) -> Option<serde_json::Value> {
         "title": unescape(&text[title_start..title_end]),
         "markdown": unescape(&text[body_start..body_end]),
     }))
-}
-
-/// The first table written as text ("| A | B |" rows), as a table card, when
-/// a table was asked for. The words before it stay; its title is the line
-/// just before it when that is short, else the question's own kind of word.
-fn table_card_from_text(user_message: &str, reply: &str) -> Option<String> {
-    let plain = format!(" {} ", crate::routing::normalize(user_message));
-    let asked = [" table ", " tabla ", " tablas ", " tables ", " cuadro comparativo ", " comparison chart "]
-        .iter()
-        .any(|word| plain.contains(word));
-    if !asked {
-        return None;
-    }
-    let lines: Vec<&str> = reply.lines().collect();
-    let first = lines.iter().position(|line| line.trim_start().starts_with('|'))?;
-    let cells = |line: &str| -> Vec<String> {
-        let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
-        inner.split('|').map(|cell| cell.trim().replace("**", "")).collect()
-    };
-    let columns = cells(lines[first]);
-    let separator = lines.get(first + 1)?.trim();
-    if columns.len() < 2 || !separator.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
-        return None;
-    }
-    let rows: Vec<Vec<String>> = lines[first + 2..]
-        .iter()
-        .take_while(|line| line.trim_start().starts_with('|'))
-        .map(|line| cells(line))
-        .filter(|row| row.len() == columns.len())
-        .collect();
-    if rows.is_empty() {
-        return None;
-    }
-    let mut intro_lines: Vec<&str> = lines[..first].iter().map(|line| line.trim()).filter(|line| !line.is_empty()).collect();
-    let heading = intro_lines
-        .last()
-        .map(|line| line.trim_start_matches('#').trim().trim_end_matches(':').replace("**", ""))
-        .filter(|line| !line.is_empty() && line.chars().count() <= 80);
-    let title = match heading {
-        Some(heading) => {
-            intro_lines.pop();
-            heading
-        }
-        None => table_title_from_columns(&columns, reads_as_spanish(user_message)),
-    };
-    let json = serde_json::to_string(&serde_json::json!({"type": "table", "title": title, "columns": columns, "rows": rows})).ok()?;
-    let intro = intro_lines.join("\n");
-    Some(if intro.is_empty() {
-        format!("<greencube_artifact>{json}</greencube_artifact>")
-    } else {
-        format!("{intro}\n\n<greencube_artifact>{json}</greencube_artifact>")
-    })
 }
 
 /// The kind of card a message asks for by name, as artifacts store it.
@@ -4010,7 +4064,6 @@ fn names_an_artifact(message: &str) -> bool {
     // artifact and loaded its instructions whatever the pace. The writing still
     // gets done; it arrives in the chat, where a reader expects it.
     const ALSO_NAMED: &[&str] = &[
-        "table",
         "study guide",
         "cheat sheet",
         "revision notes",
@@ -4022,7 +4075,6 @@ fn names_an_artifact(message: &str) -> bool {
         " docx ",
         "a file i can",
         "to download",
-        " tabla ",
         "guía de estudio",
         "guia de estudio",
         "apuntes",
@@ -5690,28 +5742,108 @@ fn mail_attached_for(state: &State<AppState>, ask: &crate::mail_agent::MailAsk) 
     Some(blocks.join("\n\n"))
 }
 
+/// The address a new email goes out from: the Google account that may send, or the one connected for the mail agent.
+pub(crate) fn address_mail_is_sent_from(db: &db::Db) -> Option<String> {
+    if google_can_send(db) {
+        if let Some(email) = load_nonempty_setting(db, GOOGLE_ACCOUNT_EMAIL_SETTING) {
+            return Some(email);
+        }
+    }
+    connected_mail_address(db)
+}
+
+/// Who the new email asked for goes to: the addresses typed, or for "to myself" the person's own connected one.
+fn new_email_goes_to(state: &State<AppState>, prompt: &str) -> Option<Vec<String>> {
+    match crate::new_email::asked(prompt)? {
+        crate::new_email::To::Addresses(to) => Some(to),
+        crate::new_email::To::Themselves => address_mail_is_sent_from(&*state.db.lock().ok()?).map(|own| vec![own]),
+    }
+}
+
+/// What this turn's engine is told about email (see `new_email`); None on any other turn.
+static ABOUT_EMAIL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+fn tell_about_email(state: &State<AppState>, prompt: &str, mail_turn: bool) {
+    let note = if mail_turn {
+        None
+    } else if crate::new_email::to_somebody_else(prompt) {
+        Some(crate::new_email::WRITE_IT_AND_ASK.to_string())
+    } else if crate::new_email::is_about_email(prompt) {
+        state.db.lock().ok().map(|db| crate::new_email::what_it_can_do(address_mail_is_sent_from(&db).as_deref(), connected_mail_address(&db).is_some()))
+    } else {
+        None
+    };
+    if note.is_some() {
+        log_activity("mail", "about email: the engine is told what GreenCube can do with it".to_string());
+    }
+    if let Ok(mut slot) = ABOUT_EMAIL.write() {
+        *slot = note;
+    }
+}
+
 /// "Send an email to ana@example.com saying...": the addresses the person typed go to the
 /// screen for the Send card (as a reply's do), and the engine is asked for the email itself,
 /// its subject on the first line so the card can show it apart. Nothing is read from the inbox,
 /// and nothing is sent until Send is pressed.
-fn mail_new_attached(app: &AppHandle, to: &[String]) -> Option<String> {
+fn mail_new_attached(state: &State<AppState>, app: &AppHandle, to: &[String]) -> Option<String> {
     app.emit("mail-draft", serde_json::json!({ "to": to.join(", "), "subject": "", "inReplyTo": "" })).ok();
     log_activity("mail", "writing a new email for the Send card".to_string());
-    Some(new_email_file(to))
+    let own = state.db.lock().ok().and_then(|db| address_mail_is_sent_from(&db));
+    let to_themselves = matches!((to, own), ([only], Some(own)) if only.eq_ignore_ascii_case(&own));
+    Some(new_email_file(to, to_themselves))
 }
 
-/// What the engine is given to write a new email with.
-fn new_email_file(to: &[String]) -> String {
+/// What the engine is given to write a new email with. One to themselves is a note: it began "Dear [Recipient Name]".
+fn new_email_file(to: &[String], to_themselves: bool) -> String {
+    let note = if to_themselves { " (their own address: a note to themselves, with no greeting and no signature)" } else { "" };
     format!(
-        "<file name=\"Email to write.txt\">\nTo: {}\nWrite the email the person asked for, in the language they wrote in. First line: \"Subject:\" and a short subject. Then only the email itself, ready to send, with nothing said to the person before or after it. Sign it with the person's name if you know it; never write a placeholder such as [Your Name].\n</file>",
+        "<file name=\"{}\">\nTo: {}{note}\nWrite the email the person asked for, in the language they wrote in. First line: \"Subject:\" and a short subject. Then only the email itself, ready to send, with nothing said to the person before or after it. Sign it with the person's name if you know it; never write a placeholder such as [Your Name].\n</file>",
+        crate::new_email::ORDER,
         to.join(", ")
     )
+}
+
+fn is_an_email_order(block: &str) -> bool {
+    block.contains(&format!("<file name=\"{}\"", crate::new_email::ORDER))
+}
+
+/// Where the forwarded email begins on a card, under the person's note.
+const FORWARDED: &str = "---------- Forwarded message ----------";
+
+/// The app's words in the order to change an email, by which that turn is known.
+const CHANGED_EMAIL: &str = "This email is not sent yet.";
+
+/// What the engine is given to change the email on the card with; None for a WhatsApp. Given nothing, it answered "make
+/// it warmer" with a question to the person, and the question went on the card.
+fn changed_email_file(card: &serde_json::Value) -> Option<String> {
+    let text = |key: &str| card[key].as_str().unwrap_or_default();
+    (text("kind") == "mail").then(|| {
+        format!(
+            "<file name=\"{}\">\nTo: {}\nSubject: {}\n\n{}\n\n{CHANGED_EMAIL} Write it again whole with the change the person asks for and nothing else changed, in the same language unless they ask for another. First line: \"Subject:\" and the subject. Then only the email itself, with nothing said to the person before or after it.\n</file>",
+            crate::new_email::ORDER,
+            text("to"),
+            text("subject"),
+            // Of a forwarded email only the note above it is theirs to change; the screen puts the rest back.
+            text("body").split(FORWARDED).next().unwrap_or_default().trim_end()
+        )
+    })
+}
+
+/// The subject and the text of the email in such an order.
+fn email_to_change(block: &str) -> Option<(String, String)> {
+    let (email, _) = block.split_once(CHANGED_EMAIL)?;
+    let (_, email) = email.split_once("\nSubject: ")?;
+    let (subject, body) = email.split_once('\n')?;
+    Some((subject.trim().to_string(), body.trim().to_string()))
 }
 
 /// The message as the chat sends it to the engine when it asks for a new email, for the
 /// measurement tools; None when it does not ask for one.
 pub fn new_email_prompt_for_bench(message: &str) -> Option<String> {
-    crate::mail_agent::new_email_asked(message).map(|to| format!("{}\n\n{message}", new_email_file(&to)))
+    match crate::new_email::asked(message)? {
+        crate::new_email::To::Addresses(to) => Some(format!("{}\n\n{message}", new_email_file(&to, false))),
+        crate::new_email::To::Themselves => None,
+    }
 }
 
 /// `plain_email_text`, for the measurement tools.
@@ -5750,28 +5882,19 @@ fn plain_email_text(reply: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-/// An edit of the reply or WhatsApp card waiting in this chat ("más corta", "añade al final que...",
-/// "no menciones lo del gato"): short, said as a change, with a card not yet sent.
-fn editing_a_card(state: &State<AppState>, conversation_id: Option<&str>, prompt: &str) -> bool {
-    let Some(conv) = conversation_id else { return false };
-    let typed = prompt.rsplit("</file>").next().unwrap_or(prompt);
-    let plain = format!(" {} ", crate::routing::normalize(typed));
-    if plain.split_whitespace().count() > 30 {
-        return false;
-    }
-    const EDITS: &[&str] = &[
-        " anade", " add ", " quita", " quitale", " cambia", " change", " make it", " hazlo", " mas corta", " mas corto", " shorter", " longer", " mas larga", " mas largo",
-        " mas formal", " more formal", " less formal", " menos borde", " pon ", " ponle", " remove", " incluye", " include", " menciona", " mention", " no menciones", " dont mention",
-        " don t mention", " afegeix", " canvia", " treu", " fes ho", " say also", " di tambien", " y di ", " and say ", " al final", " at the end", " rewrite", " reescribe",
-    ];
-    if !EDITS.iter().any(|w| plain.contains(w)) {
-        return false;
-    }
-    let Ok(db) = state.db.lock() else { return false };
-    db.list_chat_cards(conv)
-        .ok()
-        .and_then(|cards| cards.last().cloned())
-        .is_some_and(|(_, _, content)| content.contains("\"status\":\"draft\""))
+/// The email or WhatsApp card waiting in this chat that the message changes ("más corta", "añade al final que...", "no
+/// menciones lo del gato"): said as a change, with a card not yet sent.
+fn card_being_edited(state: &State<AppState>, conversation_id: Option<&str>, stored: usize, prompt: &str) -> Option<serde_json::Value> {
+    let (_, position, content) = state.db.lock().ok()?.list_chat_cards(conversation_id?).ok()?.pop()?;
+    let card: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let waiting = card["status"] == "draft" && card_still_talked_about(position, stored);
+    (waiting && crate::card_reply::to_the_card(prompt.rsplit("</file>").next().unwrap_or(prompt)) == crate::card_reply::Reply::Change).then_some(card)
+}
+
+/// A card is changed only from right under it, or one exchange later: with a deck made since, "add a slide about Rome" is
+/// about the deck. The screen keeps the same distance (MainArea.tsx, `cardWaits`).
+fn card_still_talked_about(position: i64, stored: usize) -> bool {
+    stored as i64 - position <= 2
 }
 
 /// A reply that says to use one of their documents: "contesta a Pepa, usa lo que pone el contrato".
@@ -6140,7 +6263,7 @@ GreenCube forwards an email to one person the user names, on a card they check b
     let Some(address) = address else {
         return Some(format!("<file name=\"Email.txt\">\nThe email to forward was found (\"{}\" from {}), but {to} has no email address in the inbox. Ask the person for {to}'s address; nothing was sent. Never name this file.\n</file>", mail.subject, mail.from));
     };
-    let original = format!("---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\n\n{}", mail.from, mail.date, mail.subject, mail.text.trim());
+    let original = format!("{FORWARDED}\nFrom: {}\nDate: {}\nSubject: {}\n\n{}", mail.from, mail.date, mail.subject, mail.text.trim());
     let subject = format!("Fwd: {}", mail.subject);
     app.emit("mail-draft", serde_json::json!({ "to": address, "subject": subject, "inReplyTo": "", "forward": original })).ok();
     log_activity("mail", "found the message to forward".to_string());
@@ -6208,7 +6331,7 @@ pub fn mail_request(prompt: String, state: State<AppState>) -> (bool, Option<Str
     if a_title && !["my email", "mi correo", "my inbox", "mis correos", "el meu correu"].iter().any(|w| prompt.to_lowercase().contains(w)) {
         return (false, None, "none");
     }
-    let sends_new = !prompt.contains("<file name=\"") && crate::mail_agent::new_email_asked(&prompt).is_some();
+    let sends_new = !prompt.contains("<file name=\"") && crate::new_email::asked(&prompt).is_some();
     // "connect my gmail" got a line of text pointing to Settings: the card itself, with its steps.
     let connect_asked = { let p = format!(" {} ", crate::routing::normalize(&prompt)); [" connect ", " conecta ", " conectar ", " connecta ", " connectar ", " vincula ", " conectame ", " connecta m "].iter().any(|w| p.contains(w)) && [" gmail", " email", " correo", " correu", " inbox", " mail ", " icloud", " yahoo"].iter().any(|w| p.contains(w)) && ![" how do i ", " como ", " com ", " outlook", " hotmail"].iter().any(|w| p.contains(w)) };
     // A WhatsApp message is no email: "pásale a Irene un whats que sí que puedo lo de Navidad" showed the connect-email
@@ -6223,15 +6346,7 @@ pub fn mail_request(prompt: String, state: State<AppState>) -> (bool, Option<Str
                 || matches!(crate::agent_intent::classified(&prompt), Some("mail_read") | Some("mail_reply")))));
     // A new email needs only Google's permission to send, which is all the first review round grants: counting only a
     // Gmail that can be read sent the person back to sign in again, and again, after every sign-in.
-    let connected = state.db.lock().ok().and_then(|db| {
-        connected_mail_address(&db).or_else(|| {
-            if sends_new && google_can_send(&db) {
-                load_nonempty_setting(&db, GOOGLE_ACCOUNT_EMAIL_SETTING)
-            } else {
-                None
-            }
-        })
-    });
+    let connected = state.db.lock().ok().and_then(|db| if sends_new { address_mail_is_sent_from(&db) } else { connected_mail_address(&db) });
     // "¿cuánto me he gastado este mes?" showed the connect-email card with the budget on the PC: a question their files
     // answer, naming no email, is answered from the files. The files are opened only when that card would show: opened
     // first, they held a message back up to 18 s before it was sent.
@@ -8109,13 +8224,15 @@ fn answer_in_a_third_language(typed: &str, answer: &str) -> Option<&'static str>
     if words < 4 || answer.split_whitespace().count() < 8 || answer.contains("<greencube_") || answer.contains("```") {
         return None;
     }
-    if target_language_named(typed).is_some() || requested_reply_language(typed).is_some() || typed_mentions_a_language(typed) {
+    if crate::app_lang::plainly_english(typed) || target_language_named(typed).is_some() || requested_reply_language(typed).is_some() || typed_mentions_a_language(typed) {
         return None;
     }
     // The everyday-word check too: "quins paisos formen part de l'Amèrica Central? tots" shows no Catalan mark to `of`.
-    let own = crate::app_lang::of(typed);
-    let by_words = crate::app_lang::es_or_ca_by_words(typed);
-    let asked = if own == Lang::Ca || (matches!(own, Lang::Es | Lang::En) && by_words == Some(Lang::Ca)) {
+    // Only words no other language writes: on "als", "ja" or "l'" alone, German and French questions had their right
+    // answers put into Catalan.
+    let own = crate::app_lang::shown(typed);
+    let by_words = crate::app_lang::es_or_ca_surely(typed);
+    let asked = if matches!(own, Lang::Ca | Lang::Es | Lang::En) && by_words == Some(Lang::Ca) {
         "Catalan"
     } else if by_words == Some(Lang::Es) && matches!(own, Lang::Es | Lang::En) {
         "Spanish"
@@ -9227,7 +9344,7 @@ fn timeline_as_table(content: &str, message: &str, lang: crate::app_lang::Lang) 
         .collect();
     let title = text(&card, "title");
     let title = if years.is_empty() { title } else { format!("{title} ({})", years.join(", ")) };
-    table_as_markdown(&serde_json::json!({"type": "table", "title": title, "columns": columns, "rows": rows}))
+    crate::chat_table::as_markdown(&serde_json::json!({"type": "table", "title": title, "columns": columns, "rows": rows}))
 }
 
 /// The lines of their notes that hold a year asked ("- 6 de diciembre de 1978: referéndum constitucional; …"),
@@ -9279,7 +9396,7 @@ fn year_table_from_notes(prompt: &str, message: &str, lang: crate::app_lang::Lan
         _ => ("Date", "Event", "Events of"),
     };
     log::info!("[timeline] {} line(s) of their notes for {} as a table", rows.len(), years.join(", "));
-    table_as_markdown(&serde_json::json!({"type": "table", "title": format!("{title} {}", years.join(", ")), "columns": [date, event], "rows": rows}))
+    crate::chat_table::as_markdown(&serde_json::json!({"type": "table", "title": format!("{title} {}", years.join(", ")), "columns": [date, event], "rows": rows}))
 }
 
 /// "añade una diapo con las referencias" for a deck made from one of their files: the slide holds the file's own
@@ -11281,6 +11398,22 @@ fn drawing_changed(
     Some((card, json))
 }
 
+/// Whether a message is about the table the last reply holds in the chat: it names a row or a column, or that reply is
+/// mostly the table.
+fn is_for_the_table_in_the_chat(history: &[db::StoredMessage], plain: &str) -> bool {
+    let share = history.iter().rev().find(|m| m.role == "assistant").filter(|m| !contains_artifact_block(&m.content)).map_or(0.0, |m| crate::chat_table::share_of(&m.content));
+    let named = [" table ", " tabla ", " taula ", " row", " column", " fila"].iter().any(|word| plain.contains(word));
+    share > 0.5 || (share > 0.0 && named)
+}
+
+/// Whether a message changes that table and asks for no new one ("make the table for four" is a change, "make a table of
+/// four rivers" is not).
+fn changes_the_table_in_the_chat(history: &[db::StoredMessage], message: &str) -> bool {
+    let plain = format!(" {} ", crate::routing::normalize(message));
+    let a_new_one = asks_for_a_table(message) && ![" the table ", " la tabla ", " la taula "].iter().any(|this| plain.contains(this));
+    !a_new_one && is_for_the_table_in_the_chat(history, &plain)
+}
+
 /// The card a change is for, when it is not simply the one the last reply made:
 /// the newest card of the kind the change names, or, naming none, the newest
 /// card that is not a drawing, while it is recent. A new card asked for ("a quiz
@@ -11298,6 +11431,10 @@ fn card_a_change_is_for(artifacts: &[db::Artifact], history: &[db::StoredMessage
     let names_a_topic = [" on ", " about ", " sobre ", " de la ", " del ", " acerca "].iter().any(|t| format!(" {} ", crate::routing::normalize(message)).contains(t));
     let new_card = direct_artifact_request(message).is_some() && names_a_topic && !asks_for_new_items(message);
     if new_card {
+        return None;
+    }
+    // The last reply is a table in the chat: "add a row" and "sort it" are for that one, which the engine writes again.
+    if kind_a_change_names(message).is_none() && is_for_the_table_in_the_chat(history, &plain) {
         return None;
     }
     const DRAWINGS: &[&str] = &["labelled", "graph", "flow", "map", "timeline", "bars", "forces", "circuit", "atom", "punnett", "econ"];
@@ -11336,6 +11473,7 @@ fn slides_for_a_rewrite(message: &str, deck: &str) -> Option<usize> {
     let asked = words
         .iter()
         .enumerate()
+        .filter(|(i, _)| !numbers_an_item(&words, *i))
         .find_map(|(i, w)| count_word(w).filter(|_| !words[i + 1..(i + 3).min(words.len())].iter().any(|n| NOT_SLIDES.contains(n))))
         .filter(|n| (3..=have).contains(n));
     Some(asked.unwrap_or(have).clamp(3, 20))
@@ -11438,6 +11576,37 @@ fn slide_named(message: &str, slides: usize) -> Option<usize> {
     item_named(message, slides, &["slide", "diapo", "transparenc"])
 }
 
+/// Whether the number at `at` is an item's place and not how many: "cambia la 3", "change number 3", "the 3 is too easy".
+/// "Las 3 primeras", "the 8 longest" and "que sean 10" are totals. A set of six was written again as three for "la 3".
+fn numbers_an_item(words: &[&str], at: usize) -> bool {
+    let before = |back: usize| at.checked_sub(back).map(|i| words[i]).unwrap_or_default();
+    let next = words.get(at + 1).copied();
+    // "la 1" is the first; "la una" and "the one" are no numbers here.
+    if words.get(at).is_none_or(|w| count_word(w).is_none_or(|n| n < 2 && *w != "1")) {
+        return false;
+    }
+    match before(1) {
+        "number" | "numero" | "num" | "nº" | "nr" | "nummer" => true,
+        // One of them, by its article. A day has it too: "para el 3", "el 3 de mayo".
+        "la" | "le" => true,
+        "el" => next != Some("de") && !matches!(before(2), "para" | "per" | "desde" | "fins" | "hasta"),
+        // English has one article for one and for several: what follows tells them apart.
+        "the" | "change" | "replace" | "swap" | "redo" | "fix" => next.is_none_or(|w| {
+            matches!(w, "for" | "to" | "with" | "by" | "into" | "about" | "is" | "isnt" | "has" | "and" | "because" | "please" | "pls" | "again" | "instead" | "so" | "it")
+        }),
+        _ => false,
+    }
+}
+
+/// How many, said as a bare number in a short ask: "que sean 10", "the 8 longest" (v153, d17: 4 -> 3 for 8).
+fn bare_total(message: &str) -> Option<usize> {
+    let plain = crate::routing::normalize(message);
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    // "Cambia las tarjetas 2 y 5" names two, by their numbers.
+    let places = (0..words.len()).any(|at| numbers_an_item(&words, at)) || numbers_joined(&plain, 40).len() >= 2;
+    (words.len() <= 8 && !places).then(|| words.iter().find_map(|w| count_word(w))).flatten().filter(|n| *n >= 2)
+}
+
 /// The item of a card a change names: "question 2", "la pregunta 4", "q3",
 /// "card 5", "la tarjeta 2", "the last question". One-based.
 fn item_named(message: &str, len: usize, item_words: &[&str]) -> Option<usize> {
@@ -11453,6 +11622,9 @@ fn item_named(message: &str, len: usize, item_words: &[&str]) -> Option<usize> {
         .join(" ");
     let words: Vec<&str> = spaced.split_whitespace().collect();
     let slides = len;
+    // "cambia la 3 por una pregunta más difícil": by its place alone. Two places are not one item.
+    let places: Vec<usize> = (0..words.len()).filter(|at| numbers_an_item(&words, *at)).filter_map(|at| count_word(words[at])).collect();
+    let by_its_place = places.first().copied().filter(|n| places.len() == 1 && *n <= len);
     // "la tercera té massa text", "the third one is too long": the place alone names it (v155, d03).
     let Some(at) = words.iter().position(|w| item_words.iter().any(|i| w.starts_with(i))) else {
         const ORDINAL: &[(&str, usize)] = &[
@@ -11460,6 +11632,9 @@ fn item_named(message: &str, len: usize, item_words: &[&str]) -> Option<usize> {
             ("cuarta", 4), ("quarta", 4), ("fifth", 5), ("quinta", 5), ("cinquena", 5), ("sixth", 6), ("sexta", 6), ("sisena", 6), ("seventh", 7),
             ("septima", 7), ("setena", 7), ("eighth", 8), ("octava", 8), ("vuitena", 8),
         ];
+        if !places.is_empty() {
+            return by_its_place;
+        }
         if words.len() > 12 || words.iter().any(|w| matches!(*w, "time" | "vez" | "vegada" | "fois" | "place" | "lugar")) {
             return None;
         }
@@ -11471,7 +11646,7 @@ fn item_named(message: &str, len: usize, item_words: &[&str]) -> Option<usize> {
     };
     // Several slides named ("slides 2 and 3") or a count ("10 slides") is not one slide.
     if words[at].ends_with('s') && !words[at].ends_with("ss") {
-        return None;
+        return by_its_place;
     }
     let near = |w: &&str| match *w {
         "first" | "primera" | "primer" | "1st" | "premiere" | "primeira" => Some(1),
@@ -11482,7 +11657,7 @@ fn item_named(message: &str, len: usize, item_words: &[&str]) -> Option<usize> {
     };
     let after = words.get(at + 1).and_then(near);
     let before = at.checked_sub(1).and_then(|i| words.get(i)).filter(|w| w.parse::<usize>().is_err()).and_then(near);
-    after.or(before).filter(|n| (1..=slides).contains(n))
+    after.or(before).filter(|n| (1..=slides).contains(n)).or(by_its_place)
 }
 
 /// The deck after a change to one named slide: the old deck with only that slide
@@ -11567,10 +11742,59 @@ fn item_words_of(kind: &str) -> Option<(&'static str, &'static [&'static str])> 
     }
 }
 
+fn asks_to_remove_an_item(message: &str) -> bool {
+    let plain = format!(" {} ", crate::routing::normalize(message));
+    [" remove ", " delete ", " quita ", " quitala ", " borra ", " elimina ", " treu ", " tira ", " supprime ", " enleve ", " drop ", " get rid "].iter().any(|w| plain.contains(w))
+}
+
+/// One named card or question to change ("cambia la 3 por una sobre el mármol"): the engine writes that one, after the
+/// others as they stand, and the app puts it in its place. Asked for the whole set again, Gemma E2B left the old third
+/// out and went on with the fourth: that one stood there twice, the copy was dropped, and six cards were five.
+struct OneItem {
+    at: usize,
+    /// The set without it.
+    others: String,
+    /// The reply so far: the others, open for one more.
+    start: String,
+    /// Said under their message.
+    note: String,
+}
+
+impl OneItem {
+    fn named(kind: &str, set: &str, message: &str) -> Option<Self> {
+        if asks_to_remove_an_item(message) {
+            return None;
+        }
+        let (field, item_words) = item_words_of(kind)?;
+        let mut card: serde_json::Value = serde_json::from_str(set).ok()?;
+        let items = card.get_mut(field)?.as_array_mut()?;
+        let at = item_named(message, items.len(), item_words)? - 1;
+        let old = items.remove(at);
+        let others = serde_json::to_string(&card).ok()?;
+        let what = if kind == "quiz" { "question" } else { "card" };
+        let note = format!("(Write only the new {what} {}, with this change. It takes the place of: {old})", at + 1);
+        Some(Self { at, start: set_so_far(kind, &others)?, others, note })
+    }
+
+    /// The set with the item the engine wrote; None when it wrote the old one again, or one of the others.
+    fn put_in(&self, kind: &str, set: &str, reply: &str) -> Option<String> {
+        let new = added_items_written(kind, &self.others, reply)?.into_iter().next()?;
+        let mut card: serde_json::Value = serde_json::from_str(set).ok()?;
+        let old = card.get_mut(artifact_item_field(kind)?)?.as_array_mut()?.get_mut(self.at)?;
+        if *old == new {
+            return None;
+        }
+        *old = new;
+        serde_json::to_string(&card).ok()
+    }
+}
+
 /// The card after a change to one named item ("la pregunta 2 es demasiado fácil,
 /// cámbiala", "replace card 3"): the old card with only that item taken from the
 /// rewrite, or removed. A whole quiz rewritten for one easy question came back with
 /// 5 of 6 answer keys wrong (c17, 11-11).
+///
+/// A set short enough gets its new item alone (see `OneItem`); this is for the longer ones and for decks.
 fn one_item_changed(kind: &str, old_card: &str, reply: &str, message: &str) -> Option<String> {
     let (field, item_words) = item_words_of(kind)?;
     let mut old: serde_json::Value = serde_json::from_str(old_card).ok()?;
@@ -11580,12 +11804,8 @@ fn one_item_changed(kind: &str, old_card: &str, reply: &str, message: &str) -> O
     let body_start = open + "<greencube_artifact>".len();
     let close = reply[body_start..].find("</greencube_artifact>").map(|c| body_start + c)?;
     let new: serde_json::Value = serde_json::from_str(&reply[body_start..close]).ok()?;
-    let plain = format!(" {} ", crate::routing::normalize(message));
-    let removes = [" remove ", " delete ", " quita ", " quitala ", " borra ", " elimina ", " treu ", " tira ", " supprime ", " enleve ", " drop ", " get rid "]
-        .iter()
-        .any(|w| plain.contains(w));
     let items = old.get_mut(field)?.as_array_mut()?;
-    if removes {
+    if asks_to_remove_an_item(message) {
         if have < 2 {
             return None;
         }
@@ -11781,6 +12001,9 @@ fn set_with_added(kind: &str, set: &str, fresh: &[serde_json::Value]) -> Option<
 /// Said only when an engine fell short, repeating what the set already had: E2B answered "5 more questions" with the
 /// same five, and nothing was added. No message pays for it otherwise.
 const DIFFERENT_ITEMS_NOTE: &str = "(Write new ones, different from those already in the set.)";
+
+/// Said once more when the engine wrote an email of the chat again.
+const NEW_EMAIL_NOTE: &str = "(Write the email asked for in this message. Repeat an earlier one only if this message asks for the same.)";
 
 /// A new card written in answer to "add 3 more cards", while a card of its
 /// kind is being changed: its items become an addition to that card instead of
@@ -13000,33 +13223,6 @@ fn with_runaway_text_dropped(response: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// A table's cells with the empty ones between its rows left out, when rows were run together with gaps of any length
-/// between them (and perhaps one at the end): only when there is a gap and every stretch between the gaps is exactly a row
-/// wide, so a real empty cell inside a row is never taken for one.
-fn cells_between_gaps<T: Clone>(cells: &[T], width: usize, is_gap: impl Fn(&T) -> bool) -> Option<Vec<T>> {
-    if width == 0 || !cells.iter().any(&is_gap) {
-        return None;
-    }
-    let stretches: Vec<&[T]> = cells.split(|cell| is_gap(cell)).filter(|stretch| !stretch.is_empty()).collect();
-    (!stretches.is_empty() && stretches.iter().all(|stretch| stretch.len() == width)).then(|| stretches.concat())
-}
-
-/// Rows closed with empty cells past the table's width, each cut back to it: only when every row then is exactly the
-/// table's width, so a row short of a cell is never padded or merged.
-fn rows_cut_to_width<T: Clone>(rows: &[Vec<T>], width: usize, is_gap: impl Fn(&T) -> bool) -> Option<Vec<Vec<T>>> {
-    let cut: Vec<Vec<T>> = rows
-        .iter()
-        .map(|row| {
-            let mut row = row.clone();
-            while row.len() > width && row.last().is_some_and(&is_gap) {
-                row.pop();
-            }
-            row
-        })
-        .collect();
-    (width >= 2 && !cut.is_empty() && cut.iter().all(|row| row.len() == width)).then_some(cut)
-}
-
 /// The shape the screen reads as a table when no type is given (`inferArtifactType`).
 fn is_table_shaped(card: &serde_json::Value) -> bool {
     card.get("columns").is_some_and(serde_json::Value::is_array) && card.get("rows").is_some_and(serde_json::Value::is_array)
@@ -13071,38 +13267,7 @@ fn with_table_cards_repaired(response: &str) -> Option<String> {
                 mended = true;
             }
             if card.get("type").and_then(|t| t.as_str()) == Some("table") {
-                let width = card.get("columns").and_then(|c| c.as_array()).map_or(0, |c| c.len());
-                let mut regrouped = false;
-                if width >= 2 {
-                    if let Some(rows) = card.get("rows").and_then(|r| r.as_array()).cloned() {
-                        let mut cells: Vec<serde_json::Value> = rows
-                            .iter()
-                            .flat_map(|row| match row.as_array() {
-                                Some(items) => items.clone(),
-                                None => vec![row.clone()],
-                            })
-                            .collect();
-                        let misshapen = rows.iter().any(|row| row.as_array().map_or(true, |items| items.len() != width));
-                        // Rows run together with empty cells between them:
-                        // '["Purpose","Growth","Gametes","","Divisions",…]' (E4B, mitosis, 2026-10-26), and two at a
-                        // time with one at the end, or one closing every row. See `cells_between_gaps`.
-                        let is_gap = |cell: &serde_json::Value| cell.as_str().is_some_and(|text| text.trim().is_empty());
-                        if misshapen {
-                            let arrays: Option<Vec<Vec<serde_json::Value>>> = rows.iter().map(|row| row.as_array().cloned()).collect();
-                            if let Some(cut) = arrays.and_then(|arrays| rows_cut_to_width(&arrays, width, is_gap)) {
-                                cells = cut.concat();
-                            } else if let Some(kept) = cells_between_gaps(&cells, width, is_gap) {
-                                cells = kept;
-                            }
-                        }
-                        if misshapen && !cells.is_empty() && cells.len() % width == 0 {
-                            let fixed: Vec<serde_json::Value> =
-                                cells.chunks(width).map(|chunk| serde_json::Value::Array(chunk.to_vec())).collect();
-                            card["rows"] = serde_json::Value::Array(fixed);
-                            regrouped = true;
-                        }
-                    }
-                }
+                let regrouped = crate::table_card::put_right(&card, body).map(|right| card = right).is_some();
                 if mended || regrouped {
                     replaced = serde_json::to_string(&card).ok();
                 }
@@ -13307,6 +13472,10 @@ fn merge_artifact_update(kind: &str, current_json: &str, update_json: &str) -> O
             current["markdown"] = serde_json::Value::String(text);
             return serde_json::to_string(&current).ok();
         }
+    }
+    let becomes_another_kind = update["artifact"]["type"].as_str().is_some_and(|new| new != kind);
+    if kind == "table" && update["op"] != "remove" && !becomes_another_kind {
+        return serde_json::to_string(&crate::table_card::changed(&current, &update)?).ok();
     }
     let op = update.get("op")?.as_str()?;
 
@@ -14356,7 +14525,7 @@ fn build_chat_system_block(
                  NEVER build a web page or raw HTML. Make the deck 6 slides."
             } else {
                 "\n\nThis computer generates text slowly, so keep replies lean. \
-                 NEVER build a web page or raw HTML. A document, flashcards, quiz, or table artifact at most."
+                 NEVER build a web page or raw HTML. A document, flashcards or quiz artifact at most."
             }),
             // Asked for a page and has not agreed to the wait. Silence here is
             // what lets a model improvise raw HTML anyway, and then the user pays
@@ -14364,8 +14533,8 @@ fn build_chat_system_block(
             PerfTier::Sprout if wants_webpage => per_turn.push_str(
                 "\n\nThis computer generates text slowly and the user has NOT agreed \
                  to wait for a web page, so NEVER build a web page and never output \
-                 raw HTML this turn. Answer inline, or with a document, flashcards, \
-                 quiz or table if it is substantial.",
+                 raw HTML this turn. Answer inline, or with a document, flashcards \
+                 or quiz if it is substantial.",
             ),
             PerfTier::Sprout if wants_artifact && !changes_a_text => per_turn.push_str(
                 "\n\nThis computer generates text slowly, so keep replies lean and to the \
@@ -15494,6 +15663,12 @@ fn fit_with_earlier_note(
     question: &str,
     fits: &dyn Fn(&[db::StoredMessage]) -> Option<String>,
 ) -> Option<String> {
+    // Nothing was left out: the whole chat, as it is. The shorter ways below always fit too, so asked first they won.
+    if kept.len() == history.len() {
+        if let Some(prompt) = fits(kept) {
+            return Some(prompt);
+        }
+    }
     // Measuring only: the note as it was before 11-12, to compare on one build.
     if std::env::var_os("GREENCUBE_OLD_NOTE").is_some() {
         let with_note = |kept: &[db::StoredMessage]| -> Option<String> {
@@ -15897,6 +16072,9 @@ fn apply_chat_template_fitted(
         name_given_in_chat(history, new_user_message),
     );
     let mut per_turn = system.per_turn;
+    if let Some(note) = ABOUT_EMAIL.read().ok().and_then(|note| note.clone()) {
+        per_turn.push_str(&note);
+    }
     // A length asked of the card on screen: "word for word" made the engine copy it back
     // unchanged, twice ("make it 300 words again": 426, then 426, robot, 13 Nov).
     if words_asked(new_user_message).or_else(|| ArtifactInProgress::peek().filter(|card| card.kind == "document").and_then(|_| words_asked_of_document(new_user_message))).is_some() {
@@ -15951,6 +16129,8 @@ fn apply_chat_template_fitted(
         } else {
             per_turn.push_str(&format!("\n- They asked for the answer in {language}: write it in {language}."));
         }
+    } else if new_user_message.contains(CHANGED_EMAIL) {
+        // "Más corto" about an English email: the email keeps its language, whatever they write in.
     } else if let Some(name) = match crate::app_lang::of_chat(
         &typed,
         // A short follow-up shows no language ("retira a ironia"): the person's earlier
@@ -20485,6 +20665,7 @@ pub(crate) fn ensure_model_loaded(
     loaded: &Arc<Mutex<Option<LoadedState>>>,
     target_path: &str,
 ) -> Result<(), String> {
+    let wanted = crate::inference::engine_wanted();
     let mut guard = match loaded.lock() {
         Ok(guard) => guard,
         Err(e) => {
@@ -20499,6 +20680,7 @@ pub(crate) fn ensure_model_loaded(
             guard
         }
     };
+    drop(wanted);
     // A GPU failure leaves the resident copy poisoned for this run: load it
     // again (the flag makes that load skip the card).
     let needs_reload = guard.as_ref().map_or(true, |ls| ls.path != target_path)
@@ -36689,11 +36871,17 @@ fn code_offer_context(prompt: &str, flavor: PromptFlavor, in_code_project: bool)
 /// fix something. Works with Online off — the router is local maths.
 fn code_offer_applies(prompt: &str, flavor: PromptFlavor, in_code_project: bool) -> bool {
     code_offer_context(prompt, flavor, in_code_project)
+        && !only_addresses(prompt)
         && !asks_why_code_does_this(prompt)
         && matches!(
             crate::routing::classify(prompt),
             Some((crate::routing::Route::Code, _))
         )
+}
+
+/// Nothing but email addresses: who an email goes to, not a project. The router reads "ana@example.com" as code.
+fn only_addresses(prompt: &str) -> bool {
+    !prompt.trim().is_empty() && prompt.split_whitespace().all(|word| !crate::mail_agent::addresses_in(word).is_empty())
 }
 
 /// "Why does my code print None??" with four lines of it is a question about
@@ -37477,6 +37665,8 @@ pub(crate) fn asked_item_count(message: &str) -> Option<u32> {
             .or_else(|| NUMBER_WORDS.iter().find(|(w, _)| *w == word).map(|(_, n)| *n))
             .filter(|n| (2..=40).contains(n))
     };
+    // "Cambia la 3 por una pregunta más difícil" asks for no three questions.
+    let count_at = |at: usize| number(words[at]).filter(|_| !numbers_an_item(&words, at));
     // "5 tarjetas", or up to two words between: "5 flash cards", "10 quiz
     // questions", "3 multiple-choice questions" ("multiple choice" is two
     // words once normalized: the 3 was missed and a 1-question quiz kept,
@@ -37486,12 +37676,12 @@ pub(crate) fn asked_item_count(message: &str) -> Option<u32> {
         .enumerate()
         .filter(|(_, word)| ITEMS.contains(*word))
         .find_map(|(i, _)| {
-            (1..=3).filter_map(|back| i.checked_sub(back)).find_map(|j| number(words[j]))
+            (1..=3).filter_map(|back| i.checked_sub(back)).find_map(count_at)
         })
         // "ponme 3 para practicar", "give me 5 more to practise": made a quiz of 6 (long-chat set L02, m81 Cube 2B).
         .or_else(|| {
             (0..words.len()).find_map(|at| {
-                let n = number(words[at])?;
+                let n = count_at(at)?;
                 let next = if words.get(at + 1).is_some_and(|w| ["mas", "more", "mes"].contains(w)) { at + 2 } else { at + 1 };
                 let to = words.get(next)?;
                 let verb = words.get(next + 1)?;
@@ -37506,9 +37696,9 @@ pub(crate) fn asked_item_count(message: &str) -> Option<u32> {
             if !words.iter().any(|word| ITEMS.contains(word)) {
                 return None;
             }
-            let found: Vec<usize> = (0..words.len()).filter(|at| number(words[*at]).is_some()).collect();
+            let found: Vec<usize> = (0..words.len()).filter(|at| count_at(*at).is_some()).collect();
             let [at] = found.as_slice() else { return None };
-            (*at == 0 || !NAMES_A_THING.contains(&words[*at - 1])).then(|| number(words[*at])).flatten()
+            (*at == 0 || !NAMES_A_THING.contains(&words[*at - 1])).then(|| count_at(*at)).flatten()
         })
 }
 
@@ -39171,10 +39361,12 @@ pub(crate) fn generate_channel_agent_reply(
     expressive: bool,
 ) -> Result<String, String> {
     let state = app.state::<AppState>();
+    let wanted = crate::inference::engine_wanted();
     let mut loaded_guard = state
         .loaded
         .lock()
         .map_err(|e| format!("Model lock error: {e}"))?;
+    drop(wanted);
     if loaded_guard.is_none() {
         *loaded_guard = Some(load_active_chat_model(app).map_err(|e| e.to_string())?);
     }
@@ -41255,30 +41447,6 @@ fn most_relevant_excerpt(text: &str, terms: &[String], limit: usize) -> String {
 }
 
 
-/// A table card as a Markdown table under its bold title, so it reads in the
-/// reply like any table. None for anything that is not a table card.
-fn table_as_markdown(card: &serde_json::Value) -> Option<String> {
-    if card["type"] != "table" {
-        return None;
-    }
-    let cell = |v: &serde_json::Value| v.as_str().unwrap_or_default().replace('|', "\\|").replace('\n', " ");
-    let columns: Vec<String> = card["columns"].as_array()?.iter().map(cell).collect();
-    let mut lines = vec![format!("**{}**", cell(&card["title"])), String::new()];
-    lines.push(format!("| {} |", columns.join(" | ")));
-    lines.push(format!("|{}", " --- |".repeat(columns.len())));
-    for row in card["rows"].as_array()? {
-        let cells: Vec<String> = row.as_array()?.iter().map(cell).collect();
-        lines.push(format!("| {} |", cells.join(" | ")));
-    }
-    // A table that follows it (the F2 square under the F1).
-    if let Some(then) = card.get("then").and_then(table_as_markdown) {
-        lines.push(String::new());
-        lines.push(then);
-    }
-    Some(lines.join("\n"))
-}
-
-
 #[cfg(test)]
 mod one_message_probe {
     /// What code alone decides for the messages in GC_PROBE (one per line), run by hand.
@@ -41355,11 +41523,11 @@ mod table_text_tests {
     #[test]
     fn a_punnett_square_reads_as_a_table_in_the_reply() {
         let card = crate::punnett::square_to_show("Cross two heterozygous plants, Tt x Tt", false).unwrap();
-        let text = super::table_as_markdown(&card).unwrap();
+        let text = crate::chat_table::as_markdown(&card).unwrap();
         assert!(text.starts_with("**Punnett square: Tt × Tt (1 TT : 2 Tt : 1 tt)**\n\n| ♀ \\ ♂ | T | t |\n| --- | --- | --- |\n"), "{text}");
         assert!(text.contains("| T | TT | Tt |") && text.contains("| t | Tt | tt |"), "{text}");
         // A drawing stays a card.
-        assert!(super::table_as_markdown(&serde_json::json!({"type": "graph"})).is_none());
+        assert!(crate::chat_table::as_markdown(&serde_json::json!({"type": "graph"})).is_none());
     }
 }
 
@@ -41980,7 +42148,7 @@ fn open_surface_native(
 /// or the app ends up quoting one engine's speed while another writes the reply.
 #[cfg(test)]
 mod kept_documents_tests {
-    use super::{asks_to_change_a_card, cells_between_gaps, file_blocks, only_thinking, table_title_from_columns, with_card_labels_removed, with_table_cards_repaired};
+    use super::{asks_to_change_a_card, cells_between_gaps, file_blocks, only_thinking, with_card_labels_removed, with_table_cards_repaired};
 
     #[test]
     fn a_greeting_card_is_no_flashcard() {
@@ -42352,14 +42520,6 @@ mod kept_documents_tests {
     }
 
     #[test]
-    fn a_table_without_a_heading_is_named_from_its_columns() {
-        let cols = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(table_title_from_columns(&cols(&["Feature", "Mitosis", "Meiosis"]), false), "Mitosis vs Meiosis");
-        assert_eq!(table_title_from_columns(&cols(&["País", "Capital", "Población aproximada"]), true), "País, capital y población aproximada");
-        assert_eq!(table_title_from_columns(&cols(&["Característica", "Animal", "Vegetal"]), true), "Animal vs Vegetal");
-    }
-
-    #[test]
     fn a_plain_question_is_not_a_card_change() {
         assert!(!asks_to_change_a_card("¿qué artículo reconoce el derecho a la huelga?"));
         assert!(!asks_to_change_a_card("what year did the French Revolution start?"));
@@ -42378,35 +42538,6 @@ mod kept_documents_tests {
         assert_eq!(found[1], ("b.txt".to_string(), "B".to_string()));
         assert!(file_blocks("no files here").is_empty());
     }
-}
-
-/// A table with no heading of its own is named from its columns, not "Table":
-/// "Feature | Mitosis | Meiosis" is "Mitosis vs Meiosis" (a card titled just
-/// "Table", robot 2026-10-23), "País | Capital | Población" is
-/// "País, capital y población".
-fn table_title_from_columns(columns: &[String], spanish: bool) -> String {
-    const ROW_LABELS: &[&str] = &[
-        "feature", "features", "aspect", "aspects", "characteristic", "category", "criteria", "criterion", "property",
-        "caracteristica", "caracteristicas", "aspecto", "aspectos", "categoria", "criterio", "propiedad", "",
-    ];
-    let fallback = if spanish { "Tabla" } else { "Table" }.to_string();
-    let clean: Vec<String> = columns.iter().map(|c| c.trim().to_string()).collect();
-    let Some(first) = clean.first() else { return fallback };
-    let compared = &clean[1..];
-    let title = if ROW_LABELS.contains(&crate::routing::normalize(first).as_str()) && (2..=3).contains(&compared.len()) {
-        compared.join(" vs ")
-    } else {
-        let mut names: Vec<String> = clean.iter().filter(|c| !c.is_empty()).cloned().collect();
-        for name in names.iter_mut().skip(1) {
-            *name = name.to_lowercase();
-        }
-        match names.len() {
-            0 => return fallback,
-            1 => names[0].clone(),
-            n => format!("{}{}{}", names[..n - 1].join(", "), if spanish { " y " } else { " and " }, names[n - 1]),
-        }
-    };
-    if title.chars().count() > 60 { fallback } else { title }
 }
 
 /// The documents in a message, as the chat sends them:
@@ -42713,6 +42844,7 @@ pub(crate) fn preload_model_on_startup(
                 if let Some(ls) = guard.as_ref() {
                     prime_everyday_instructions(&ls.inner.backend, &ls.inner.model, &ls.path, ls.context_size);
                     prime_card_rules(&ls.inner.backend, &ls.inner.model, &ls.path, ls.context_size);
+                    crate::inference::prepare_step_sizes(&ls.inner.backend, &ls.inner.model);
                 }
             }
             Err(e) => {
@@ -45138,6 +45270,12 @@ fn reply_claims_an_artifact_change(answer: &str) -> bool {
     ]
     .iter()
     .any(|claim| lower.contains(claim))
+}
+
+/// Whether a reply says it changed a card. Only in a chat that has one: without, "the address has been updated" is a
+/// message somebody asked for, or a fact.
+fn claims_a_change_to_a_card(answer: &str, a_card_in_the_chat: bool) -> bool {
+    a_card_in_the_chat && reply_claims_an_artifact_change(answer)
 }
 
 /// The engine refusing a batch, rather than anything about the request. Both
@@ -51445,13 +51583,14 @@ pub fn list_chat_cards(conversation_id: String, state: State<'_, AppState>) -> R
 }
 
 #[tauri::command]
-pub fn save_card_note(conversation_id: String, content: String, state: State<'_, AppState>) -> Result<(), String> {
+pub fn save_card_note(conversation_id: String, content: String, by_user: Option<bool>, state: State<'_, AppState>) -> Result<(), String> {
     let content = content.trim();
     if content.is_empty() || content.len() > 20_000 {
         return Ok(());
     }
     let db = state.db.lock().map_err(|_| "The database is busy.".to_string())?;
-    db.add_message(&conversation_id, "assistant", content).map_err(|e| e.to_string())
+    let role = if by_user == Some(true) { "user" } else { "assistant" };
+    db.add_message(&conversation_id, role, content).map_err(|e| e.to_string())
 }
 
 /// The thread's own save of its reply, decided under the same lock as Stop's:
@@ -51795,9 +51934,12 @@ pub fn send_message_streaming(
     let (mail_block, scam_reply) = turn.material(which_inbox.is_some(), subscriptions_reply.is_some() || refused, last_asked_about);
     let subscriptions_reply = subscriptions_reply.or(scam_reply);
     let mail_turn = mail_block.is_some();
+    tell_about_email(&state, &typed_prompt, mail_turn);
     let writes_email = mail_block.as_deref().is_some_and(|block| {
         block.contains("<file name=\"Email to write.txt\"") || block.contains("<file name=\"Email to answer.txt\"") || block.contains("<file name=\"Email to forward.txt\"")
     });
+    // A new email or a change to one, with the email it changes; an answer to somebody's email is not (see `email_ready`).
+    let new_email = mail_block.as_deref().filter(|block| is_an_email_order(block)).map(email_to_change);
     // "Dile a Laura que el jueves no puedo" came back as "Hola Hector, le diré a Laura que no puedes" inside the card:
     // the engine read it as a message to relay. It gets what to write instead, in the person's own words.
     let prompt = match mail_block.as_deref() {
@@ -52208,6 +52350,7 @@ pub fn send_message_streaming(
                     } else {
                         db.load_messages(&conv_id_thread).unwrap_or_default()
                     };
+                    let history = emails_as_lines(history, &db.list_chat_cards(&conv_id_thread).unwrap_or_default(), writes_email.then_some(typed_prompt.as_str()));
                     let memory_query = build_memory_lookup_query(&history, &history_prompt);
                     // Phase 1: read-only retrieval of saved memories (budgeted).
                     let memories = if MEMORY_RETRIEVAL_ENABLED {
@@ -52634,7 +52777,7 @@ pub fn send_message_streaming(
             // up-front notices rather than left to be noticed later.
             let mut smaller_engine_notice: Option<String> = None;
             // A read-ahead of this chat holding the engine stops at its next piece.
-            crate::inference::CHAT_WAITING.store(true, Ordering::Relaxed);
+            let wanted = crate::inference::engine_wanted();
             // Recover from a poisoned lock (previous inference panicked while holding it).
             // We reset the model state to None so the next call gets a clean reload.
             let mut guard = match loaded.lock() {
@@ -52647,7 +52790,7 @@ pub fn send_message_streaming(
                     g
                 }
             };
-            crate::inference::CHAT_WAITING.store(false, Ordering::Relaxed);
+            drop(wanted);
 
             // Swap models only when the target file differs from what's loaded.
             let needs_reload = guard.as_ref().map_or(true, |ls| ls.path != target_path)
@@ -54035,12 +54178,7 @@ pub fn send_message_streaming(
                         let n = serde_json::from_str::<serde_json::Value>(&card.content).ok()?.get(field)?.as_array()?.len();
                         // "make it 10 qs but harder": the total asked wins (it kept 5, c19, 11-11).
                         let named = item_words_of(&card.kind).and_then(|(_, words)| item_named(&understood, n, words)).is_some();
-                        // "the 8 longest", "que sean 10": a bare total in a short ask (v153, d17: 4 -> 3 for 8).
-                        let bare_total = (crate::routing::normalize(&understood).split_whitespace().count() <= 8)
-                            .then(|| crate::routing::normalize(&understood).split_whitespace().find_map(count_word))
-                            .flatten()
-                            .filter(|t| *t >= 2);
-                        let n = asked_item_count(&understood).map(|n| n as usize).or(bare_total).filter(|n| (1..=40).contains(n) && !named).unwrap_or(n);
+                        let n = asked_item_count(&understood).map(|n| n as usize).or_else(|| bare_total(&understood)).filter(|n| (1..=40).contains(n) && !named).unwrap_or(n);
                         Some((if card.kind == "quiz" { "quiz" } else { "flashcards" }, Some(n)))
                     }
                     _ => None,
@@ -54048,10 +54186,11 @@ pub fn send_message_streaming(
             if let Some((kind, n)) = &card_rewrite {
                 log::info!("[card] the {kind} written again with the change ({n:?} items)");
             }
+            let one_item = card_rewrite.and_then(|(kind, _)| OneItem::named(kind, &ArtifactInProgress::peek()?.content, &understood));
             let rewritten_in_chat = matches!(card_rewrite, Some(("document", _))) && writing_on_screen().is_some();
             // The reply is a card from its first word.
             let opens_a_card = deck_build || doc_build || card_build.is_some() || more_slides.is_some() || (card_rewrite.is_some() && !rewritten_in_chat);
-            let artifact_start = continued_set.as_deref().unwrap_or(crate::inference::ARTIFACT_GRAMMAR_TRIGGER);
+            let artifact_start = one_item.as_ref().map(|item| item.start.as_str()).or(continued_set.as_deref()).unwrap_or(crate::inference::ARTIFACT_GRAMMAR_TRIGGER);
             if opens_a_card {
                 watch_for_refusal.set(false);
                 full_response.push_str(artifact_start);
@@ -54269,7 +54408,11 @@ pub fn send_message_streaming(
                 crate::inference::ForcedGrammar::set(if let Some((n, _)) = &more_slides {
                     crate::inference::forced_more_items_grammar("slides", Some(*n))
                 } else if let Some((kind, n)) = &card_rewrite {
-                    crate::inference::forced_artifact_grammar(kind, *n)
+                    if one_item.is_some() {
+                        crate::inference::forced_more_items_grammar(kind, Some(1))
+                    } else {
+                        crate::inference::forced_artifact_grammar(kind, *n)
+                    }
                 } else if deck_build {
                     let count = asked_slide_count(&understood);
                     let grammar = crate::inference::forced_artifact_grammar("slides", count);
@@ -54311,18 +54454,22 @@ pub fn send_message_streaming(
                 .then(|| writing_to_translate(typed_part(&understood)))
                 .flatten()
                 .and_then(|ask| render_instruction_no_think(&ls.inner.model, &ls.path, &ask).ok());
-            let generation_prompt = if opens_a_card {
+            let with_note = |note: &str| {
+                let message = prompt.trim();
+                match full_prompt.rfind(message).filter(|_| !message.is_empty()).map(|at| at + message.len()) {
+                    Some(at) => format!("{}\n\n{note}{}", &full_prompt[..at], &full_prompt[at..]),
+                    None => full_prompt.clone(),
+                }
+            };
+            let generation_prompt = if let Some(item) = &one_item {
+                format!("{}{artifact_start}", with_note(&item.note))
+            } else if opens_a_card {
                 format!("{full_prompt}{artifact_start}")
             } else if let Some(alone) = translation {
                 log::info!("[card] the text translated on its own");
                 alone
             } else {
-                let message = prompt.trim();
-                let under_it = full_prompt.rfind(message).filter(|_| !message.is_empty()).map(|at| at + message.len());
-                match only_this.zip(under_it) {
-                    Some((note, at)) => format!("{}\n\n({note}){}", &full_prompt[..at], &full_prompt[at..]),
-                    None => full_prompt.clone(),
-                }
+                only_this.map_or_else(|| full_prompt.clone(), |note| with_note(&format!("({note})")))
             };
             let mut primary_result = if look_change.is_some() || flipped.is_some() { Ok(crate::inference::StreamStop::Eos) } else { run_generation(&generation_prompt) };
             drop(_deck_grammar);
@@ -54681,6 +54828,15 @@ pub fn send_message_streaming(
                     show_again(&app, chat_generation_id, &full_response);
                 }
             }
+            // Tables stand in the chat, but for a card of an older chat that is being changed.
+            let changes_a_table_card = ArtifactInProgress::peek().is_some_and(|card| card.kind == "table");
+            if let Some(shown) = with_tables_in_the_chat(&full_response, false).filter(|_| !changes_a_table_card) {
+                log::info!("[table] shown in the chat, its rows and totals put right");
+                full_response = shown;
+                if generation_is_current() {
+                    show_again(&app, chat_generation_id, &full_response);
+                }
+            }
             if let Some(clean) = without_placeholder_cards(&full_response) {
                 log::info!("[card] a card block with no card in it (a placeholder word) was left out");
                 full_response = clean;
@@ -54960,10 +55116,36 @@ pub fn send_message_streaming(
                             full_response = fitted;
                         }
                     }
+                    // One card or question named: the new one in its place, the rest word for word. Written again once when it
+                    // is one the set has; the same again, and the set stays, and the reply says so.
+                    if let (Some(item), Some((kind, _)), Some(before)) = (&one_item, card_rewrite, ArtifactInProgress::peek()) {
+                        let changed = item.put_in(kind, &before.content, &full_response).or_else(|| {
+                            if !generation_is_current() || stop_flag.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            log::info!("[card] the new item is one the set has: asked once more");
+                            let again = format!("{}{}", with_note(&format!("{} {DIFFERENT_ITEMS_NOTE}", item.note)), item.start);
+                            let grammar = crate::inference::forced_more_items_grammar(kind, Some(1));
+                            let written = crate::inference::generate_form(&ls.inner.backend, &ls.inner.model, &again, ls.context_size, &grammar, 500).ok()?;
+                            item.put_in(kind, &before.content, &format!("{}{written}", item.start))
+                        });
+                        full_response.truncate(prefix_len.min(full_response.len()));
+                        match changed {
+                            Some(set) => {
+                                log::info!("[card] only the {kind} item named was written");
+                                full_response.push_str(&format!("<greencube_artifact>{set}</greencube_artifact>"));
+                            }
+                            None => {
+                                log::warn!("[card] the item named could not be changed; the set stays, and the reply says so");
+                                full_response.push_str(crate::app_lang::kept_broken_rewrite_note(lang_here));
+                            }
+                        }
+                    }
                     // One slide named ("Brew Haven on slide 1", "quita la diapositiva 3"):
                     // only that slide changes; the rest stay as they were, word for word.
                     // Whole-deck rewrites drifted to a narrower topic and lost slides (11-11).
                     if let Some(spliced) = card_rewrite
+                        .filter(|_| one_item.is_none())
                         .and_then(|(kind, _)| Some((kind, ArtifactInProgress::peek()?)))
                         .and_then(|(kind, before)| one_item_changed(kind, &before.content, &full_response, &understood))
                     {
@@ -55116,6 +55298,12 @@ pub fn send_message_streaming(
                     }
                     card_check!("if !full_response.contains(<greencube_artifact_update>) && ArtifactInP");
                     let tried_an_update = full_response.contains("<greencube_artifact_update>");
+                    // "I've sent the contract", "the address has been updated", "no tengo acceso a la carpeta": in an email these are
+                    // the person's words to somebody. The checks below on what the app says of itself leave it alone; one
+                    // took the only sentence out of an email and left the greeting and the goodbye.
+                    let an_email = writes_email
+                        && (new_email.is_none() || crate::email_ready::is_an_email(&plain_email_text(&full_response[prefix_len.min(full_response.len())..])));
+                    let the_app_speaks = || generation_is_current() && !an_email;
                     // "cuantas palabras max debería tener cada slide" is a question: an update
                     // the engine wrote for it was mapped onto the deck (v152, c04, 11-11).
                     // Only a real question ("how many words…?", "why is 4 c?") drops it: "q sean
@@ -55189,9 +55377,11 @@ pub fn send_message_streaming(
                         }
                     } else if (!contains_artifact_block(&full_response)
                         || same_card_again(&full_response[prefix_len.min(full_response.len())..]))
+                        && !an_email
                         && (tried_an_update
-                            || reply_claims_an_artifact_change(
+                            || claims_a_change_to_a_card(
                                 &full_response[prefix_len.min(full_response.len())..],
+                                !artifacts_here.is_empty() || ArtifactInProgress::peek().is_some(),
                             ))
                     {
                         // The same card sent back under "He corregido…": nothing changed, so it goes like no card at all
@@ -55295,7 +55485,7 @@ pub fn send_message_streaming(
                     // A card is never swapped for a search answer: "mas formal" to a study page rewrote it, then a page
                     // of search snippets (one on Andorra) replaced it.
                     card_check!("let unchecked_live_figures = can_look_up");
-                    if generation_is_current()
+                    if the_app_speaks()
                         && !contains_artifact_block(&full_response)
                         && (pretended_search
                             || unchecked_live_figures
@@ -55375,7 +55565,7 @@ pub fn send_message_streaming(
                     // The engine's own words say a picture was wanted: the offer is made, and the reply is the app's
                     // note, as when the app knew from the start.
                     card_check!("if generation_is_current()");
-                    if generation_is_current()
+                    if the_app_speaks()
                         && matches!(prompt_flavor, PromptFlavor::General)
                         && !contains_artifact_block(&full_response)
                         && !drawn_or_taught(&prompt)
@@ -55426,7 +55616,7 @@ pub fn send_message_streaming(
                     }
                     // "I have added milk to `shopping list.txt`": the app changes no file's words (see `file_change_claimed`).
                     card_check!("if generation_is_current()");
-                    if generation_is_current() && matches!(prompt_flavor, PromptFlavor::General) && folder_path.is_none() {
+                    if the_app_speaks() && matches!(prompt_flavor, PromptFlavor::General) && folder_path.is_none() {
                         let answer_start = prefix_len.min(full_response.len());
                         if !contains_artifact_block(&full_response[answer_start..]) {
                             // The file read for this turn is the one to name: Cube 4B said "to do.txt" when the chat was
@@ -55470,7 +55660,7 @@ pub fn send_message_streaming(
                     // A file was attached and the engine said it has no access to it: the
                     // file did not say, which is the honest answer.
                     card_check!("if generation_is_current() && matches!(prompt_flavor PromptFlavor::Gen");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if let Some(honest) = without_false_no_access(&prompt, &full_response[answer_start..]) {
                             rewrite_answer(&app, chat_generation_id, &mut full_response, answer_start, &honest);
@@ -55480,7 +55670,7 @@ pub fn send_message_streaming(
                     // "eso está mal" under a right answer: the answer stands, without "Disculpa si mi respuesta
                     // anterior no fue correcta".
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         let before = history_for_prompt.iter().rev().find(|m| m.role == "assistant").map(|m| m.content.clone());
                         if let Some(kept) = before.and_then(|b| without_apology_for_a_held_answer(&attachment_free_classification_text(&prompt), &b, &full_response[answer_start..])) {
@@ -55527,7 +55717,7 @@ pub fn send_message_streaming(
                     // No access to their bookings, said while Cal.com or Calendly is connected (see
                     // `without_false_no_access_to_bookings`).
                     card_check!("if generation_is_current() && history_for_prompt.iter().any(m m.role =");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         let connected = ["calcom", "calendly"].iter().any(|s| booking_slot(s).and_then(|(_, slot)| slot.lock().ok().map(|k| k.is_some())).unwrap_or(false));
                         if let Some(honest) = without_false_no_access_to_bookings(&prompt, &full_response[answer_start..], connected) {
@@ -55574,7 +55764,7 @@ pub fn send_message_streaming(
                     // then add the note once, only under a question about
                     // weather, prices, scores or news.
                     card_check!("if generation_is_current() ");
-                    if !online_switch_shown_on() && generation_is_current() {
+                    if !online_switch_shown_on() && the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if let Some(cleaned) =
                             without_model_offline_lines(&prompt, &full_response[answer_start..])
@@ -55688,7 +55878,7 @@ pub fn send_message_streaming(
                     // access" is false and goes; with nothing else said, the
                     // honest "could not find it" is the whole reply.
                     card_check!("if generation_is_current() && !mail_turn && crate::mail_actions::could");
-                    if live_search_fallback_notice.is_some() && online_lookups_active() && generation_is_current() {
+                    if live_search_fallback_notice.is_some() && online_lookups_active() && the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if let Some(cleaned) = without_no_access_claims(&full_response[answer_start..]) {
                             if cleaned.split_whitespace().count() < 8 {
@@ -55715,7 +55905,7 @@ pub fn send_message_streaming(
                     // reply means it did not this turn. Qwen said "WhatsApp está abierto ... pulsa Intro para añadir la
                     // fecha (martes, 20 de noviembre)" with nothing opened and the wrong weekday.
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         // Only when a message was asked for: "how does WhatsApp end-to-end encryption actually work?"
                         // had its explanation replaced by this line.
@@ -55760,7 +55950,7 @@ pub fn send_message_streaming(
                     // The engine saying it sent or forwarded an email: only the Send card sends, after a click. "He
                     // tomado la información... y la he enviado a pepe.lopez@example.com" with nothing sent.
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if claims_file_action(&full_response[answer_start..]) && !mail_turn {
                             crate::agent_core::set_reply_lang_in_chat(&prompt, history.iter().rev().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
@@ -55818,7 +56008,7 @@ pub fn send_message_streaming(
                     // engine's own limit taken for the app's (agent set, Cube 4B, m32, 22 Nov: "did Laura
                     // send the contract?", "tengo una cancion guardada, donde esta").
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         let mail_on = db_arc.lock().ok().is_some_and(|db| connected_mail_address(&db).is_some());
                         // Not when the question is about chats the app truly cannot read: "Could you read my WhatsApp
@@ -55869,7 +56059,7 @@ pub fn send_message_streaming(
                     // "As a text-based AI I can only describe it": the app draws, builds files and makes
                     // pictures, so that sentence goes when the rest stands alone.
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if let Some(kept) = without_text_only_claims(&full_response[answer_start..]) {
                             // "Sin embargo, puedo ofrecerte..." left first once that sentence went.
@@ -55882,7 +56072,7 @@ pub fn send_message_streaming(
                     // embargo, te lo explico...": a file attached by a loose match is no news to the person; the answer
                     // goes on.
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() {
+                    if the_app_speaks() {
                         let answer_start = prefix_len.min(full_response.len());
                         if let Some(kept) = without_file_disclaimer(&full_response[answer_start..]) {
                             rewrite_answer(&app, chat_generation_id, &mut full_response, answer_start, &kept);
@@ -55903,7 +56093,7 @@ pub fn send_message_streaming(
                     // "The next eclipse will occur on April 8, 2024", from
                     // memory: a day already gone is never the next one.
                     card_check!("if generation_is_current() ");
-                    if generation_is_current() && matches!(prompt_flavor, PromptFlavor::General) {
+                    if the_app_speaks() && matches!(prompt_flavor, PromptFlavor::General) {
                         let answer_start = prefix_len.min(full_response.len());
                         // Their own files' dates are facts, not stale memory: "when's my next exam" with the exam
                         // calendar read was replaced by "I can't check the news", in Spanish.
@@ -55981,7 +56171,29 @@ pub fn send_message_streaming(
                     card_check!("if picture_needs_bigger_computer && generation_is_current() ");
                     if writes_email && generation_is_current() {
                         let start = prefix_len.min(full_response.len());
-                        let plain = plain_email_text(&full_response[start..]);
+                        let mut plain = plain_email_text(&full_response[start..]);
+                        if let Some(before) = &new_email {
+                            let before = before.as_ref().map(|(subject, body)| (subject.as_str(), body.as_str()));
+                            let own_name = known_user_name();
+                            // Who they are may have been said some messages ago.
+                            let mut said = typed_prompt.clone();
+                            for earlier in db_arc.lock().ok().and_then(|db| db.load_messages(&conv_id_thread).ok()).unwrap_or_default().iter().filter(|m| m.role == "user") {
+                                said.push('\n');
+                                said.push_str(&earlier.content);
+                            }
+                            let asked = crate::email_ready::Asked { message: &typed_prompt, said: &said, given: &full_prompt, before, own_name: own_name.as_deref() };
+                            plain = crate::email_ready::ready(&plain, &asked);
+                            // The email before, word for word, for somebody else: asked once more. The same again is what they want.
+                            if crate::email_ready::repeats_the_last(&plain, &asked) {
+                                log::info!("[mail] the new email is one the chat has: asked once more");
+                                let stopped = || !generation_is_current() || stop_flag.load(Ordering::Relaxed);
+                                let again = crate::inference::generate_with_cancel(&ls.inner.backend, &ls.inner.model, &with_note(NEW_EMAIL_NOTE), 900, ls.context_size, stopped);
+                                let again = again.map(|again| crate::email_ready::ready(&plain_email_text(&again), &asked)).unwrap_or_default();
+                                if !stopped() && crate::new_email::opens_with_a_subject(&again) {
+                                    plain = again;
+                                }
+                            }
+                        }
                         if plain != full_response[start..] {
                             rewrite_answer(&app, chat_generation_id, &mut full_response, start, &plain);
                         }
@@ -55995,6 +56207,7 @@ pub fn send_message_streaming(
                             &understood,
                             &full_response[prefix_len.min(full_response.len())..],
                             ls.context_size,
+                            changes_the_table_in_the_chat(&history, &understood),
                         ) {
                             full_response.truncate(prefix_len.min(full_response.len()));
                             full_response.push_str(&card);
@@ -56002,6 +56215,14 @@ pub fn send_message_streaming(
                                 full_response.push_str(&deck_sources_note());
                             }
                             show_again(&app, chat_generation_id, &full_response);
+                        }
+                    }
+                    card_check!("if generation_is_current() && !tried_an_update && !writes_email ");
+                    if generation_is_current() && !tried_an_update && !writes_email && !changes_a_table_card {
+                        let start = prefix_len.min(full_response.len());
+                        if let Some(shown) = with_tables_in_the_chat(&full_response[start..], true) {
+                            log::info!("[table] shown in the chat with a heading for every cell");
+                            rewrite_answer(&app, chat_generation_id, &mut full_response, start, &shown);
                         }
                     }
                     // A card and a question in one message: the question gets its answer above the card. "What's the
@@ -56133,7 +56354,7 @@ pub fn send_message_streaming(
                             }
                             log::info!("[labelled] drew the {template} from the app's own template");
                             // In the reply itself: a table as a table, a drawing as a card the chat shows in place.
-                            let drawn = table_as_markdown(&card).unwrap_or_else(|| format!("<greencube_artifact>{card}</greencube_artifact>"));
+                            let drawn = crate::chat_table::as_markdown(&card).unwrap_or_else(|| format!("<greencube_artifact>{card}</greencube_artifact>"));
                             full_response.push_str(&format!("\n\n{drawn}"));
                             show_again(&app, chat_generation_id, &full_response);
                         }
@@ -56393,7 +56614,7 @@ pub fn send_message_streaming(
                                     full_response.push_str(&kept);
                                 }
                                 // In the reply itself: a table as a table, a drawing as a card the chat shows in place.
-                                let drawn = table_as_markdown(&card).unwrap_or_else(|| format!("<greencube_artifact>{card}</greencube_artifact>"));
+                                let drawn = crate::chat_table::as_markdown(&card).unwrap_or_else(|| format!("<greencube_artifact>{card}</greencube_artifact>"));
                                 full_response.push_str(&format!("\n\n{drawn}"));
                                 show_again(&app, chat_generation_id, &full_response);
                                 helpful_drew = true;
@@ -59835,17 +60056,41 @@ fn run_download(
     Ok(())
 }
 
+/// Whether both paths lead to the same file, however each is written (Windows ignores case).
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Delete an engine's file. An engine reads from its file while it is loaded, and until it lets
+/// go the disk space does not come back (Windows 11, 24 Dec) and its memory stays taken: if this
+/// one is in memory it goes first, and nothing can load it again until the file is gone. Waits
+/// for an answer that is being written. A file that is already gone counts as deleted: the page
+/// was closed and Remove pressed again while the first removal waited.
+fn delete_engine_file(loaded: &Mutex<Option<LoadedState>>, path: &std::path::Path) -> Result<(), String> {
+    let wanted = crate::inference::engine_wanted();
+    let mut engine = loaded.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    drop(wanted);
+    if engine.as_ref().is_some_and(|resident| is_same_file(std::path::Path::new(&resident.path), path)) {
+        log::info!("Letting go of the engine in memory: its file is being removed");
+        *engine = None;
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Failed to delete model file: {e}")),
+        _ => Ok(()),
+    }
+}
+
 /// Delete a downloaded model from disk (GGUF file, any split parts, and mmproj if present).
-#[tauri::command]
-pub fn delete_model(model_id: String) -> Result<(), String> {
+/// Off the window's own thread: it may have to wait for an answer to end.
+#[tauri::command(async)]
+pub fn delete_model(model_id: String, state: State<AppState>) -> Result<(), String> {
     if model_id.starts_with("custom:") {
         let (path, _) = crate::models::resolve_model_by_id(&model_id)
             .ok_or_else(|| format!("Custom model '{model_id}' is not installed"))?;
         if !path.starts_with(crate::models::models_dir()) {
             return Err("Custom models outside GreenCube's folder are never deleted automatically.".to_string());
         }
-        std::fs::remove_file(&path).map_err(|e| format!("Failed to delete model file: {e}"))?;
-        return Ok(());
+        return delete_engine_file(&state.loaded, &path);
     }
     let model = crate::models::MODELS
         .iter()
@@ -59855,7 +60100,7 @@ pub fn delete_model(model_id: String) -> Result<(), String> {
     let path = crate::models::installed_path(model)
         .ok_or_else(|| format!("Model '{}' is not installed", model_id))?;
 
-    std::fs::remove_file(&path).map_err(|e| format!("Failed to delete model file: {e}"))?;
+    delete_engine_file(&state.loaded, &path)?;
 
     for (part_name, _, _) in crate::models::extra_split_parts(model) {
         let part_path = path
@@ -59875,6 +60120,69 @@ pub fn delete_model(model_id: String) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod remove_engine_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_the_same_however_its_path_is_written() {
+        let folder = std::env::temp_dir().join(format!("greencube-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (one, other) = (folder.join("one.gguf"), folder.join("other.gguf"));
+        std::fs::write(&one, b"1").unwrap();
+        std::fs::write(&other, b"1").unwrap();
+        assert!(is_same_file(&one, &folder.join(".").join("one.gguf")));
+        #[cfg(windows)]
+        assert!(is_same_file(&one, &folder.join("ONE.GGUF")));
+        assert!(!is_same_file(&one, &other), "same content, another file");
+        assert!(!is_same_file(&one, &folder.join("gone.gguf")));
+        // With no engine in memory only the file asked for goes.
+        let nothing = Mutex::new(None);
+        delete_engine_file(&nothing, &one).unwrap();
+        assert!(!one.exists() && other.exists());
+        assert!(delete_engine_file(&nothing, &one).is_ok(), "already gone is gone");
+        assert!(delete_engine_file(&nothing, &folder).is_err(), "a real failure is still told");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// GC_ENGINE_TO_REMOVE: a COPY of an engine's file. It is deleted.
+    /// GC_ENGINE_TO_KEEP: another engine's file. It stays, and stays loaded.
+    #[test]
+    #[ignore]
+    fn the_engine_in_memory_can_be_removed() {
+        let (Ok(copy), Ok(keep)) = (std::env::var("GC_ENGINE_TO_REMOVE"), std::env::var("GC_ENGINE_TO_KEEP")) else { return };
+        let loaded = Arc::new(Mutex::new(None));
+        ensure_model_loaded(&loaded, &copy).unwrap();
+        let free = || {
+            let disks = sysinfo::Disks::new_with_refreshed_list();
+            let on = disks.iter().filter(|disk| std::path::Path::new(&copy).starts_with(disk.mount_point()));
+            on.map(|disk| disk.available_space()).max().unwrap_or(0)
+        };
+        let (size, before) = (std::fs::metadata(&copy).unwrap().len(), free());
+        // An answer is being written: the removal waits for it.
+        let answering = loaded.lock().unwrap();
+        let (engine, path) = (loaded.clone(), copy.to_uppercase());
+        let removal = std::thread::spawn(move || delete_engine_file(&engine, std::path::Path::new(&path)));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!removal.is_finished() && std::path::Path::new(&copy).exists(), "it did not wait");
+        drop(answering);
+        removal.join().unwrap().unwrap();
+        assert!(!std::path::Path::new(&copy).exists());
+        assert!(loaded.lock().unwrap().is_none());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let back = free().saturating_sub(before);
+        println!("disk space back: {} of {} MB", back >> 20, size >> 20);
+        assert!(back > size / 2, "the disk space did not come back");
+
+        // Removing another engine's file leaves the one in memory alone.
+        ensure_model_loaded(&loaded, &keep).unwrap();
+        std::fs::write(&copy, b"another engine").unwrap();
+        delete_engine_file(&loaded, std::path::Path::new(&copy)).unwrap();
+        assert!(!std::path::Path::new(&copy).exists());
+        assert!(loaded.lock().unwrap().as_ref().is_some_and(|engine| engine.path == keep));
+    }
 }
 
 /// Safely upgrade and replace an older model with a newer recommended one:
@@ -60501,10 +60809,12 @@ fn classify_intent_inner(
         return "chat".to_string();
     }
 
+    let wanted = crate::inference::engine_wanted();
     let guard = match loaded.lock() {
         Ok(g) => g,
         Err(_) => return keyword_route_fallback(&sanitized).to_string(),
     };
+    drop(wanted);
     let Some(ls) = guard.as_ref() else {
         return keyword_route_fallback(&sanitized).to_string();
     };
@@ -64619,6 +64929,30 @@ what is this".to_string() },
         assert!(small.lines().count() <= 4, "{small}");
     }
 
+    /// From the third question on, the oldest question and answer became a cut note with the window almost empty.
+    #[test]
+    fn a_chat_that_fits_goes_whole() {
+        let msg = |id: i64, role: &str, content: String| db::StoredMessage { id, role: role.to_string(), content };
+        let notes = (1..=12).map(|n| format!("Line {n} of the notes: the library opens at {n} on the day number {n}.")).collect::<Vec<_>>().join("\n");
+        let history = vec![
+            msg(1, "user", format!("Sum this up:\n{notes}")),
+            msg(2, "assistant", "FIRST ANSWER about the library.".to_string()),
+            msg(3, "user", "and on day 3?".to_string()),
+            msg(4, "assistant", "At 3.".to_string()),
+            msg(5, "user", "and on day 4?".to_string()),
+            msg(6, "assistant", "At 4.".to_string()),
+        ];
+        for length in [4, 6] {
+            let fitted = apply_chat_template_fitted(
+                None, &history[..length], "and on day 11?", &[], &[], "qwen-test.gguf", PromptFlavor::General, 32_768, false, None, Some(&fake_token_count),
+            );
+            assert_eq!(fitted.history_dropped, 0);
+            assert!(fitted.prompt.contains("FIRST ANSWER"), "{length} messages: the first answer is there");
+            assert!(fitted.prompt.contains(&notes), "{length} messages: the pasted notes are whole");
+            assert!(!fitted.prompt.contains("no longer fit"), "{length} messages: no note about messages left out");
+        }
+    }
+
     #[test]
     fn roomy_window_keeps_history_verbatim() {
         let history = vec![
@@ -64692,6 +65026,8 @@ what is this".to_string() },
             "what's the capital of France",
             "explain photosynthesis",
             "is it going to rain",
+            // Tables stand in the chat.
+            "compare mitosis and meiosis in a table",
         ] {
             assert!(!wants_artifact_instructions(plain), "artifact: {plain}");
             assert!(!wants_webpage_instructions(plain), "webpage: {plain}");
@@ -64700,7 +65036,6 @@ what is this".to_string() },
         for card in [
             "make me flashcards on the periodic table",
             "write me a revision plan for next week",
-            "compare mitosis and meiosis in a table",
         ] {
             assert!(
                 wants_artifact_instructions(card),
@@ -65173,7 +65508,6 @@ what is this".to_string() },
             "Hazme 5 tarjetas de estudio sobre la fotosíntesis.",
             "Crea 10 tarjetas con países europeos y sus capitales.",
             "Hazme un test de 5 preguntas sobre el sistema solar.",
-            "Haz una tabla con los planetas, su tamaño y su distancia al sol.",
             "Hazme una guía de estudio sobre la Revolución Industrial.",
         ] {
             assert!(wants_artifact_instructions(asked), "{asked}");
@@ -65614,7 +65948,6 @@ what is this".to_string() },
             "make it a doc",
             "give me a docx",
             "write me a study guide on mitosis",
-            "a table comparing mitosis and meiosis",
         ] {
             assert!(super::names_an_artifact(container), "{container}");
         }
@@ -69704,6 +70037,8 @@ summarise this");
         // A question about a snippet is answered here (graders, 2026-11-05).
         assert!(!offer("python question why does my code print None??\n\ndef add(a, b):\n    print(a + b)\n\nx = add(2, 3)\nprint(x)", General, false));
         assert!(super::asks_why_code_does_this("por que no funciona mi bucle for en python"));
+        assert!(super::only_addresses("Pete.Cousin@example.org") && super::only_addresses("ana@example.com, leo@example.net"));
+        assert!(!super::only_addresses("a contact page for ana@example.com") && !super::only_addresses(""));
         assert!(!super::asks_why_code_does_this("hazme un juego en python y explica como funciona"));
     }
 
@@ -72467,17 +72802,10 @@ mod backup_source_tests {
         assert!(super::card_in_another_wrapper("```json\n{\"name\": \"x\"}\n```").is_none());
         assert!(super::card_in_another_wrapper("Here is the answer {not json}").is_none());
 
-        let table = "Here is a comparison:\n\n| Feature | Mitosis | Meiosis |\n| :--- | :--- | :--- |\n| Purpose | Growth and repair | Sexual reproduction |\n| Divisions | One | Two |\n";
-        let card = super::table_card_from_text("Make a table comparing mitosis and meiosis.", table).expect("a table card");
-        assert!(card.contains("\"columns\":[\"Feature\",\"Mitosis\",\"Meiosis\"]"), "{card}");
-        assert!(card.contains("[\"Divisions\",\"One\",\"Two\"]") && card.contains("\"title\":\"Here is a comparison\""), "{card}");
         // A study guide with its quotes left unescaped is still a document.
         let loose = "<document>\n{\n\"type\": \"document\",\n\"title\": \"Causes of World War I\",\n\"markdown\": \"# Causes\\n\\nThe Balkans were called the \"powder keg of Europe\".\\n\"\n}\n</document>";
         let card = super::card_in_another_wrapper(loose).expect("a repaired document");
         assert!(card.contains("powder keg of Europe") && card.contains("\"title\":\"Causes of World War I\""), "{card}");
-        // Not asked for a table: a table in an answer stays text.
-        assert!(super::table_card_from_text("compare mitosis and meiosis", table).is_none());
-        assert!(super::table_card_from_text("Haz una tabla con los planetas", table).is_some());
     }
 
     #[test]
@@ -72566,12 +72894,74 @@ mod backup_source_tests {
         assert_eq!(super::asked_row_count("what are the 5 largest countries?"), None);
         assert_eq!(super::asked_row_count("table of my shopping: bread 3, milk 12, eggs 4, apples 6"), None);
         assert_eq!(super::table_rows_written("The periodic table has 118 elements."), None);
+        assert_eq!(super::table_rows_written("Here:\n\n| Shelf | Holds |\n|---|---|\n| Top | jam |\n| Low | tins |"), Some(2));
+        for (asked, rows) in [
+            ("a table with 3 columns", None),
+            ("table of what a boiler costs over 8 years", None),
+            ("the best tents under the 90 euros in a table", None),
+            ("una tabla de comidas para 6 personas", None),
+            ("una taula de rutes de 15 km", None),
+            ("table with the 12 months of the year", Some(12)),
+            ("una tabla con las 4 semanas de febrero", Some(4)),
+            ("give me 6 islands in a table", Some(6)),
+            ("4 oldest bridges, as a table", Some(4)),
+        ] {
+            assert_eq!(super::asked_row_count(asked), rows, "{asked}");
+        }
+        assert_eq!(super::asked_row_count("add 2 columns to the table"), None);
+        assert_eq!(super::asked_row_count("fes una taula amb cinc fruites"), Some(5));
+        assert!(super::asks_for_a_table("fes-me una taula de fruites"));
         let grammar = crate::inference::forced_artifact_grammar("table", Some(5));
         assert!(grammar.starts_with("root ::= table"), "{grammar}");
-        assert!(grammar.contains(r#"row "," row "," row "," row "," row "]}""#), "{grammar}");
+        assert!(grammar.contains(r#"(row2 "," row2 "," row2 "," row2 "," row2 | row3 ","#), "{grammar}");
         // A cell cannot run on to the size cap.
-        assert!(grammar.contains(r#"row ::= "[" celltext ("," celltext)* "]""#), "{grammar}");
+        assert!(grammar.contains(r#"row2 ::= "[" celltext "," celltext "]""#), "{grammar}");
         assert!(grammar.contains("cardchar{1,160}"), "{grammar}");
+    }
+
+    #[test]
+    fn a_table_becomes_another_table_or_another_kind_of_card() {
+        let now = r#"{"type":"table","title":"Jobs","columns":["Who","Job"],"rows":[["Kim","cook"],["Bo","wash"]]}"#;
+        let after = |artifact: &str| super::merge_artifact_update("table", now, &format!(r#"{{"op":"rewrite","artifact":{artifact}}}"#));
+        assert!(after(r#"{"type":"document","title":"Jobs","markdown":"Kim cooks, Bo washes."}"#).unwrap().contains("Kim cooks"));
+        assert!(after(r#"{"columns":["Who","Job"],"rows":[["Kim","wash"],["Bo","cook"]]}"#).unwrap().contains(r#""title":"Jobs""#));
+        assert!(!super::merge_artifact_update("table", now, r#"{"op":"remove","index":1}"#).unwrap().contains("Kim"));
+    }
+
+    #[test]
+    fn a_change_after_a_table_in_the_chat_is_for_that_table() {
+        let said = |role: &str, content: &str| crate::db::StoredMessage { id: 0, role: role.into(), content: content.into() };
+        let table = "| Shelf | Holds |\n|---|---|\n| Top | jam and honey |\n| Low | tins |";
+        let about = |reply: &str, message: &str| {
+            super::is_for_the_table_in_the_chat(&[said("user", "x"), said("assistant", reply)], &format!(" {} ", crate::routing::normalize(message)))
+        };
+        assert!(about(table, "sort it by shelf"));
+        let long = format!("{}\n\n{table}", "The cellar is cold and dry, so most food keeps well there. ".repeat(5));
+        assert!(about(&long, "add a row for the middle shelf") && !about(&long, "make it harder"));
+        assert!(!about("Two shelves.", "add a row"));
+        let changes = |message: &str| super::changes_the_table_in_the_chat(&[said("user", "x"), said("assistant", table)], message);
+        assert!(changes("take row 2 out of the table") && changes("make the table for 3 kitchens") && changes("en la taula posa 9 a dalt"));
+        assert!(!changes("make a table of 4 jams"));
+    }
+
+    #[test]
+    fn a_table_goes_into_the_chat_added_up() {
+        let card = r#"<greencube_artifact>{"type":"table","title":"Tins","columns":["Shelf","Tins"],"rows":[["Top","4"],["Low","5"],["Total","8"]]}</greencube_artifact>"#;
+        assert_eq!(super::with_tables_in_the_chat(card, false).unwrap(), "**Tins**\n\n| Shelf | Tins |\n| --- | --- |\n| Top | 4 |\n| Low | 5 |\n| Total | 9 |");
+    }
+
+    #[test]
+    fn a_table_whose_rows_do_not_fit_is_no_table_yet() {
+        let card = |rows: &str| format!(r#"{{"type":"table","title":"T","columns":["F","A","B"],"rows":{rows}}}"#);
+        let tagged = |rows: &str| format!("<greencube_artifact>{}</greencube_artifact>", card(rows));
+        let two_of_three = r#"[{"front":"p","back":"1"},{"front":"q","back":"2"}]"#;
+        assert_eq!((super::table_rows_written(&tagged(two_of_three)), !super::tables_written(&tagged(two_of_three)).is_empty()), (None, true));
+        assert_eq!(super::table_rows_written(&tagged(r#"[["p","1","2","q","3","4"],[",",","]]"#)), Some(2));
+        // In a wrapper of the engine's own: the card when it can be put right, else written again.
+        let wrapped = |rows: &str| super::card_in_another_wrapper(&format!("```json\n{}\n```", card(rows)));
+        assert_eq!(wrapped(two_of_three), None);
+        let shown = wrapped(r#"[{"front":"p","back":"1","front":"2"},["q","3","4"]]"#).expect("put right");
+        assert_eq!(super::tables_written(&shown)[0]["rows"], serde_json::json!([["p", "1", "2"], ["q", "3", "4"]]));
     }
 
     #[test]
@@ -72800,6 +73190,43 @@ mod history_reaches_the_engine {
 
     fn msg(id: i64, role: &str, content: &str) -> StoredMessage {
         StoredMessage { id, role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn a_card_is_changed_only_while_it_is_talked_about() {
+        assert!(super::card_still_talked_about(2, 2), "right under it");
+        assert!(super::card_still_talked_about(2, 4), "one exchange later");
+        assert!(!super::card_still_talked_about(2, 6), "other things came since");
+    }
+
+    #[test]
+    fn older_emails_on_cards_become_one_line_and_the_newest_stays() {
+        let card = |to: &str, body: &str| (0, 0, serde_json::json!({ "kind": "mail", "to": to, "subject": "Keys", "body": body, "status": "draft" }).to_string());
+        let first = "Subject: Keys\n\nHi Bo,\n\nThe keys are here.";
+        let second = "Subject: Keys\n\nHi Cy,\n\nCome at six.";
+        let h = vec![msg(1, "user", "tell bo"), msg(2, "assistant", first), msg(3, "user", "tell cy"), msg(4, "assistant", second), msg(5, "assistant", "Keys are made of brass.")];
+        let cards = [card("bo@example.com", "Hi Bo,\n\nThe keys are here."), card("cy@example.com", "Hi Cy,\n\nCome at six.")];
+        let c = super::emails_as_lines(h.clone(), &cards, None);
+        assert_eq!(c[1].content, "[a mail was made here: \"Keys\", to bo@example.com]");
+        assert_eq!((c[3].content.as_str(), c[4].content.as_str()), (second, "Keys are made of brass."));
+        assert_eq!(super::emails_as_lines(h.clone(), &[], None)[1].content, first, "no card: an answer like any other");
+        // The next email: only the newest one is in sight, or one whose person the ask names.
+        let left = |ask: &str| super::emails_as_lines(h.clone(), &cards, Some(ask)).iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(left("one more to di@example.com, thank her for the book"), [3, 4, 5]);
+        assert_eq!(left("the same as Bo's, to di@example.com"), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_change_of_the_email_on_the_card_carries_that_email() {
+        let card = |kind: &str| serde_json::json!({ "kind": kind, "to": "bo@example.com", "subject": "Keys", "body": "Hi Bo,\n\nThe keys are here.", "status": "draft" });
+        let order = super::changed_email_file(&card("mail")).unwrap();
+        assert!(super::is_an_email_order(&order) && order.contains("To: bo@example.com\nSubject: Keys\n\nHi Bo,\n\nThe keys are here."));
+        assert_eq!(super::email_to_change(&order), Some(("Keys".to_string(), "Hi Bo,\n\nThe keys are here.".to_string())));
+        assert_eq!(super::email_to_change(&super::new_email_file(&["bo@example.com".to_string()], false)), None);
+        assert!(super::changed_email_file(&card("whatsapp")).is_none());
+        let forwarded = serde_json::json!({ "kind": "mail", "to": "bo@example.com", "subject": "Fwd: Rent", "body": format!("See below.\n\n{}\nFrom: Cy\n\nThe rent goes up.", super::FORWARDED) });
+        let order = super::changed_email_file(&forwarded).unwrap();
+        assert!(order.contains("See below.") && !order.contains("The rent goes up."), "only the note is written again");
     }
 
     #[test]
@@ -73158,6 +73585,51 @@ mod one_slide_changes {
         assert!(out.contains("HARD b?") && out.contains(r#""question":"a?""#) && out.contains(r#""question":"c?""#));
         assert_eq!(super::item_named("explain q3", 5, &["question"]), Some(3));
         assert_eq!(super::item_named("make it 10 questions", 5, &["question"]), None);
+    }
+
+    #[test]
+    fn a_named_card_is_written_alone_and_put_in_its_place() {
+        let set = r#"{"type":"flashcards","title":"Rivers","cards":[{"front":"Ebro","back":"Spain, to the sea at Deltebre"},{"front":"Seine","back":"France, through Paris"},{"front":"Tiber","back":"Italy, through Rome"}]}"#;
+        let item = super::OneItem::named("flashcards", set, "cambia la 2 por una sobre el Danubio").expect("one card");
+        assert_eq!(item.at, 1);
+        assert!(item.start.contains("Ebro") && item.start.contains("Tiber") && !item.start.contains("Seine") && item.start.ends_with(','), "{}", item.start);
+        assert!(item.note.contains("card 2") && item.note.contains("Seine"), "{}", item.note);
+        let reply = |card: &str| format!("{}{card}]}}</greencube_artifact>", item.start);
+        let changed = item.put_in("flashcards", set, &reply(r#"{"front":"Danube","back":"Ten countries, to the Black Sea"}"#)).expect("changed");
+        let cards: serde_json::Value = serde_json::from_str(&changed).unwrap();
+        let fronts: Vec<&str> = cards["cards"].as_array().unwrap().iter().map(|card| card["front"].as_str().unwrap()).collect();
+        assert_eq!(fronts, ["Ebro", "Danube", "Tiber"]);
+        // One of the others again, or the old one: no change, and never a card fewer.
+        assert_eq!(item.put_in("flashcards", set, &reply(r#"{"front":"Tiber","back":"Italy, through Rome"}"#)), None);
+        assert_eq!(item.put_in("flashcards", set, &reply(r#"{"front":"Seine","back":"France, through Paris"}"#)), None);
+        assert!(super::OneItem::named("flashcards", set, "make them harder").is_none(), "the whole set");
+        assert!(super::OneItem::named("flashcards", set, "quita la 2").is_none(), "done by code");
+        assert!(super::OneItem::named("slides", OLD, "make slide 2 shorter").is_none(), "decks are written whole");
+    }
+
+    #[test]
+    fn a_place_in_the_set_is_not_how_many() {
+        let named = |ask: &str| super::item_named(ask, 6, &["card", "tarjeta"]);
+        for ask in ["cambia la 4 por una de volcanes", "canvia la 4, massa facil", "change number 4 to one about rain", "swap the 4 for something harder", "the 4 is too easy", "rehaz la cuatro", "change 4 to one about ice"] {
+            assert_eq!((named(ask), super::bare_total(ask)), (Some(4), None), "{ask}");
+        }
+        for (ask, total) in [("que sean 5", 5), ("the 5 longest", 5), ("las 4 primeras", 4), ("make it 5", 5), ("solo las 3 mas dificiles", 3), ("cut it to 4", 4)] {
+            assert_eq!((named(ask), super::bare_total(ask)), (None, Some(total)), "{ask}");
+        }
+        assert_eq!(named("cambia la 1 por una de rios"), Some(1));
+        // The item's word comes after its number: still a place, and no number of cards.
+        for ask in ["canvia la 4 por una tarjeta de volcanes", "swap number 4 for a card on ice", "replace the 4 with an easier card", "cambia la 4 por 2 tarjetas de rios"] {
+            assert_eq!(named(ask), Some(4), "{ask}");
+        }
+        for ask in ["canvia la 4 por una tarjeta de volcanes", "swap number 4 for a card on ice", "replace the 4 with an easier card"] {
+            assert_eq!((super::asked_item_count(ask), super::bare_total(ask)), (None, None), "{ask}");
+        }
+        assert_eq!(named("in card 2 change the 5 to 6"), Some(2), "its own number comes first");
+        assert_eq!((named("cambia las tarjetas 2 y 5"), super::asked_item_count("cambia las tarjetas 2 y 5"), super::bare_total("cambia las tarjetas 2 y 5")), (None, None, None));
+        // Two places are neither one item nor a total: the set keeps its size.
+        assert_eq!((named("cambia la 2 y la 5"), super::bare_total("cambia la 2 y la 5")), (None, None));
+        assert_eq!(named("lo necesito para el 3"), None, "a day");
+        assert_eq!(named("change the 9 for another"), None, "there are six");
     }
 }
 
@@ -74163,6 +74635,33 @@ mod p_m176_tests {
         assert_eq!(super::answer_in_a_third_language("com es diu 'República Dominicana' en francès", "En français, on dit République dominicaine, comme dans les livres de géographie."), None);
         assert_eq!(super::answer_in_a_third_language("quins paisos formen part de l'Amèrica Central?", "Los países de América Central son Belice, Costa Rica, El Salvador, Guatemala, Honduras, Nicaragua y Panamá."), None);
         assert_eq!(super::answer_in_a_third_language("explica'm què és la fotosíntesi de manera fàcil", "<greencube_artifact>{}</greencube_artifact>"), None);
+    }
+}
+
+#[cfg(test)]
+mod card_change_tests {
+    #[test]
+    fn without_a_card_nothing_was_changed_on_one() {
+        for said in ["Hi Bo, the address has been updated.", "La hora se ha cambiado: ahora es a las 8.", "The border has been changed twice."] {
+            assert!(!super::claims_a_change_to_a_card(said, false), "{said}");
+        }
+        assert!(super::claims_a_change_to_a_card("I've updated question 3 of the quiz.", true));
+        assert_eq!(super::without_change_claims("I've updated question 3 of the quiz. Good luck!"), "Good luck!");
+    }
+}
+
+#[cfg(test)]
+mod no_translation_tests {
+    #[test]
+    fn an_answer_in_the_language_typed_stays() {
+        for (typed, answer) in [
+            ("Schwimmt Eis, weil es leichter als Wasser ist?", "Ja, das Eis ist leichter, und deshalb schwimmt es oben auf dem Wasser."),
+            ("combien d'oeufs dans l'omelette d'hier", "Il y a trois oeufs, et une omelette pour deux est faite avec des oeufs frais."),
+            ("uns fehlt Mehl, geht es per Hand", "Ja, das geht auch, und der Teig ist nicht schlechter als mit der Maschine."),
+            ("hi Jo, does Li know the plan", "Yes, Li knows the plan and will be there with the others by noon."),
+        ] {
+            assert_eq!(super::answer_in_a_third_language(typed, answer), None, "{typed}");
+        }
     }
 }
 
