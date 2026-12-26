@@ -594,7 +594,8 @@ fn their_address(settings: &Path) -> Option<String> {
     Some(format!("Your own settings send this agent to {address}, not to {PROVIDER_NAME}. To use {PROVIDER_NAME}, take ANTHROPIC_BASE_URL out of {}.", settings.display()))
 }
 
-/// A profile of its own beside the person's settings, used only when asked for by name.
+/// A profile of its own beside the person's settings, used only when asked for by name. It asks before a command it is
+/// not sure of: left to itself, a Codex never set up before refuses those without a word (0.180, 26 Dec).
 fn setup_codex(given: &Given) -> Result<Told, String> {
     let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
     save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given))?;
@@ -610,7 +611,9 @@ fn codex_profile(given: &Given) -> String {
         "# Written by GreenCube, for Codex inside GreenCube.\n\
          model = \"{MODEL_ID}\"\n\
          model_provider = \"{PROVIDER_ID}\"\n\
-         model_context_window = {}\n\n\
+         model_context_window = {}\n\
+         approval_policy = \"on-request\"\n\
+         sandbox_mode = \"workspace-write\"\n\n\
          [model_providers.{PROVIDER_ID}]\n\
          name = \"{PROVIDER_NAME}\"\n\
          base_url = \"{}\"\n\
@@ -757,6 +760,7 @@ mod tests {
         let (session, provider) = profile.split_once("[model_providers.greencube]\n").unwrap();
         assert!(session.lines().any(|line| line == "model_provider = \"greencube\""));
         assert!(session.lines().any(|line| line == "model_context_window = 32768"));
+        assert!(session.lines().any(|line| line == "approval_policy = \"on-request\""));
         assert!(provider.lines().any(|line| line == "base_url = \"http://127.0.0.1:8484/v1\""));
         assert!(provider.lines().any(|line| line == "wire_api = \"responses\""));
     }
