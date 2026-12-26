@@ -1,10 +1,10 @@
 # GreenCube
 
-Run AI models on your PC. GreenCube is a Windows app for local LLMs that adapts to your computer: it measures your hardware, suggests a model that fits and sets it up to run the best way it can. Pick another of the 24 built-in models, bring any GGUF file, or connect your coding agent through a local OpenAI-style server. Everything runs on your computer.
+Run AI models on your PC, **free for personal use with no account needed**. GreenCube is a desktop app for Windows and Linux that adapts to your computer: it measures your hardware, suggests a model that fits and sets it up to run the best way it can. Pick another of the 24 built-in models, bring any GGUF file, or connect your coding agent through a local OpenAI-style server. Everything runs on your computer.
 
 The engine underneath is [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
-**[greencube.app](https://greencube.app)** · **[Local AI Index](https://greencube.app/local-ai-index)** (free speed data from real PCs) · **[What runs on my PC?](https://greencube.app/what-you-get)**
+**[Download Free (Windows & Linux)](https://greencube.app/download)** · **[GitHub Releases](https://github.com/greencube-ai/greencube/releases/latest)** · **[Local AI Index](https://greencube.app/local-ai-index)** (free speed data from real PCs) · **[What runs on my PC?](https://greencube.app/what-you-get)**
 
 ## What it does
 
@@ -32,16 +32,16 @@ Only apps on your computer can reach it, and requests from web pages are refused
 
 We test models on real PCs and graphics cards and publish the results for free: tokens per second, memory use, and which models fit. Browse it at [greencube.app/local-ai-index](https://greencube.app/local-ai-index).
 
-## Get GreenCube
+## Get GreenCube (Free for personal use)
 
-- **Official installer, €19.99 once** from [greencube.app](https://greencube.app): signed Windows installer, automatic updates, ready-made CPU, Vulkan and CUDA engines, fast model downloads. 15-day full refund, no subscription.
+- **Windows (`.exe`) and Linux (`.AppImage` / `.deb`), free with no account needed:** download the official signed installer from **[greencube.app/download](https://greencube.app/download)** or **[GitHub Releases](https://github.com/greencube-ai/greencube/releases/latest)**. Includes automatic updates, ready-made CPU, Vulkan and CUDA engines, and fast model downloads.
+- **macOS:** coming soon. Leave your email on [greencube.app/download](https://greencube.app/download) to be notified.
 - **Build it yourself, free for personal use**, from this repository (steps below).
-
-Linux: the app builds on Ubuntu in our CI. Official Linux packages are coming.
+- **Support our work:** GreenCube is free for personal use. If it helps you, you can support the project at [greencube.app/support](https://greencube.app/support). Using GreenCube for a company or team? Email `support@greencube.app`.
 
 ## Why the code is public
 
-When an app says your chats and files stay on your computer, you should be able to check. Read every line, audit every network call, and build it yourself. The [license](LICENSE.md) is source-available, similar to Aseprite: building it for yourself is fine; sharing builds or selling a copy is not.
+When an app says your chats and files stay on your computer, you should be able to check. Read every line, audit every network call, and build it yourself. The [license](LICENSE.md) is source-available: free for personal use (both official installers and building from source); sharing modified builds or unlicensed commercial use is not allowed.
 
 ## Build from source (personal use)
 

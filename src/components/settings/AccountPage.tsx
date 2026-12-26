@@ -29,6 +29,7 @@ interface AccountGate {
 
 const REFUND_DAYS = 15;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SUPPORT_URL = "https://greencube.app/support";
 
 interface Trouble {
   text: string;
@@ -58,6 +59,7 @@ async function readLicence(): Promise<{ status: EntitlementStatus; boughtAt: Dat
 }
 
 export default function AccountPage() {
+  const [enforcementEnabled, setEnforcementEnabled] = useState(false);
   const [email, setEmail] = useState<string | null>(null);
   const [provider, setProvider] = useState<string | null>(null);
   // What this PC knew before asking anyone (the offline licence).
@@ -89,19 +91,36 @@ export default function AccountPage() {
     invoke<AccountGate>("get_account_gate")
       .then((gate) => {
         if (!alive) return;
+        setEnforcementEnabled(gate.enforcement_enabled);
         setCachedEntitled(gate.entitled);
-      })
-      .catch(() => {});
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
-        if (!alive) return;
-        const user = data.session?.user;
-        if (user?.email) {
-          setEmail(user.email);
-          setProvider(user.app_metadata?.provider ?? null);
-          void check(user.email);
+        if (!gate.enforcement_enabled) {
+          // Existing signed-in buyers still see their email locally without
+          // triggering any unnecessary server calls for new free users.
+          supabase.auth
+            .getSession()
+            .then(({ data }) => {
+              if (!alive) return;
+              const user = data.session?.user;
+              if (user?.email) {
+                setEmail(user.email);
+                setProvider(user.app_metadata?.provider ?? null);
+              }
+            })
+            .catch(() => {});
+          return;
         }
+        supabase.auth
+          .getSession()
+          .then(({ data }) => {
+            if (!alive) return;
+            const user = data.session?.user;
+            if (user?.email) {
+              setEmail(user.email);
+              setProvider(user.app_metadata?.provider ?? null);
+              void check(user.email);
+            }
+          })
+          .catch(() => {});
       })
       .catch(() => {});
     const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -205,6 +224,49 @@ export default function AccountPage() {
   const refundOpen = !refundUntil || refundUntil.getTime() > Date.now();
   const providerName =
     provider === "google" ? "Google" : provider === "azure" ? "Microsoft" : provider === "email" ? t("your email") : null;
+
+  if (!enforcementEnabled) {
+    return (
+      <>
+        <PageTitle>{t("Account")}</PageTitle>
+        <Lead>{t("Your copy of GreenCube.")}</Lead>
+
+        <Card>
+          {email ? (
+            <Row
+              label={<span className="break-all">{email}</span>}
+              sub={providerName ? t("Signed in with {provider}", { provider: providerName }) : t("Signed in")}
+            >
+              <Btn onClick={() => void handleSignOut()} disabled={busy}>
+                {t("Sign out")}
+              </Btn>
+            </Row>
+          ) : null}
+          <Row
+            label={t("Free for personal use")}
+            sub={t("No account needed. Everything runs locally on this PC with no usage limits and no subscription.")}
+          >
+            <Chip ok>{t("Active")}</Chip>
+          </Row>
+          <Row
+            label={t("Support GreenCube")}
+            sub={t("GreenCube is free. If it helps you, you can support our work with an optional coffee.")}
+          >
+            <Btn
+              onClick={() =>
+                void invoke("open_external_url", { url: SUPPORT_URL }).catch((error) =>
+                  setProblem({ text: t("We couldn't open the support page."), detail: rawError(error) }),
+                )
+              }
+            >
+              {t("Support GreenCube")}
+            </Btn>
+          </Row>
+          {problem && <Problem detail={problem.detail}>{problem.text}</Problem>}
+        </Card>
+      </>
+    );
+  }
 
   return (
     <>
