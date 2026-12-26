@@ -568,26 +568,42 @@ fn setup_pi(given: &Given) -> Result<Told, String> {
 /// which it cannot know for a model that is not its maker's. It sends nothing but the questions, and those come here.
 fn setup_claude(given: &Given) -> Result<Told, String> {
     let ours = || MODEL_ID.to_string();
-    Ok(Told::in_terminal(vec![
+    let folder = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"));
+    let mut told = Told::in_terminal(vec![
         ("ANTHROPIC_BASE_URL", given.origin().to_string()),
         ("ANTHROPIC_AUTH_TOKEN", API_KEY.to_string()),
         ("ANTHROPIC_DEFAULT_HAIKU_MODEL", ours()),
         ("ANTHROPIC_DEFAULT_SONNET_MODEL", ours()),
         ("ANTHROPIC_DEFAULT_OPUS_MODEL", ours()),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", ours()),
         ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", given.window.to_string()),
         ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", given.output().to_string()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".to_string()),
         // Its first line changes with every version: without it the prompt already read is found again.
         ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0".to_string()),
-    ]))
+    ]);
+    told.note = their_address(&folder.join("settings.json"));
+    Ok(told)
+}
+
+/// An address in the person's own settings is stronger than the terminal's: their questions would go there, not here.
+fn their_address(settings: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(settings).ok()?;
+    let theirs = serde_json::from_str::<Value>(&text).ok()?;
+    let address = theirs["env"]["ANTHROPIC_BASE_URL"].as_str()?;
+    Some(format!("Your own settings send this agent to {address}, not to {PROVIDER_NAME}. To use {PROVIDER_NAME}, take ANTHROPIC_BASE_URL out of {}.", settings.display()))
 }
 
 /// A profile of its own beside the person's settings, used only when asked for by name.
 fn setup_codex(given: &Given) -> Result<Told, String> {
     let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
     save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given))?;
-    Ok(Told::default())
+    // Without a key it asks the person to sign in first.
+    Ok(Told::in_terminal(vec![(CODEX_KEY, API_KEY.to_string())]))
 }
+
+/// The name Codex reads the key by.
+const CODEX_KEY: &str = "GREENCUBE_API_KEY";
 
 fn codex_profile(given: &Given) -> String {
     format!(
@@ -598,7 +614,8 @@ fn codex_profile(given: &Given) -> String {
          [model_providers.{PROVIDER_ID}]\n\
          name = \"{PROVIDER_NAME}\"\n\
          base_url = \"{}\"\n\
-         wire_api = \"responses\"\n",
+         wire_api = \"responses\"\n\
+         env_key = \"{CODEX_KEY}\"\n",
         given.window, given.base_url
     )
 }
@@ -713,6 +730,18 @@ mod tests {
         assert_eq!(value(&goose, "OPENAI_HOST").as_deref(), Some("http://127.0.0.1:8484"));
         let qwen = setup_qwen(&given(65_536)).unwrap();
         assert_eq!(value(&qwen, "OPENAI_BASE_URL").as_deref(), Some("http://127.0.0.1:8484/v1"));
+    }
+
+    #[test]
+    fn an_address_in_their_own_settings_is_said() {
+        let folder = std::env::temp_dir().join(format!("gc-agents-{}", uuid::Uuid::new_v4().simple()));
+        let path = folder.join("settings.json");
+        save(&path, r#"{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}"#).unwrap();
+        assert!(their_address(&path).unwrap().contains("https://gateway.example"));
+        save(&path, r#"{"model":"theirs"}"#).unwrap();
+        assert_eq!(their_address(&path), None);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(their_address(&path), None);
     }
 
     #[test]
