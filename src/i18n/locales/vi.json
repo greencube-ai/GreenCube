@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "Nhẹ và nhanh hơn mô hình đề xuất — kém hơn một chút.",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "Thông minh hơn nhiều mà vẫn nhanh: quá lớn cho card đồ họa, nhưng phần lớn nằm yên trong bộ nhớ cho đến khi cần.",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "Thông minh hơn và chậm hơn: quá lớn cho card đồ họa, nên một phần chạy trên bộ xử lý.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B của Meta trong tệp nhỏ hơn. Mạnh về lập trình, cho card đồ họa 16 GB.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B của Meta. Mạnh về lập trình, cho card đồ họa 24 GB.",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "Nặng hơn và thông minh hơn một chút so với mô hình đề xuất — chạy chậm hơn trên PC của bạn.",
   "Needs a stronger computer": "Cần máy mạnh hơn",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "Thông minh hơn, nhưng cần khoảng {ram} GB RAM — nhiều hơn máy này có.",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Bảng ngay trong trò chuyện.** Yêu cầu một bảng và bảng hiện ngay trong câu trả lời, kể cả sau khi bạn sửa.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Hết email này đến email khác.** Khi đã kết nối Gmail, mỗi email bạn yêu cầu có thẻ riêng với nút Gửi.",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Nhớ những gì bạn dán.** Dán một văn bản dài rồi hỏi lại về nó sau đó trong trò chuyện.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Bảng và sửa mã nhanh hơn.** Một số mô hình viết chúng nhanh hơn trên card đồ họa của bạn. Với card NVIDIA, GreenCube tải bộ máy mới một lần, chạy nền.",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B của Meta trong tệp nhỏ hơn. Mạnh về lập trình, cho card đồ họa 16 GB.",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B của Meta. Mạnh về lập trình, cho card đồ họa 24 GB."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Bảng và sửa mã nhanh hơn.** Một số mô hình viết chúng nhanh hơn trên card đồ họa của bạn. Với card NVIDIA, GreenCube tải bộ máy mới một lần, chạy nền."
 }

@@ -705,6 +705,8 @@
   "Lighter and faster than the recommended model — a little less capable.": "Легче и быстрее рекомендуемой модели — немного менее способная.",
   "Much smarter, and still quick: too big for your graphics card, but most of it sits in memory unused until it's needed.": "Намного умнее и всё равно быстрая: слишком велика для вашей видеокарты, но большая её часть лежит в памяти без дела, пока не понадобится.",
   "Smarter, and slower: too big for your graphics card, so part of it runs on your processor.": "Умнее, но медленнее: слишком велика для вашей видеокарты, поэтому часть работает на процессоре.",
+  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B от Meta в файле поменьше. Силён в программировании, для видеокарт на 16 ГБ.",
+  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B от Meta. Силён в программировании, для видеокарт на 24 ГБ.",
   "Heavier and a bit smarter than the recommended model — runs slower on your PC.": "Тяжелее и немного умнее рекомендуемой — на вашем ПК работает медленнее.",
   "Needs a stronger computer": "Нужен компьютер помощнее",
   "Smarter, but needs about {ram} GB RAM — more than this computer has.": "Умнее, но нужно около {ram} ГБ RAM — больше, чем есть у этого компьютера.",
@@ -1718,7 +1720,5 @@
   "**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it.": "**Таблицы в чате.** Попросите таблицу, и она появится прямо в ответе, в том числе после изменений.",
   "**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button.": "**Письмо за письмом.** Если подключён Gmail, каждое письмо получает свою карточку с кнопкой «Отправить».",
   "**It keeps what you paste.** Paste a long text and ask about it again later in the chat.": "**Помнит то, что вы вставили.** Вставьте длинный текст и спросите о нём снова позже в чате.",
-  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Таблицы и правки кода быстрее.** Некоторые модели пишут их быстрее на вашей видеокарте. С картой NVIDIA GreenCube один раз скачает новый движок в фоне.",
-  "Meta's 30B in a smaller file. Strong at coding, for 16 GB graphics cards.": "30B от Meta в файле поменьше. Силён в программировании, для видеокарт на 16 ГБ.",
-  "Meta's 30B. Strong at coding, for 24 GB graphics cards.": "30B от Meta. Силён в программировании, для видеокарт на 24 ГБ."
+  "**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background.": "**Таблицы и правки кода быстрее.** Некоторые модели пишут их быстрее на вашей видеокарте. С картой NVIDIA GreenCube один раз скачает новый движок в фоне."
 }
