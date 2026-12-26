@@ -3,7 +3,7 @@
 //! meaning. Two lists of words decided before, one for the screen and one for the engine, and disagreed: "too cold, warm
 //! it up a little" was a change for neither.
 
-use crate::card_reply_weights::{BIAS, COPY_BIAS, COPY_WEIGHTS, IN_TEXT_BIAS, IN_TEXT_WEIGHTS, MOVE_BIAS, MOVE_WEIGHTS, WEIGHTS};
+use crate::card_reply_weights::{BIAS, COPY_BIAS, COPY_WEIGHTS, IN_TEXT_BIAS, IN_TEXT_WEIGHTS, MOVE_AND_CHANGE_BIAS, MOVE_AND_CHANGE_WEIGHTS, MOVE_BIAS, MOVE_WEIGHTS, WEIGHTS};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reply {
@@ -43,11 +43,17 @@ pub fn says_an_address(message: &str) -> bool {
 /// Whether a message with an address in it means what these weights were trained on. Nothing is guessed at without the
 /// meaning model.
 fn about_the_address(message: &str, bias: f32, weights: &[f32; 768], floor: f32) -> bool {
-    !crate::mail_agent::addresses_in(message).is_empty()
-        && crate::embed_router::for_classifier(&crate::new_email::with_one_address(message)).is_some_and(|vector| {
-            let score = bias + weights.iter().zip(&vector).map(|(w, x)| w * x).sum::<f32>();
-            1.0 / (1.0 + (-score).exp()) >= floor
-        })
+    address_scores(message, bias, weights).is_some_and(|sure| sure >= floor)
+}
+
+/// How sure it is; None without an address in it, or without the meaning model.
+fn address_scores(message: &str, bias: f32, weights: &[f32; 768]) -> Option<f32> {
+    if crate::mail_agent::addresses_in(message).is_empty() {
+        return None;
+    }
+    let vector = crate::embed_router::for_classifier(&crate::new_email::with_one_address(message))?;
+    let score = bias + weights.iter().zip(&vector).map(|(w, x)| w * x).sum::<f32>();
+    Some(1.0 / (1.0 + (-score).exp()))
 }
 
 fn from(vector: &[f32]) -> Reply {
@@ -143,21 +149,25 @@ fn changes_it_too(message: &str, floor: f32) -> bool {
         })
 }
 
-/// How sure "no, to ana@example.com" has to be when a change to the text follows it.
-const MOVE_AND_CHANGE_FLOOR: f32 = 0.8;
+/// How sure "not Ben, ana@example.com, and shorter" has to be.
+const MOVE_AND_CHANGE_FLOOR: f32 = 0.65;
 
 /// Who the waiting email goes to from now on when a message moves it and changes its text too: "not Ben, ana@example.com,
-/// and cut it to one line" wrote "Hi Ana," on the card to Ben. The words up to the address say the one, those after it the
-/// other; read as a whole they drown each other.
+/// and cut it to one line" wrote "Hi Ana," on the card to Ben.
 pub fn moves_and_changes(message: &str, goes_to: &str) -> Option<String> {
-    let to = another_address(&crate::mail_agent::addresses_in(message), goes_to)?;
-    let (move_it, _) = around_the_address(message);
     let both = message.split_whitespace().count() <= MOST_WORDS
-        && about_the_address(move_it, MOVE_BIAS, &MOVE_WEIGHTS, MOVE_AND_CHANGE_FLOOR)
-        && !about_the_address(move_it, COPY_BIAS, &COPY_WEIGHTS, FLOOR)
-        && !about_the_address(move_it, IN_TEXT_BIAS, &IN_TEXT_WEIGHTS, FLOOR)
-        && changes_it_too(message, FLOOR);
-    both.then_some(to)
+        && about_the_address(message, MOVE_AND_CHANGE_BIAS, &MOVE_AND_CHANGE_WEIGHTS, MOVE_AND_CHANGE_FLOOR)
+        && !about_the_address(message, COPY_BIAS, &COPY_WEIGHTS, FLOOR);
+    if both { a_change_goes_to(message, goes_to) } else { None }
+}
+
+/// Who the waiting email goes to when a message was heard as a change to it: an address typed is where it goes or is
+/// said in its text, and what is not likely said there is where it goes. Never guessed at without the meaning model.
+pub fn a_change_goes_to(message: &str, goes_to: &str) -> Option<String> {
+    let to = another_address(&crate::mail_agent::addresses_in(message), goes_to)?;
+    let (up_to_it, _) = around_the_address(message);
+    let not_said = |words: &str| address_scores(words, IN_TEXT_BIAS, &IN_TEXT_WEIGHTS).is_some_and(|sure| sure < FLOOR);
+    (not_said(message) && not_said(up_to_it)).then_some(to)
 }
 
 /// Whether "now Hugo's" asks for more than his email as it is: "but shorter", "and say he can sleep here". `name` is his.
@@ -203,22 +213,23 @@ pub fn changed_card(prompt: String, body: String, to: String, moved_from: Option
 #[tauri::command(async)]
 pub fn card_reply(prompt: String, goes_to: Option<String>, state: tauri::State<'_, crate::commands::AppState>) -> (&'static str, Option<String>) {
     let addresses = crate::mail_agent::addresses_in(&prompt);
-    if let Some((goes_to, to)) = goes_to.and_then(|goes_to| another_address(&addresses, &goes_to).map(|to| (goes_to, to))) {
+    let new = goes_to.as_deref().and_then(|goes_to| another_address(&addresses, goes_to).map(|to| (goes_to, to)));
+    if let Some((goes_to, to)) = new {
         // First the copy: "send it to Ana the same way" sounds like both, and moved, the email no longer goes to the first.
         if copies_it(&prompt) {
             return ("copy_to", Some(to));
         }
+        if let Some(to) = moves_and_changes(&prompt, goes_to) {
+            return ("change", Some(to));
+        }
         if moves_it(&prompt) {
             return ("to_another", Some(to));
-        }
-        if let Some(to) = moves_and_changes(&prompt, &goes_to) {
-            return ("change", Some(to));
         }
     }
     let own = state.db.lock().ok().and_then(|db| crate::commands::address_mail_is_sent_from(&db));
     match for_whom(to_the_card(&prompt), &addresses, own.as_deref()) {
         Reply::Other => ("other", None),
-        Reply::Change => ("change", None),
+        Reply::Change => ("change", goes_to.and_then(|goes_to| a_change_goes_to(&prompt, &goes_to))),
         Reply::ToThemselves => ("to_themselves", own),
         Reply::Send => ("send", None),
     }
@@ -263,6 +274,7 @@ mod tests {
         assert!(!moves_it("no, to eva@example.org"), "never guessed without the meaning model");
         assert!(!copies_it("the same to eva@example.org"));
         assert_eq!(moves_and_changes("no, to eva@example.org, and shorter", goes_to), None);
+        assert_eq!(a_change_goes_to("shorter, to eva@example.org", goes_to), None);
     }
 
     #[test]

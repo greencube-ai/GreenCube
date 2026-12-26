@@ -29,7 +29,11 @@ impl Turn<'_> {
         // email: "and one to ana@example.com" is no change of the one before.
         let next_email = block.as_deref().is_some_and(is_an_email_order) && (!mail_agent::addresses_in(self.prompt).is_empty() || self.one_of_several().is_some());
         let card = if next_email { None } else { waiting() };
-        if let Some(card) = card {
+        if let Some(mut card) = card {
+            let to = card["to"].as_str().filter(|_| card["kind"] == "mail").and_then(|to| crate::card_reply::a_change_goes_to(self.typed, to));
+            if let Some(to) = to {
+                card["to"] = to.into();
+            }
             log_activity("mail", "an edit of the card on screen: nothing else read".to_string());
             return (changed_email_file(&card), scam_reply);
         }
