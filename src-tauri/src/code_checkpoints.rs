@@ -275,7 +275,7 @@ fn open_checkpoint_repository(workspace_path: &str) -> Result<CheckpointReposito
     }
 
     let supplied = Path::new(workspace_path);
-    let workspace = git_compatible_path(
+    let workspace = ordinary_path(
         fs::canonicalize(supplied)
             .map_err(|error| format!("Could not open the checkpoint workspace: {error}"))?,
     );
@@ -302,7 +302,7 @@ fn open_checkpoint_repository(workspace_path: &str) -> Result<CheckpointReposito
         }
     }
 
-    let canonical_git_dir = git_compatible_path(
+    let canonical_git_dir = ordinary_path(
         fs::canonicalize(&git_dir)
             .map_err(|error| format!("Could not open the workspace Git directory: {error}"))?,
     );
@@ -336,10 +336,11 @@ fn open_checkpoint_repository(workspace_path: &str) -> Result<CheckpointReposito
 }
 
 #[cfg(windows)]
-fn git_compatible_path(path: PathBuf) -> PathBuf {
+pub(crate) fn ordinary_path(path: PathBuf) -> PathBuf {
     // `std::fs::canonicalize` returns Win32 verbatim paths. Git for Windows
-    // rejects those when they are passed to `--git-dir`, even though ordinary
-    // filesystem APIs accept them.
+    // rejects those when they are passed to `--git-dir`, and programs that name
+    // a folder after the project fail on the `?`, even though ordinary filesystem
+    // APIs accept them.
     let value = path.to_string_lossy();
     if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))
@@ -351,7 +352,7 @@ fn git_compatible_path(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn git_compatible_path(path: PathBuf) -> PathBuf {
+pub(crate) fn ordinary_path(path: PathBuf) -> PathBuf {
     path
 }
 
@@ -392,7 +393,7 @@ fn find_git_executable() -> Result<PathBuf, String> {
             let Ok(canonical) = fs::canonicalize(&candidate) else {
                 continue;
             };
-            let canonical = git_compatible_path(canonical);
+            let canonical = ordinary_path(canonical);
             let Ok(metadata) = fs::metadata(&canonical) else {
                 continue;
             };
@@ -453,7 +454,7 @@ fn create_empty_global_git_config() -> Result<PathBuf, String> {
                     })?;
                 set_private_file_permissions(&config)?;
                 return fs::canonicalize(config)
-                    .map(git_compatible_path)
+                    .map(ordinary_path)
                     .map_err(|error| {
                         format!("Could not secure the private Git configuration: {error}")
                     });
@@ -587,7 +588,7 @@ fn validate_repository_storage(repository: &CheckpointRepository) -> Result<(), 
         ),
         (&repository.no_hooks_dir, "disabled hooks directory"),
     ] {
-        let canonical = git_compatible_path(fs::canonicalize(path).map_err(|error| {
+        let canonical = ordinary_path(fs::canonicalize(path).map_err(|error| {
             format!("Could not resolve {description} inside the Git directory: {error}")
         })?);
         if !canonical.starts_with(&repository.git_dir) {
@@ -628,7 +629,7 @@ fn audit_git_metadata_tree(repository: &CheckpointRepository) -> Result<(), Stri
             }
 
             let canonical =
-                git_compatible_path(fs::canonicalize(&path).map_err(|error| {
+                ordinary_path(fs::canonicalize(&path).map_err(|error| {
                     format!("Could not resolve checkpoint Git metadata: {error}")
                 })?);
             if !canonical.starts_with(&repository.git_dir) {
@@ -1562,7 +1563,7 @@ mod tests {
         assert!(executable.is_absolute());
         assert!(executable.is_file());
         assert_eq!(
-            git_compatible_path(fs::canonicalize(&executable).unwrap()),
+            ordinary_path(fs::canonicalize(&executable).unwrap()),
             executable
         );
     }

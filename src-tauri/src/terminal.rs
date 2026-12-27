@@ -15,6 +15,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use crate::code_checkpoints::ordinary_path;
+
 pub const OUTPUT_EVENT: &str = "terminal-output";
 pub const EXIT_EVENT: &str = "terminal-exit";
 
@@ -119,6 +121,15 @@ fn clamp_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+fn project_folder(folder: &str) -> Result<PathBuf, String> {
+    let gone = "That project folder is no longer available.";
+    let folder = PathBuf::from(folder.trim()).canonicalize().map_err(|_| gone.to_string())?;
+    if !folder.is_dir() {
+        return Err(gone.to_string());
+    }
+    Ok(ordinary_path(folder))
+}
+
 #[tauri::command]
 pub fn terminal_start(
     folder: String,
@@ -128,12 +139,7 @@ pub fn terminal_start(
     run: Option<Vec<String>>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let cwd = PathBuf::from(folder.trim())
-        .canonicalize()
-        .map_err(|_| "That project folder is no longer available.".to_string())?;
-    if !cwd.is_dir() {
-        return Err("That project folder is no longer available.".to_string());
-    }
+    let cwd = project_folder(&folder)?;
     {
         let open = sessions().lock().map_err(|_| "Terminal state is unavailable.".to_string())?;
         if open.len() >= MAX_SESSIONS {
@@ -296,6 +302,15 @@ pub fn close_all() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_get_the_folder_as_a_person_writes_it() {
+        let here = std::env::temp_dir();
+        let folder = project_folder(&here.to_string_lossy()).unwrap();
+        assert!(folder.is_dir());
+        assert!(!folder.to_string_lossy().contains('?'), "{}", folder.display());
+        assert!(project_folder(&here.join("not-there-1227").to_string_lossy()).is_err());
+    }
 
     #[test]
     fn a_character_cut_between_reads_is_joined_not_mangled() {
