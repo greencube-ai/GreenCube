@@ -58,13 +58,14 @@ export default function WhatsNewCard() {
   useEffect(() => {
     let cancelled = false;
     getVersion()
-      .then((version) => {
+      .then(async (version) => {
+        const usedBefore = await USED_BEFORE_THIS_LAUNCH;
         if (cancelled) return;
         const seen = readSeenVersion();
         // First run of a fresh install: remember where we are, say nothing.
         // (An update from a build without this card also has no seen-version;
         // it is told apart by the tour flag and falls through to the card.)
-        if (seen === null && !USED_BEFORE_THIS_LAUNCH) {
+        if (seen === null && !usedBefore) {
           rememberSeenVersion(version);
           markThemeIntroSeen(); // a fresh install picks its look in the first start
           return;
