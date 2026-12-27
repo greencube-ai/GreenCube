@@ -52,10 +52,11 @@ export function terminalTheme(): ITheme {
   const token = (name: string) => look.getPropertyValue(name).trim();
   return {
     ...(terminalIsDark() ? ON_DARK : ON_PAPER),
-    background: token("--code-panel"),
+    // The page's own colour: the terminal is not a box on it.
+    background: token("--cream"),
     foreground: token("--code-text"),
     cursor: token("--accent-strong"),
-    cursorAccent: token("--code-panel"),
+    cursorAccent: token("--cream"),
     selectionBackground: token("--accent-tint-strong"),
   };
 }
