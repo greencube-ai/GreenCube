@@ -23,19 +23,22 @@ interface AgentInfo {
   needs: string;
 }
 
-// Each agent in a few words, with the colour behind its turtle, in the order
-// they did in our tests with small models: the best first. An agent missing
-// here still shows, at the end. Its name comes from coding_agents.rs.
-const LOOKS: Array<{ id: string; blurb: string; colour: string }> = [
-  { id: "opencode", blurb: msg("Open source coding agent for the terminal"), colour: "--m-sage" },
-  { id: "crush", blurb: msg("A colourful agent for the terminal"), colour: "--m-tangerine" },
-  { id: "pi", blurb: msg("A small agent you make your own"), colour: "--m-jasmine" },
-  { id: "claude", blurb: msg("Anthropic's coding agent"), colour: "--m-wisteria" },
-  { id: "kilo", blurb: msg("Open source agent that plans, codes and fixes"), colour: "--m-jasmine" },
-  { id: "goose", blurb: msg("Open source agent for code and other jobs"), colour: "--m-wisteria" },
-  { id: "qwen", blurb: msg("The Qwen team's coding agent"), colour: "--m-sage" },
-  { id: "codex", blurb: msg("OpenAI's coding agent"), colour: "--m-tangerine" },
+// Each agent in a few words, in the order they did in our tests with small
+// models: the best first. An agent missing here still shows, at the end. Its
+// name comes from coding_agents.rs.
+const LOOKS: Array<{ id: string; blurb: string }> = [
+  { id: "opencode", blurb: msg("Open source coding agent for the terminal") },
+  { id: "crush", blurb: msg("A colourful agent for the terminal") },
+  { id: "pi", blurb: msg("A small agent you make your own") },
+  { id: "claude", blurb: msg("Anthropic's coding agent") },
+  { id: "kilo", blurb: msg("Open source agent that plans, codes and fixes") },
+  { id: "goose", blurb: msg("Open source agent for code and other jobs") },
+  { id: "qwen", blurb: msg("The Qwen team's coding agent") },
+  { id: "codex", blurb: msg("OpenAI's coding agent") },
 ];
+
+// The colours behind the turtles, by place, so no two alike stand side by side.
+const COLOURS = ["--m-sage", "--m-tangerine", "--m-jasmine", "--m-wisteria", "--m-jasmine", "--m-wisteria", "--m-sage", "--m-tangerine"];
 
 /** The ones already on this PC first, then by how well they did. */
 function inOrder(agents: AgentInfo[]): AgentInfo[] {
@@ -88,9 +91,9 @@ function Cube({ size }: { size: number }) {
   );
 }
 
-function AgentCard({ agent, onPick }: { agent: AgentInfo; onPick: () => void }) {
+function AgentCard({ agent, colour, onPick }: { agent: AgentInfo; colour: string; onPick: () => void }) {
   const look = LOOKS.find((one) => one.id === agent.id);
-  const tint = (share: number) => `color-mix(in srgb, var(${look?.colour ?? "--m-sage"}) ${share}%, var(--surface-card))`;
+  const tint = (share: number) => `color-mix(in srgb, var(${colour}) ${share}%, var(--surface-card))`;
   return (
     <button
       type="button"
@@ -466,8 +469,8 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
         )}
 
         <div className="mt-7 grid grid-cols-[repeat(auto-fill,minmax(196px,1fr))] gap-3.5">
-          {inOrder(agents).map((agent) => (
-            <AgentCard key={agent.id} agent={agent} onPick={() => void start(agent)} />
+          {inOrder(agents).map((agent, place) => (
+            <AgentCard key={agent.id} agent={agent} colour={COLOURS[place % COLOURS.length]} onPick={() => void start(agent)} />
           ))}
         </div>
         <button
