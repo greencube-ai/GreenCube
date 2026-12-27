@@ -1809,5 +1809,10 @@
   "Pick your coding agent": "Виберіть агента для програмування",
   "Works in {folder} with {model}": "Працює в {folder} з {model}",
   "On this PC": "На цьому ПК",
-  "Set up": "Налаштувати"
+  "Set up": "Налаштувати",
+  "Eight coding agents, and every model set your way": "Вісім агентів для коду, і кожна модель по-вашому",
+  "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**Вісім агентів для коду.** Виберіть одного на вкладці «Код». Він відкриється вже під'єднаним до моделі на вашому ПК.",
+  "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**Налаштуйте будь-яку модель вручну.** Це в розділі Налаштування, Рушій, Налаштувати. Повернутися до автоматичного режиму можна будь-коли.",
+  "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**Листи частіше знаходять потрібну людину.** Все одно спершу подивіться на ім'я: нічого не піде, доки ви не натиснете «Надіслати».",
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**Один невеликий підрахунок.** Раз на тиждень GreenCube повідомляє нам, що ним скористався ще один ПК: версію, систему й тиждень встановлення. Без імені й без того, що ви пишете. Вимкнути можна в розділі Налаштування, Допомога."
 }

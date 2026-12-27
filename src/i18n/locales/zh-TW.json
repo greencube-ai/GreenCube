@@ -1809,5 +1809,10 @@
   "Pick your coding agent": "選擇你的程式設計代理",
   "Works in {folder} with {model}": "在 {folder} 中使用 {model} 工作",
   "On this PC": "已在這台電腦上",
-  "Set up": "設定"
+  "Set up": "設定",
+  "Eight coding agents, and every model set your way": "八個程式設計代理，每個模型都照你的方式設定",
+  "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**八個程式設計代理。** 在程式碼分頁裡選一個，開啟時就已連接到你電腦上的模型。",
+  "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**任何模型都能手動設定。** 在設定、引擎、調校裡。隨時可以改回自動。",
+  "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**電子郵件更常寄給對的人。** 還是請先看一下名字：在你按下傳送之前，什麼都不會寄出去。",
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**一個小小的統計。** GreenCube 每週一次告訴我們又有一台電腦用過它，附上版本、系統和安裝的那一週。沒有名字，也沒有你寫的任何內容。你可以在設定、說明裡關掉。"
 }

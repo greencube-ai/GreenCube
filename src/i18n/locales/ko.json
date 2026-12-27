@@ -1809,5 +1809,10 @@
   "Pick your coding agent": "코딩 에이전트 선택",
   "Works in {folder} with {model}": "{folder}에서 {model} 모델로 작업",
   "On this PC": "이 PC에 있음",
-  "Set up": "설정하기"
+  "Set up": "설정하기",
+  "Eight coding agents, and every model set your way": "코딩 에이전트 여덟 개, 그리고 모든 모델을 내 방식대로",
+  "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**코딩 에이전트 여덟 개.** 코드 탭에서 하나를 고르세요. 내 PC의 모델에 이미 연결된 상태로 열립니다.",
+  "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**어떤 모델이든 직접 설정하세요.** 설정, 엔진, 조정에 있습니다. 언제든 자동으로 돌아갈 수 있습니다.",
+  "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**이메일이 맞는 사람을 더 자주 찾습니다.** 그래도 이름을 먼저 확인하세요. 보내기를 누르기 전에는 아무것도 나가지 않습니다.",
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**작은 집계 하나.** GreenCube는 일주일에 한 번, PC 한 대가 더 사용했다는 사실을 버전, 시스템, 설치한 주와 함께 저희에게 알립니다. 이름도, 쓰신 내용도 없습니다. 설정, 도움말에서 끌 수 있습니다."
 }

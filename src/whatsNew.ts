@@ -21,13 +21,13 @@ export interface WhatsNewEntry {
 }
 
 export const WHATS_NEW: WhatsNewEntry = {
-  version: "0.1.57",
-  headline: msg("Tables in the chat, and an email card for every email"),
+  version: "0.1.58",
+  headline: msg("Eight coding agents, and every model set your way"),
   items: [
-    msg("**Tables in the chat.** Ask for a table and it appears right in the answer, and stays there when you change it."),
-    msg("**One email after another.** With Gmail connected, each email you ask for gets its own card with a Send button."),
-    msg("**It keeps what you paste.** Paste a long text and ask about it again later in the chat."),
-    msg("**Faster tables and code changes.** Several models write them faster on your graphics card. With an NVIDIA card, GreenCube downloads the new engine once, in the background."),
+    msg("**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC."),
+    msg("**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want."),
+    msg("**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send."),
+    msg("**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help."),
   ],
 };
 
@@ -35,6 +35,7 @@ export const WHATS_NEW: WhatsNewEntry = {
 /// (0.1.43 straight to 0.1.46) is told what else changed since they last
 /// updated, one line each. Move WHATS_NEW here when writing the next one.
 export const EARLIER: { version: string; headline: string }[] = [
+  { version: "0.1.57", headline: msg("Tables in the chat, and an email card for every email") },
   { version: "0.1.56", headline: msg("Faster on NVIDIA cards, and more models to choose from") },
   { version: "0.1.55", headline: msg("Talk to it, code with it, and sign in with any email") },
   { version: "0.1.54", headline: msg("Up to 2x faster replies, smarter models, and bring your own") },

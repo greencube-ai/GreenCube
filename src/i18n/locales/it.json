@@ -1809,5 +1809,10 @@
   "Pick your coding agent": "Scegli il tuo agente di programmazione",
   "Works in {folder} with {model}": "Lavora in {folder} con {model}",
   "On this PC": "Su questo PC",
-  "Set up": "Configura"
+  "Set up": "Configura",
+  "Eight coding agents, and every model set your way": "Otto agenti di programmazione, e ogni modello a modo tuo",
+  "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**Otto agenti di programmazione.** Scegline uno nella scheda Codice. Si apre già collegato al modello sul tuo PC.",
+  "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**Regola a mano qualsiasi modello.** È in Impostazioni, Motore, Regola. Puoi tornare all'automatico quando vuoi.",
+  "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**Le email trovano più spesso la persona giusta.** Guarda comunque prima il nome: non parte niente finché non premi Invia.",
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**Un piccolo conteggio.** Una volta a settimana GreenCube ci dice che un PC in più lo ha usato, con la versione, il sistema e la settimana di installazione. Nessun nome, niente di ciò che scrivi. Puoi disattivarlo in Impostazioni, Aiuto."
 }

@@ -1809,5 +1809,10 @@
   "Pick your coding agent": "اختر وكيل البرمجة",
   "Works in {folder} with {model}": "يعمل في {folder} مع {model}",
   "On this PC": "على هذا الكمبيوتر",
-  "Set up": "إعداد"
+  "Set up": "إعداد",
+  "Eight coding agents, and every model set your way": "ثمانية وكلاء برمجة، وكل نموذج على طريقتك",
+  "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**ثمانية وكلاء برمجة.** اختر واحدًا في تبويب شيفرة. يُفتح وهو متصل بالنموذج الموجود على حاسوبك.",
+  "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**اضبط أي نموذج يدويًا.** تجد ذلك في الإعدادات، المحرك، ضبط. ويمكنك العودة إلى الوضع التلقائي متى شئت.",
+  "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**الرسائل تصل إلى الشخص الصحيح أكثر.** ومع ذلك انظر إلى الاسم أولًا: لا يخرج شيء حتى تضغط إرسال.",
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**عدّ صغير واحد.** مرة في الأسبوع يخبرنا GreenCube أن حاسوبًا آخر استخدمه، مع الإصدار والنظام وأسبوع التثبيت. لا اسم، ولا شيء مما تكتبه. يمكنك إيقافه من الإعدادات، المساعدة."
 }
