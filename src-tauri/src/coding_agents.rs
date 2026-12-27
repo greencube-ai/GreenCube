@@ -118,7 +118,9 @@ const AGENTS: &[Agent] = &[
         exe: "claude",
         install: &["npm install -g @anthropic-ai/claude-code"],
         needs: NODE,
-        launch: "claude --model greencube",
+        // Its auto mode has each command checked by its makers' server, which is not there: the first command stops at
+        // a long question (2.1.358, 27 Dec). This mode asks the person, and Shift+Tab changes it.
+        launch: "claude --model greencube --permission-mode default",
         setup: setup_claude,
         needs_window: 40_960,
     },
@@ -158,7 +160,8 @@ const AGENTS: &[Agent] = &[
         exe: "qwen",
         install: &["npm install -g @qwen-code/qwen-code"],
         needs: NODE,
-        launch: "qwen --auth-type openai",
+        // Its auto mode lets the model judge its own commands: a second question each time, and no judge for a small one.
+        launch: "qwen --auth-type openai --approval-mode default",
         setup: setup_qwen,
         needs_window: 16_384,
     },
