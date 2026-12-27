@@ -105,7 +105,7 @@ const MODELS: ModelLicense[] = [
     governance: msg("Provider policy"),
   },
   {
-    name: "Qwen3.5 4B / 9B, Qwen3 14B, Qwen3.6 35B, Qwen3.8 27B, Qwen 4 35B, Qwen3-Coder 30B, Qwen2.5-Coder 32B, Qwen2.5-VL 3B / 7B",
+    name: "Qwen3.5 4B / 9B, Qwen3 14B, Qwen3.6 35B, Qwen3.8 27B, Qwen 4 35B, Qwen3-Coder 30B, Qwen2.5-Coder 32B, Qwen2.5-VL 7B",
     author: "Alibaba Cloud",
     license: "Apache License 2.0",
     licenseUrl: "https://huggingface.co/Qwen/Qwen3-14B/blob/main/LICENSE",

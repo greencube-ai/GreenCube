@@ -95,6 +95,6 @@ We say your chats stay on your computer. Here you can check it. The app counts o
 
 ## License
 
-GreenCube is open source under the [MIT license](LICENSE.md): use it, change it and share it, at home or at work. The GreenCube name, logo and turtle are ours, so give your own version another name. The licenses of the parts and models we use are in [licenses/NOTICE.txt](licenses/NOTICE.txt).
+GreenCube is open source under the [MIT license](LICENSE.md): use it, change it and share it, at home or at work. The GreenCube name, logo and turtle are ours, so give your own version another name. The licenses of the main parts and the models we use are in [licenses/NOTICE.txt](licenses/NOTICE.txt).
 
 Thanks to [@Energyboy-OwO](https://github.com/Energyboy-OwO) for early work on choosing models and measuring PCs.

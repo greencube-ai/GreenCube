@@ -30,7 +30,7 @@
   "bundle": {
     "active": true,
     "category": "Productivity",
-    "copyright": "Copyright © 2026 GreenCube. All rights reserved.",
+    "copyright": "Copyright © 2026 Edunexis SL. MIT License.",
     "createUpdaterArtifacts": true,
     "targets": ["nsis", "dmg", "app"],
     "resources": {
