@@ -1807,7 +1807,7 @@
   "Seed": "시드",
   "The same number and the same question give nearly the same answer. Empty is a new one each time.": "같은 숫자와 같은 질문은 거의 같은 답변을 냅니다. 비워 두면 매번 새 숫자를 씁니다.",
   "Pick your coding agent": "코딩 에이전트 선택",
-  "Works in {folder} with {model}": "{folder}에서 {model}(으)로 작업",
+  "Works in {folder} with {model}": "{folder}에서 {model} 모델로 작업",
   "On this PC": "이 PC에 있음",
   "Set up": "설정하기"
 }

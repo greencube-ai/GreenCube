@@ -414,7 +414,7 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
         <h1 className="text-center text-[34px] leading-tight text-ink" style={serif}>
           {t("Pick your coding agent")}
         </h1>
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[14.5px] text-ink-soft">
+        <div dir="auto" className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[14.5px] text-ink-soft">
           {tr("Works in {folder} with {model}", {
             folder: (
               <button type="button" title={stored.folder ?? undefined} onClick={() => void chooseFolder()} className={`${pill} cursor-pointer hover:border-[var(--accent)]`}>
