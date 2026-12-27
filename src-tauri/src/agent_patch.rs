@@ -13,12 +13,11 @@ const BEGIN: &str = "*** Begin Patch";
 const END: &str = "*** End Patch";
 const END_OF_FILE: &str = "*** End of File";
 
-enum Part {
-    Before,
-    /// A new file. Every line starts with `+`; the first one shows whether the model knew.
-    Add { marked: Option<bool> },
-    /// Changes in a file: its name, and whether the first change was reached.
-    Update { file: String, reached: bool },
+/// What a line above a change or a new file says is to happen to a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Add,
+    Update,
     Delete,
 }
 
@@ -28,61 +27,105 @@ pub fn mend(patch: &str) -> String {
 
 /// None when it is not clear what is meant: a guess could write a line of the format into the person's file.
 fn in_codex_words(patch: &str) -> Option<String> {
+    let lines: Vec<&str> = patch.trim().lines().collect();
     let mut out = vec![BEGIN.to_string()];
-    let mut part = Part::Before;
-    let mut ended = false;
-    for (n, line) in patch.trim().lines().enumerate() {
-        if line.trim_end() == BEGIN && (n == 0 || ended) {
-            // Several patches in one call are one patch over several files.
-            (part, ended) = (Part::Before, false);
-            continue;
-        }
-        if ended {
-            // After the end: only the fence of a code block, or nothing.
-            if line.trim().is_empty() || line.trim() == "```" {
-                continue;
+    let mut at = usize::from(lines.first()?.trim_end() == BEGIN);
+    while at < lines.len() {
+        let (kind, file, after) = match heading(lines[at]) {
+            Some((kind, file)) => (kind, file, at + 1),
+            None => git_heading(&lines[at..]).map(|(kind, file)| (kind, file, at + 2))?,
+        };
+        let end = (after..lines.len()).find(|&n| is_end(lines[n]) || heading(lines[n]).is_some()).unwrap_or(lines.len());
+        let body = &lines[after..end];
+        // The same heading twice, with nothing between, is one.
+        let doubled = body.is_empty() && lines.get(end) == Some(&lines[at]);
+        if !doubled {
+            match kind {
+                Kind::Add => new_file(file, body, &mut out)?,
+                Kind::Update => changes(file, body, &mut out),
+                Kind::Delete => out.push(format!("*** Delete File: {file}")),
             }
-            return None;
         }
-        if line.trim_end() == END {
-            ended = true;
-            continue;
-        }
-        if let Some(next) = part_of(line) {
-            part = next;
-            out.push(line.to_string());
-            continue;
-        }
-        match &mut part {
-            Part::Before => return None,
-            Part::Add { marked: None } if line_numbers(line).is_some() => {}
-            Part::Add { .. } if line.trim_end() == END_OF_FILE => {}
-            Part::Add { .. } if line.starts_with("*** ") => return None,
-            Part::Add { marked } => {
-                let known = *marked.get_or_insert(line.starts_with('+'));
-                out.push(if known && line.starts_with('+') { line.to_string() } else { format!("+{line}") });
-            }
-            Part::Update { file, reached: false } if names_the_file(line, file) => {}
-            Part::Update { reached: false, .. } if line.starts_with("*** ") && !line.starts_with("*** Move to: ") => {}
-            Part::Update { reached, .. } => {
-                *reached |= !line.starts_with("*** ");
-                out.push(line_numbers(line).unwrap_or_else(|| line.to_string()));
-            }
-            Part::Delete => out.push(line.to_string()),
+        at = end;
+        if at < lines.len() && is_end(lines[at]) {
+            at = after_the_end(&lines, at + 1, kind)?;
         }
     }
     out.push(END.to_string());
     (out.len() > 2).then(|| out.join("\n"))
 }
 
-fn part_of(line: &str) -> Option<Part> {
-    if let Some(file) = line.strip_prefix("*** Update File: ") {
-        return Some(Part::Update { file: file.trim().to_string(), reached: false });
+fn is_end(line: &str) -> bool {
+    line.trim_end() == END
+}
+
+/// Where the next patch of the same call starts: several are one patch over several files. Behind the last one only a
+/// blank line, the fence of a code block or, in a change, the last line once more may stand.
+fn after_the_end(lines: &[&str], from: usize, kind: Kind) -> Option<usize> {
+    for (n, line) in lines.iter().enumerate().skip(from) {
+        if line.trim_end() == BEGIN {
+            return Some(n + 1);
+        }
+        let again = kind == Kind::Update && is_end(line);
+        if !again && !line.trim().is_empty() && line.trim() != "```" {
+            return None;
+        }
     }
-    if line.starts_with("*** Add File: ") {
-        return Some(Part::Add { marked: None });
+    Some(lines.len())
+}
+
+fn heading(line: &str) -> Option<(Kind, &str)> {
+    [("*** Add File: ", Kind::Add), ("*** Update File: ", Kind::Update), ("*** Delete File: ", Kind::Delete)]
+        .into_iter()
+        .find_map(|(start, kind)| Some((kind, line.strip_prefix(start)?.trim())))
+}
+
+/// git's own two lines in place of a heading: `--- a/file` and `+++ b/file`, or `/dev/null` first for a new file.
+fn git_heading<'a>(lines: &[&'a str]) -> Option<(Kind, &'a str)> {
+    let old = lines.first()?.strip_prefix("--- ")?.trim();
+    let new = lines.get(1)?.strip_prefix("+++ ")?.trim();
+    let file = new.strip_prefix("b/").unwrap_or(new);
+    if old == "/dev/null" {
+        return Some((Kind::Add, file));
     }
-    line.starts_with("*** Delete File: ").then_some(Part::Delete)
+    (old.strip_prefix("a/").unwrap_or(old) == file).then_some((Kind::Update, file))
+}
+
+/// Every line of a new file starts with `+`. All of them do or none does; anything between is not clear.
+fn new_file(file: &str, body: &[&str], out: &mut Vec<String>) -> Option<()> {
+    out.push(format!("*** Add File: {file}"));
+    let first = body.iter().position(|line| !line.trim().is_empty() && line.trim_end() != "@@" && line_numbers(line).is_none());
+    let body: Vec<&str> = body.iter().skip(first.unwrap_or(body.len())).copied().filter(|line| line.trim_end() != END_OF_FILE).collect();
+    let written = || body.iter().filter(|line| !line.trim().is_empty());
+    let marked = written().all(|line| line.starts_with('+'));
+    if !marked && written().any(|line| line.starts_with('+') || line.starts_with("*** ") || line.trim() == END) {
+        return None;
+    }
+    out.extend(body.iter().map(|line| if line.starts_with('+') { line.to_string() } else { format!("+{line}") }));
+    Some(())
+}
+
+fn changes(file: &str, body: &[&str], out: &mut Vec<String>) {
+    out.push(format!("*** Update File: {file}"));
+    // The last line, indented like the lines above it, is not a line of the file.
+    let body = if body.last().is_some_and(|line| line.trim() == END) { &body[..body.len() - 1] } else { body };
+    let mut reached = false;
+    for line in body {
+        if !reached {
+            // Codex deletes a file that is moved to its own name.
+            let moves = line.strip_prefix("*** Move to: ").is_some_and(|to| plain_path(to) != plain_path(file));
+            if line.trim().is_empty() || names_the_file(line, file) || (line.starts_with("*** ") && !moves) {
+                continue;
+            }
+            reached = !moves;
+        }
+        out.push(line_numbers(line).unwrap_or_else(|| line.to_string()));
+    }
+}
+
+fn plain_path(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    path.strip_prefix("./").unwrap_or(&path).to_string()
 }
 
 /// `@@ -3,7 +3,7 @@ fn main` without its numbers: `@@ fn main`. None for a line without them.
@@ -135,9 +178,34 @@ mod tests {
 
     #[test]
     fn a_new_file_written_plainly_gets_its_marks() {
-        let whole = "*** Begin Patch\n*** Add File: a.py\n+x = 1\n+\n++y\n*** End Patch";
-        assert_eq!(mend("*** Begin Patch\n*** Add File: a.py\nx = 1\n\n+y\n*** End Patch"), whole);
-        assert_eq!(mend("*** Begin Patch\n*** Add File: a.py\n@@ -0,0 +1,3 @@\n+x = 1\n\n++y\n*** End Patch"), whole);
+        let whole = "*** Begin Patch\n*** Add File: a.py\n+x = 1\n+\n+y = 2\n*** End Patch";
+        for written in [
+            "*** Begin Patch\n*** Add File: a.py\nx = 1\n\ny = 2\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.py\n@@ -0,0 +1,3 @@\n+x = 1\n\n+y = 2\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.py\n@@\n+x = 1\n+\n+y = 2\n*** End Patch",
+            "*** Begin Patch\n*** Add File: a.py\n*** Add File: a.py\n\n@@ -1,0 +1,3 @@\n+x = 1\n+\n+y = 2\n*** End Patch",
+            "*** Begin Patch\n--- /dev/null\n+++ b/a.py\n@@ -0,0 +1,3 @@\n+x = 1\n+\n+y = 2\n*** End Patch",
+        ] {
+            assert_eq!(mend(written), whole);
+        }
+        // Some lines marked and some not: nobody can tell which of the marks belong to the file.
+        let mixed = "*** Begin Patch\n*** Add File: a.py\nx = 1\n+y = 2\n*** End Patch";
+        assert_eq!(mend(mixed), mixed);
+    }
+
+    #[test]
+    fn a_file_moved_to_its_own_name_stays() {
+        for own in ["src/a.rs", "./src/a.rs", "src\\a.rs"] {
+            let moved = format!("*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: {own}\n@@\n-two\n+three\n*** End Patch");
+            assert_eq!(mend(&moved), "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-two\n+three\n*** End Patch");
+        }
+    }
+
+    #[test]
+    fn a_git_diff_inside_the_two_lines_is_a_patch() {
+        let git = "*** Begin Patch\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n *** End Patch";
+        assert_eq!(mend(git), "*** Begin Patch\n*** Update File: a.rs\n@@\n one\n-two\n+three\n*** End Patch");
+        assert_eq!(mend(&format!("{git}\n*** End Patch")), mend(git));
     }
 
     #[test]
