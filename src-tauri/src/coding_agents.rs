@@ -688,8 +688,10 @@ fn codex_profile(given: &Given, models: &Path) -> String {
 
 /// What one model on one computer cannot use: helpers working beside it, side conversations, pictures, OpenAI's own
 /// skills, and a recap whenever the window loses focus. Each is read before the first answer or holds the model up.
-const CODEX_WITHOUT: &str = r#"[features]
-multi_agent = false
+const CODEX_WITHOUT: &str = r#"[agents]
+enabled = false
+
+[features]
 worktrees = false
 goals = false
 view_image = false
