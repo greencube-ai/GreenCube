@@ -15,6 +15,8 @@ use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize}
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use crate::code_checkpoints::ordinary_path;
+
 pub const OUTPUT_EVENT: &str = "terminal-output";
 pub const EXIT_EVENT: &str = "terminal-exit";
 
@@ -119,6 +121,15 @@ fn clamp_size(cols: u16, rows: u16) -> PtySize {
     }
 }
 
+fn project_folder(folder: &str) -> Result<PathBuf, String> {
+    let gone = "That project folder is no longer available.";
+    let folder = PathBuf::from(folder.trim()).canonicalize().map_err(|_| gone.to_string())?;
+    if !folder.is_dir() {
+        return Err(gone.to_string());
+    }
+    Ok(ordinary_path(folder))
+}
+
 #[tauri::command]
 pub fn terminal_start(
     folder: String,
@@ -128,12 +139,7 @@ pub fn terminal_start(
     run: Option<Vec<String>>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let cwd = PathBuf::from(folder.trim())
-        .canonicalize()
-        .map_err(|_| "That project folder is no longer available.".to_string())?;
-    if !cwd.is_dir() {
-        return Err("That project folder is no longer available.".to_string());
-    }
+    let cwd = project_folder(&folder)?;
     {
         let open = sessions().lock().map_err(|_| "Terminal state is unavailable.".to_string())?;
         if open.len() >= MAX_SESSIONS {
@@ -237,6 +243,29 @@ pub fn terminal_write(id: String, data: String) -> Result<(), String> {
         .map_err(|error| format!("Could not send that to the terminal: {error}"))
 }
 
+/// Sends a report meant for the program running in the shell, such as a change of colours. False, and nothing is
+/// sent, when no program runs there: an agent that was killed never said goodbye, and the shell would take the
+/// report for typing.
+#[tauri::command(async)]
+pub fn terminal_tell(id: String, data: String) -> Result<bool, String> {
+    let shell = sessions()
+        .lock()
+        .map_err(|_| "Terminal state is unavailable.".to_string())?
+        .get(&id)
+        .and_then(|session| session.child.process_id());
+    if !shell.is_some_and(runs_a_program) {
+        return Ok(false);
+    }
+    terminal_write(id, data).map(|_| true)
+}
+
+fn runs_a_program(shell: u32) -> bool {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes();
+    let shell = sysinfo::Pid::from_u32(shell);
+    system.processes().values().any(|process| process.parent() == Some(shell))
+}
+
 #[tauri::command]
 pub fn terminal_resize(id: String, cols: u16, rows: u16) -> Result<(), String> {
     let open = sessions().lock().map_err(|_| "Terminal state is unavailable.".to_string())?;
@@ -275,6 +304,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn programs_get_the_folder_as_a_person_writes_it() {
+        let here = std::env::temp_dir();
+        let folder = project_folder(&here.to_string_lossy()).unwrap();
+        assert!(folder.is_dir());
+        assert!(!folder.to_string_lossy().contains('?'), "{}", folder.display());
+        assert!(project_folder(&here.join("not-there-1227").to_string_lossy()).is_err());
+    }
+
+    #[test]
     fn a_character_cut_between_reads_is_joined_not_mangled() {
         let euro = "€".as_bytes(); // three bytes
         let mut buffer = vec![b'a', euro[0], euro[1]];
@@ -292,6 +330,20 @@ mod tests {
         assert!(text.starts_with("ok"));
         assert!(text.ends_with('!'));
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn a_program_in_the_shell_is_seen_and_missed_when_gone() {
+        let mut program = if cfg!(windows) {
+            std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()
+        } else {
+            std::process::Command::new("sleep").arg("30").spawn()
+        }
+        .unwrap();
+        assert!(runs_a_program(std::process::id()));
+        assert!(!runs_a_program(program.id()));
+        let _ = program.kill();
+        let _ = program.wait();
     }
 
     #[test]

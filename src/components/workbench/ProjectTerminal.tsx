@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
+import { terminalLookEnv, terminalLookReport, terminalTheme } from "../../lib/terminalTheme";
+import { THEME_EVENT } from "../../themes/themes";
 
 // A real shell in the project folder, like VS Code's terminal. The shell keeps
 // running while the panel is hidden (a dev server started here survives a
@@ -13,31 +15,6 @@ interface TerminalOutputEvent {
   id: string;
   data: string;
 }
-
-// Muted ANSI colours that stay readable on cream paper.
-const CREAM_THEME = {
-  background: "#f7f3eb",
-  foreground: "#2b2824",
-  cursor: "#6e7a3c",
-  cursorAccent: "#f7f3eb",
-  selectionBackground: "#7e8a5a40",
-  black: "#2b2824",
-  red: "#9c5252",
-  green: "#5e7a3a",
-  yellow: "#8a6a1f",
-  blue: "#3f6a8a",
-  magenta: "#7c5295",
-  cyan: "#2f6f73",
-  white: "#8a8580",
-  brightBlack: "#6b665e",
-  brightRed: "#b45f5f",
-  brightGreen: "#6e7a3c",
-  brightYellow: "#9d7a26",
-  brightBlue: "#4a7aa0",
-  brightMagenta: "#8e62a8",
-  brightCyan: "#3a8085",
-  brightWhite: "#555555",
-};
 
 export default function ProjectTerminal({
   folder,
@@ -66,7 +43,9 @@ export default function ProjectTerminal({
     let disposed = false;
     let exited = false;
     const term = new XTerm({
-      theme: CREAM_THEME,
+      theme: terminalTheme(),
+      // An agent's own pale (or dark) text is moved just far enough to be read on our background.
+      minimumContrastRatio: 4.5,
       fontFamily: 'ui-monospace, "JetBrains Mono", "Cascadia Mono", Consolas, monospace',
       fontSize: 12.5,
       lineHeight: 1.25,
@@ -88,28 +67,94 @@ export default function ProjectTerminal({
     let firstStart = true;
     const start = () => {
       exited = false;
+      early = [];
+      starting = true;
       const run = firstStart ? runRef.current : undefined;
       firstStart = false;
-      invoke<string>("terminal_start", { folder, cols: term.cols, rows: term.rows, env: envRef.current, run })
+      invoke<string>("terminal_start", { folder, cols: term.cols, rows: term.rows, env: { ...terminalLookEnv(), ...envRef.current }, run })
         .then((id) => {
           if (disposed) {
             void invoke("terminal_close", { id });
             return;
           }
           idRef.current = id;
+          for (const output of early) if (output.id === id) term.write(output.data);
         })
-        .catch((error) => term.writeln(`\r\n${String(error).replace(/^Error:\s*/, "")}`));
+        .catch((error) => term.writeln(`\r\n${String(error).replace(/^Error:\s*/, "")}`))
+        .finally(() => {
+          starting = false;
+          early = [];
+        });
     };
 
+    // The shell can speak before its id has come back; that is kept and written then.
+    let starting = false;
+    let early: TerminalOutputEvent[] = [];
     const unlistenOutput = listen<TerminalOutputEvent>("terminal-output", (event) => {
       if (event.payload.id === idRef.current) term.write(event.payload.data);
+      else if (starting) early.push(event.payload);
     });
     const unlistenExit = listen<{ id: string }>("terminal-exit", (event) => {
       if (event.payload.id !== idRef.current) return;
       idRef.current = null;
       exited = true;
+      wantsLook = false;
+      ownColours.clear();
+      term.options.theme = terminalTheme();
       term.writeln("\r\n\x1b[90mThe shell ended. Press Enter to start a new one.\x1b[0m");
     });
+
+    // The app's look can change while a program runs: the terminal changes at once,
+    // and a program that asked to hear about it (mode 2031) is told.
+    const send = (data: string) => {
+      const id = idRef.current;
+      if (id) void invoke("terminal_write", { id, data }).catch(() => {});
+    };
+    const tellLook = () => {
+      const id = idRef.current;
+      if (!id) return;
+      invoke<boolean>("terminal_tell", { id, data: terminalLookReport(keyEvents) })
+        .then((told) => {
+          if (!told) wantsLook = false; // the program that asked is gone
+        })
+        .catch(() => {});
+    };
+    let wantsLook = false;
+    let keyEvents = false; // Windows' console asks for key events (mode 9001) when it takes them
+    const asked = (on: boolean) => (params: (number | number[])[]) => {
+      if (params.includes(9001)) keyEvents = on;
+      if (params.includes(2031)) {
+        wantsLook = on;
+        if (on && keyEvents) tellLook();
+      }
+      return false; // xterm handles the rest of the request
+    };
+    term.parser.registerCsiHandler({ prefix: "?", final: "h" }, asked(true));
+    term.parser.registerCsiHandler({ prefix: "?", final: "l" }, asked(false));
+    term.parser.registerCsiHandler({ prefix: "?", final: "n" }, (params) => {
+      if (params[0] !== 996) return false;
+      tellLook();
+      return true;
+    });
+    // A program may set the text and background colour itself (10 and 11) and draw
+    // for those. They stay through a change of look, until it takes them back (110, 111).
+    const ownColours = new Map<number, string>();
+    for (const code of [10, 11]) {
+      term.parser.registerOscHandler(code, (data) => {
+        if (!data.startsWith("?")) ownColours.set(code, data);
+        return false;
+      });
+      term.parser.registerOscHandler(100 + code, () => {
+        ownColours.delete(code);
+        return false;
+      });
+    }
+    const onLook = () => {
+      term.options.theme = terminalTheme();
+      for (const [code, colour] of ownColours) term.write(`\x1b]${code};${colour}\x1b\\`);
+      if (wantsLook) tellLook();
+    };
+    window.addEventListener(THEME_EVENT, onLook);
 
     const input = term.onData((data) => {
       if (exited) {
@@ -119,8 +164,7 @@ export default function ProjectTerminal({
         }
         return;
       }
-      const id = idRef.current;
-      if (id) void invoke("terminal_write", { id, data }).catch(() => {});
+      send(data);
     });
 
     const observer = new ResizeObserver(() => {
@@ -140,6 +184,7 @@ export default function ProjectTerminal({
     return () => {
       disposed = true;
       observer.disconnect();
+      window.removeEventListener(THEME_EVENT, onLook);
       input.dispose();
       void unlistenOutput.then((stop) => stop());
       void unlistenExit.then((stop) => stop());

@@ -18,6 +18,7 @@ pub mod google_drive;
 pub mod mail_accounts;
 pub mod agent_core;
 pub mod agent_formats;
+pub mod agent_patch;
 pub mod exonyms;
 pub mod connector_media;
 pub mod connector_booking;
@@ -1040,6 +1041,7 @@ pub fn run() {
             coding_agents::coding_model_choose,
             terminal::terminal_start,
             terminal::terminal_write,
+            terminal::terminal_tell,
             terminal::terminal_resize,
             terminal::terminal_close,
             code_review::get_pending_review,

@@ -3,11 +3,14 @@
 //! OpenAI's chat format is what `model_server` reads and writes. Some agents only speak one of two others: OpenAI's
 //! newer Responses format (`/v1/responses`) or the Messages format (`/v1/messages`). Here a request in any of them
 //! becomes a chat request, and the reply goes back in the format it was asked in, whole or as events. Only
-//! translation: no model, no network, nothing about any one agent or model.
+//! translation: no model, no network, nothing about any one model, and of the agents only
+//! the patch format of one (`agent_patch`).
 
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
+
+use crate::agent_patch;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -608,6 +611,7 @@ impl Reply {
             }
             Kind::Call if self.is_plain_text(part) => {
                 let input = serde_json::from_str::<Value>(&part.text).map(|arguments| text_of(&arguments, PLAIN_TEXT)).unwrap_or_default();
+                let input = if part.name == agent_patch::TOOL { agent_patch::mend(&input) } else { input };
                 json!({ "id": format!("ctc_{}", part.id), "type": "custom_tool_call", "status": status, "call_id": part.id, "name": part.name, "input": input })
             }
             Kind::Call => {
@@ -873,6 +877,16 @@ mod tests {
         assert_eq!((&output[2]["namespace"], &output[2]["arguments"], &output[2]["call_id"]), (&json!("files"), &json!("{\"file\":\"x.rs\"}"), &json!("a1")));
         assert_eq!((&output[3]["type"], &output[3]["input"]), (&json!("custom_tool_call"), &json!("+ line")));
         assert_eq!(data.last().unwrap()["response"]["usage"]["total_tokens"], 49);
+    }
+
+    #[test]
+    fn a_patch_reaches_the_agent_in_its_own_format() {
+        let tools = Tools { group: HashMap::new(), plain_text: vec!["apply_patch".to_string()] };
+        let written = json!({ "input": "*** Update File: a.rs\n@@ -1,2 +1,2 @@\n-two\n+three\n*** End Patch" }).to_string();
+        let message = json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": "c", "type": "function", "function": { "name": "apply_patch", "arguments": written } }] });
+        let whole = Reply::new(Format::Responses, "m".into(), 1, 3, false, tools).whole(message, Finish::Calls, 2);
+        let call = whole["output"].as_array().unwrap().iter().find(|item| item["type"] == "custom_tool_call").unwrap().clone();
+        assert_eq!(call["input"], "*** Begin Patch\n*** Update File: a.rs\n@@\n-two\n+three\n*** End Patch");
     }
 
     #[test]

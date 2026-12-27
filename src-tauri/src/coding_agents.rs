@@ -603,40 +603,129 @@ fn their_address(settings: &Path) -> Option<String> {
 /// not sure of: left to itself, a Codex never set up before refuses those without a word (0.180, 26 Dec).
 fn setup_codex(given: &Given) -> Result<Told, String> {
     let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
-    save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given))?;
+    let models = folder.join(format!("{PROVIDER_ID}-models.json"));
+    let list = serde_json::to_string_pretty(&codex_models(given)).map_err(|error| error.to_string())?;
+    save(&models, &(list + "\n"))?;
+    save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given, &models))?;
     // Without a key it asks the person to sign in first.
-    Ok(Told::in_terminal(vec![(CODEX_KEY, API_KEY.to_string())]))
+    let mut env = vec![(CODEX_KEY, API_KEY.to_string())];
+    // On Windows it cannot learn the terminal's background and would paint for a dark one. With sixteen colours it
+    // uses the terminal's own, which are right on paper and in the dark, and follow a change of look.
+    if cfg!(windows) {
+        env.push(("TERM", "xterm-16color".to_string()));
+    }
+    Ok(Told::in_terminal(env))
 }
 
 /// The name Codex reads the key by.
 const CODEX_KEY: &str = "GREENCUBE_API_KEY";
 
-fn codex_profile(given: &Given) -> String {
+/// Without a list of its own, `/model` offers OpenAI's models. A pick there still reaches ours, but Codex then changes
+/// its instructions and tools for the other model, and everything is read again from the start.
+fn codex_models(given: &Given) -> Value {
+    json!({ "models": [{
+        "slug": MODEL_ID,
+        "display_name": given.shown,
+        "description": "Runs on this computer with GreenCube",
+        "base_instructions": codex_instructions(),
+        "context_window": given.window,
+        "max_context_window": given.window,
+        // Its own editing tool. For a model it does not know Codex leaves it out, and files get rewritten through the shell.
+        "apply_patch_tool_type": "freeform",
+        "shell_type": "unified_exec",
+        "input_modalities": ["text"],
+        "truncation_policy": { "mode": "bytes", "limit": 10_000 },
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": 0,
+        "supported_reasoning_levels": [],
+        "supports_parallel_tool_calls": true,
+        "support_verbosity": false,
+        "include_apps_usage_instructions": false,
+        "experimental_supported_tools": []
+    }] })
+}
+
+/// Read before every first answer, so it holds only what changes the work. Codex's own text is 2,750 words.
+fn codex_instructions() -> String {
+    let shell = if cfg!(windows) {
+        "\n- Commands run in PowerShell: join them with `;`, not `&&`. It has no bash heredocs; put a longer script in a file."
+    } else {
+        ""
+    };
+    format!(
+        "You are a coding agent in the person's project folder, on their computer. Do the task yourself: read the files that \
+         matter, make the change, check it, then say in a few plain sentences what you did. A greeting or a question only \
+         needs an answer.\n\n\
+         - Create and edit files with apply_patch, and only the lines that change. Do not write files through the shell.\n\
+         - Fix the cause, keep to the project's style and leave other code alone. Do not commit unless asked.\n\
+         - After a change, run the tests or the program if there is a way to. When something fails, read the error first.\n\
+         - AGENTS.md files hold rules for their folder and the folders inside it. The person's own words come first.{shell}"
+    )
+}
+
+fn codex_profile(given: &Given, models: &Path) -> String {
     format!(
         "# Written by GreenCube, for Codex inside GreenCube.\n\
          model = \"{MODEL_ID}\"\n\
          model_provider = \"{PROVIDER_ID}\"\n\
          model_context_window = {}\n\
+         model_catalog_json = {}\n\
          approval_policy = \"on-request\"\n\
-         sandbox_mode = \"workspace-write\"\n\n\
+         sandbox_mode = \"workspace-write\"\n\
+         web_search = \"disabled\"\n\n\
          [model_providers.{PROVIDER_ID}]\n\
          name = \"{PROVIDER_NAME}\"\n\
          base_url = \"{}\"\n\
          wire_api = \"responses\"\n\
-         env_key = \"{CODEX_KEY}\"\n",
-        given.window, given.base_url
+         env_key = \"{CODEX_KEY}\"\n\n\
+         {CODEX_WITHOUT}",
+        given.window,
+        json!(models.to_string_lossy()),
+        given.base_url
     )
 }
+
+/// What one model on one computer cannot use: helpers working beside it, side conversations, pictures, OpenAI's own
+/// skills, and a recap whenever the window loses focus. Each is read before the first answer or holds the model up.
+const CODEX_WITHOUT: &str = r#"[agents]
+enabled = false
+
+[features]
+worktrees = false
+goals = false
+view_image = false
+
+[skills.bundled]
+enabled = false
+
+[tui]
+auto_recap = false
+
+[mcp_servers.codex_tui]
+url = "http://127.0.0.1"
+enabled = false
+"#;
 
 /// Crush remembers the last model picked and has no flag for one, so inside GreenCube it reads the person's settings
 /// with GreenCube added, from a folder of GreenCube's.
 fn setup_crush(given: &Given) -> Result<Told, String> {
     let theirs = std::env::var_os("CRUSH_GLOBAL_CONFIG").map(PathBuf::from).unwrap_or_else(|| config_home().join("crush"));
-    let mut settings = std::fs::read_to_string(theirs.join("crush.json"))
+    let settings = std::fs::read_to_string(theirs.join("crush.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    let text = serde_json::to_string_pretty(&crush_settings(settings, given)).map_err(|error| error.to_string())?;
+    save(&given.own.join("crush.json"), &(text + "\n"))?;
+    Ok(Told::in_terminal(vec![
+        ("CRUSH_GLOBAL_CONFIG", given.own.to_string_lossy().into_owned()),
+        ("CRUSH_GLOBAL_DATA", given.own.join("data").to_string_lossy().into_owned()),
+        ("CRUSH_DISABLE_METRICS", "1".to_string()),
+    ]))
+}
+
+fn crush_settings(mut settings: Value, given: &Given) -> Value {
     object_at(&mut settings, "providers").insert(
         PROVIDER_ID.to_string(),
         json!({
@@ -649,13 +738,10 @@ fn setup_crush(given: &Given) -> Result<Told, String> {
     );
     let ours = json!({ "model": MODEL_ID, "provider": PROVIDER_ID });
     settings["models"] = json!({ "large": ours, "small": ours });
-    let text = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
-    save(&given.own.join("crush.json"), &(text + "\n"))?;
-    Ok(Told::in_terminal(vec![
-        ("CRUSH_GLOBAL_CONFIG", given.own.to_string_lossy().into_owned()),
-        ("CRUSH_GLOBAL_DATA", given.own.join("data").to_string_lossy().into_owned()),
-        ("CRUSH_DISABLE_METRICS", "1".to_string()),
-    ]))
+    // It has dark looks only and fills the terminal with one; without its background it sits on the app's own.
+    object_at(&mut settings, "options");
+    object_at(&mut settings["options"], "tui").entry("transparent").or_insert(json!(true));
+    settings
 }
 
 fn setup_goose(given: &Given) -> Result<Told, String> {
@@ -761,13 +847,36 @@ mod tests {
     #[test]
     fn the_codex_profile_is_one_it_can_read() {
         // What belongs to the provider comes after its heading, what belongs to the session before it.
-        let profile = codex_profile(&given(32_768));
+        let profile = codex_profile(&given(32_768), Path::new(r"C:\Users\An Na\.codex\greencube-models.json"));
         let (session, provider) = profile.split_once("[model_providers.greencube]\n").unwrap();
         assert!(session.lines().any(|line| line == "model_provider = \"greencube\""));
         assert!(session.lines().any(|line| line == "model_context_window = 32768"));
         assert!(session.lines().any(|line| line == "approval_policy = \"on-request\""));
+        assert!(session.lines().any(|line| line == r#"model_catalog_json = "C:\\Users\\An Na\\.codex\\greencube-models.json""#));
         assert!(provider.lines().any(|line| line == "base_url = \"http://127.0.0.1:8484/v1\""));
         assert!(provider.lines().any(|line| line == "wire_api = \"responses\""));
+    }
+
+    #[test]
+    fn codex_is_offered_one_model_with_its_editing_tool() {
+        let list = codex_models(&given(32_768));
+        let models = list["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!((&models[0]["slug"], &models[0]["display_name"]), (&json!(MODEL_ID), &json!("Cube 4B")));
+        assert_eq!(models[0]["context_window"], 32_768);
+        assert_eq!(models[0]["apply_patch_tool_type"], "freeform");
+        // Codex refuses to start on a list without instructions.
+        assert!(!models[0]["base_instructions"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn crush_keeps_their_settings_and_sits_on_our_background() {
+        let settings = crush_settings(json!({ "options": { "debug": true }, "providers": { "theirs": {} } }), &given(32_768));
+        assert_eq!(settings["options"], json!({ "debug": true, "tui": { "transparent": true } }));
+        assert!(settings["providers"]["theirs"].is_object());
+        assert_eq!(settings["models"]["large"]["model"], MODEL_ID);
+        let settings = crush_settings(json!({ "options": { "tui": { "transparent": false } } }), &given(32_768));
+        assert_eq!(settings["options"]["tui"]["transparent"], false);
     }
 
     #[test]
