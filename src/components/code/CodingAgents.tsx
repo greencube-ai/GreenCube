@@ -2,10 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ArrowLeft, Check, Copy, Download, FolderOpen, Plug, SquareTerminal } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Copy, Download, FolderOpen, SquareTerminal } from "lucide-react";
 import ProjectTerminal from "../workbench/ProjectTerminal";
 import TurtleWorking from "../TurtleWorking";
-import { msg, t } from "../../i18n";
+import AgentTurtle from "../brand/AgentTurtle";
+import { msg, t, tr } from "../../i18n";
 import { CODING_OPEN_EVENT, folderName, readCoding, saveCoding, takePendingOpen, MAX_RECENT, type CodingStored as Stored } from "../../lib/codingFolders";
 
 // Code is the person's own coding agent (one from the list in
@@ -22,17 +23,28 @@ interface AgentInfo {
   needs: string;
 }
 
-// What each agent is, in a few words. Its name comes from coding_agents.rs.
-const BLURBS: Record<string, string> = {
-  opencode: msg("Open source coding agent for the terminal"),
-  pi: msg("A small agent you make your own"),
-  claude: msg("Anthropic's coding agent"),
-  codex: msg("OpenAI's coding agent"),
-  crush: msg("A colourful agent for the terminal"),
-  goose: msg("Open source agent for code and other jobs"),
-  qwen: msg("The Qwen team's coding agent"),
-  kilo: msg("Open source agent that plans, codes and fixes"),
-};
+// Each agent in a few words, with the colour behind its turtle, in the order
+// they did in our tests with small models: the best first. An agent missing
+// here still shows, at the end. Its name comes from coding_agents.rs.
+const LOOKS: Array<{ id: string; blurb: string; colour: string }> = [
+  { id: "opencode", blurb: msg("Open source coding agent for the terminal"), colour: "--m-sage" },
+  { id: "crush", blurb: msg("A colourful agent for the terminal"), colour: "--m-tangerine" },
+  { id: "pi", blurb: msg("A small agent you make your own"), colour: "--m-jasmine" },
+  { id: "claude", blurb: msg("Anthropic's coding agent"), colour: "--m-wisteria" },
+  { id: "kilo", blurb: msg("Open source agent that plans, codes and fixes"), colour: "--m-jasmine" },
+  { id: "goose", blurb: msg("Open source agent for code and other jobs"), colour: "--m-wisteria" },
+  { id: "qwen", blurb: msg("The Qwen team's coding agent"), colour: "--m-sage" },
+  { id: "codex", blurb: msg("OpenAI's coding agent"), colour: "--m-tangerine" },
+];
+
+/** The ones already on this PC first, then by how well they did. */
+function inOrder(agents: AgentInfo[]): AgentInfo[] {
+  const place = (agent: AgentInfo) => {
+    const at = LOOKS.findIndex((look) => look.id === agent.id);
+    return (agent.installed ? 0 : LOOKS.length + 1) + (at < 0 ? LOOKS.length : at);
+  };
+  return [...agents].sort((a, b) => place(a) - place(b));
+}
 
 // The model GreenCube recommends for coding agents on this PC (coding_agents.rs
 // coding_pick): offered where agents run the model it was measured against.
@@ -66,6 +78,55 @@ type View =
   | { kind: "error"; agent: AgentInfo | null; message: string }
   | { kind: "terminal"; agent: AgentInfo | null; setup: AgentSetup | null; session: number }
   | { kind: "other"; server: ServerInfo | null };
+
+/** GreenCube's mark, as a small sign. */
+function Cube({ size }: { size: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true" className="shrink-0">
+      <rect x="4" y="4" width="24" height="24" rx="6.5" fill="none" stroke="var(--accent)" strokeWidth="5" />
+    </svg>
+  );
+}
+
+function AgentCard({ agent, onPick }: { agent: AgentInfo; onPick: () => void }) {
+  const look = LOOKS.find((one) => one.id === agent.id);
+  const tint = (share: number) => `color-mix(in srgb, var(${look?.colour ?? "--m-sage"}) ${share}%, var(--surface-card))`;
+  return (
+    <button
+      type="button"
+      onClick={onPick}
+      className="group flex cursor-pointer flex-col overflow-hidden rounded-[20px] border border-solid border-[var(--border)] bg-[var(--surface-card)] p-0 text-left shadow-[var(--shadow-xs)] transition-all duration-base ease-spring hover:-translate-y-0.5 hover:border-[var(--accent)] hover:shadow-[var(--shadow-md)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)] active:translate-y-0"
+    >
+      {/* The name comes first for a screen reader; the picture is drawn above it. */}
+      <span className="order-2 flex w-full flex-1 flex-col px-4 pb-3.5 pt-3">
+        <span className="text-[18px] leading-6 text-ink" style={serif}>
+          {agent.name}
+        </span>
+        <span className="mt-0.5 text-[12.5px] leading-[18px] text-ink-soft">{look && t(look.blurb)}</span>
+        <span className="mt-auto flex items-center gap-1.5 pt-2.5 text-[12.5px] leading-4 text-ink-soft">
+          {agent.installed ? (
+            <>
+              <Cube size={11} />
+              <span className="text-[var(--accent-ink)]">{t("On this PC")}</span>
+            </>
+          ) : agent.can_install ? (
+            <>
+              <Download size={12} className="shrink-0" /> {t("Set up")}
+            </>
+          ) : (
+            t("Needs {needs}", { needs: agent.needs })
+          )}
+        </span>
+      </span>
+      <span className="relative order-1 flex h-[118px] w-full items-end justify-center overflow-hidden" style={{ background: tint(34) }}>
+        <span className="absolute -bottom-[34px] left-[-12%] h-[56px] w-[124%] rounded-[50%]" style={{ background: tint(78) }} />
+        <span className="relative mb-[7px] transition-transform duration-base ease-spring group-hover:-translate-y-1">
+          <AgentTurtle id={agent.id} width={104} />
+        </span>
+      </span>
+    </button>
+  );
+}
 
 const serif = { fontFamily: "var(--serif)", fontWeight: 400, letterSpacing: "-0.01em" } as const;
 
@@ -219,6 +280,7 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
   };
 
   const modelName = model ?? t("your model");
+  const pill = "inline-flex max-w-[280px] items-center gap-1.5 rounded-full border border-solid border-[var(--border)] bg-[var(--surface-card)] px-3 py-1 text-[13.5px] text-ink";
 
   if (view.kind === "terminal" && stored.folder) {
     const { agent, setup, session } = view;
@@ -347,14 +409,27 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
   }
 
   return (
-    <div className="flex h-full flex-col items-center [justify-content:safe_center] overflow-y-auto bg-cream px-6 py-10">
-      <div className="w-full max-w-[680px]">
-        <h1 className="text-center text-[32px] text-ink" style={serif}>
-          {t("Use your favourite coding agent with your model.")}
+    <div className="flex h-full flex-col [justify-content:safe_center] overflow-y-auto bg-cream px-6 py-8">
+      <div className="mx-auto w-full max-w-[900px]">
+        <h1 className="text-center text-[34px] leading-tight text-ink" style={serif}>
+          {t("Pick your coding agent")}
         </h1>
-        <p className="mt-1.5 text-center text-[13.5px] text-ink-soft">
-          {t("Which one is yours? GreenCube sets it up in the terminal and runs {model} for it, on this PC.", { model: modelName })}
-        </p>
+        <div className="mt-3 flex flex-wrap items-center justify-center gap-2 text-[14.5px] text-ink-soft">
+          {tr("Works in {folder} with {model}", {
+            folder: (
+              <button type="button" title={stored.folder ?? undefined} onClick={() => void chooseFolder()} className={`${pill} cursor-pointer hover:border-[var(--accent)]`}>
+                <FolderOpen size={14} className="shrink-0 text-[var(--accent-ink)]" />
+                <span className="truncate">{stored.folder ? folderName(stored.folder) : t("Choose your project folder")}</span>
+              </button>
+            ),
+            model: (
+              <span className={pill}>
+                <Cube size={13} />
+                <span className="truncate">{modelName}</span>
+              </span>
+            ),
+          })}
+        </div>
 
         {pick && !pick.in_use && (
           <div className="mt-6 flex items-center gap-3 rounded-xl border border-[var(--accent)] bg-[var(--accent-tint)] px-4 py-3 text-[13px] leading-5 text-[var(--accent-ink)]">
@@ -390,57 +465,30 @@ export default function CodingAgents({ visible = true }: { visible?: boolean }) 
           </p>
         )}
 
-        <div className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          {agents.map((agent) => (
-            <button
-              key={agent.id}
-              type="button"
-              onClick={() => void start(agent)}
-              className="group flex cursor-pointer flex-col items-start rounded-[var(--radius-2xl)] border border-[var(--border)] bg-[var(--surface-card)] p-4 text-left shadow-[var(--shadow-xs)] transition-all duration-base ease-spring hover:-translate-y-0.5 hover:border-[var(--accent)] hover:shadow-[var(--shadow-md)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)] active:translate-y-0"
-            >
-              <span className="flex w-full items-baseline justify-between gap-2">
-                <span className="text-[20px] text-ink" style={serif}>
-                  {agent.name}
-                </span>
-                <span className={`text-[11.5px] ${agent.installed ? "text-[var(--accent-ink)]" : "text-ink-faint"}`}>
-                  {agent.installed ? t("Installed") : agent.can_install ? t("Installs in the terminal") : t("Needs {needs}", { needs: agent.needs })}
-                </span>
-              </span>
-              <span className="mt-1 text-[13px] leading-relaxed text-ink-soft">{t(BLURBS[agent.id] ?? "")}</span>
-            </button>
+        <div className="mt-7 grid grid-cols-[repeat(auto-fill,minmax(196px,1fr))] gap-3.5">
+          {inOrder(agents).map((agent) => (
+            <AgentCard key={agent.id} agent={agent} onPick={() => void start(agent)} />
           ))}
-          <button
-            type="button"
-            onClick={() => {
-              setView({ kind: "other", server: null });
-              invoke<ServerInfo>("model_server_start")
-                .then((server) => setView({ kind: "other", server }))
-                .catch((error) => setView({ kind: "error", agent: null, message: String(error).replace(/^Error:\s*/, "") }));
-            }}
-            className="group flex cursor-pointer flex-col items-start rounded-[var(--radius-2xl)] border border-dashed border-[var(--border)] bg-transparent p-4 text-left transition-all duration-base ease-spring hover:-translate-y-0.5 hover:border-[var(--accent)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
-          >
-            <span className="flex items-center gap-2 text-[20px] text-ink" style={serif}>
-              <Plug size={16} strokeWidth={1.9} /> {t("Bring your own")}
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setView({ kind: "other", server: null });
+            invoke<ServerInfo>("model_server_start")
+              .then((server) => setView({ kind: "other", server }))
+              .catch((error) => setView({ kind: "error", agent: null, message: String(error).replace(/^Error:\s*/, "") }));
+          }}
+          className="mt-3.5 flex w-full cursor-pointer items-center gap-4 rounded-[20px] border border-dashed border-[var(--border-strong)] bg-transparent px-5 py-3 text-left transition-colors hover:border-[var(--accent)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+        >
+          <AgentTurtle id="other" width={54} />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[17px] text-ink" style={serif}>
+              {t("Bring your own")}
             </span>
-            <span className="mt-1 text-[13px] leading-relaxed text-ink-soft">{t("Any coding tool that talks to an OpenAI-style server.")}</span>
-          </button>
-        </div>
-
-        <div className="mt-6 flex items-center justify-center gap-2 text-[13px] text-ink-soft">
-          <FolderOpen size={14} />
-          {stored.folder ? (
-            <>
-              <span className="max-w-[360px] truncate" title={stored.folder}>
-                {folderName(stored.folder)}
-              </span>
-              <button type="button" onClick={() => void chooseFolder()} className="cursor-pointer border-0 bg-transparent p-0 text-[13px] text-[var(--accent-ink)] underline">
-                {t("Change")}
-              </button>
-            </>
-          ) : (
-            <span>{t("You pick the project folder next.")}</span>
-          )}
-        </div>
+            <span className="block text-[12.5px] text-ink-soft">{t("Any coding tool that talks to an OpenAI-style server.")}</span>
+          </span>
+          <ArrowRight size={16} className="shrink-0 text-ink-soft" />
+        </button>
       </div>
     </div>
   );
