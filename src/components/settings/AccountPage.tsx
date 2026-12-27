@@ -242,7 +242,7 @@ export default function AccountPage() {
             </Row>
           ) : null}
           <Row
-            label={t("Free for personal use")}
+            label={t("Free and open source")}
             sub={t("No account needed. Everything runs locally on this PC with no usage limits and no subscription.")}
           >
             <Chip ok>{t("Active")}</Chip>

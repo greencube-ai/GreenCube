@@ -6,7 +6,7 @@ export const RELEASE_SCOPE = {
   version: "0.1.58",
   platforms: ["windows-x64", "linux-x86_64", "macos-aarch64", "macos-x64"],
   product: "pro-workspace",
-  license: "Free for personal use (Source-Available), no account needed",
+  license: "Free and open source (MIT), no account needed",
   channel: "public",
 } as const;
 

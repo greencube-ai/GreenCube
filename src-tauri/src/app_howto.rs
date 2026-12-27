@@ -773,9 +773,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
         let monthly = any(&plain, &[" al mes", " a month", " per month", " monthly", " mensual", " subscription", " suscripcion", " subscripcio", " cada mes", " every month", " cuota"]);
         let lead = if monthly { say("No: ".to_string(), "No: ".to_string(), "No: ".to_string()) } else { String::new() };
         return Some(say(
-            format!("{lead}GreenCube is free for personal use, with no account needed, no subscription and nothing to pay each month."),
-            format!("{lead}GreenCube es gratis para uso personal, sin cuenta, sin suscripción y sin nada que pagar cada mes."),
-            format!("{lead}GreenCube és gratis per a ús personal, sense compte, sense subscripció i sense res a pagar cada mes."),
+            format!("{lead}GreenCube is free, with no account needed, no subscription and nothing to pay each month."),
+            format!("{lead}GreenCube es gratis, sin cuenta, sin suscripción y sin nada que pagar cada mes."),
+            format!("{lead}GreenCube és gratis, sense compte, sense subscripció i sense res a pagar cada mes."),
         ));
     }
     if pictures_on_this_pc(&plain) {
@@ -869,9 +869,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
     }
     if refund(&plain) {
         return Some(say(
-            "GreenCube is free for personal use, so there's nothing to pay. If you bought an earlier paid version and have a question, email support@greencube.app.".to_string(),
-            "GreenCube es gratis para uso personal, así que no hay nada que pagar. Si compraste una versión de pago anterior y tienes cualquier duda, escribe a support@greencube.app.".to_string(),
-            "GreenCube és gratis per a ús personal, així que no hi ha res a pagar. Si vas comprar una versió de pagament anterior i tens cap dubte, escriu a support@greencube.app.".to_string(),
+            "GreenCube is free, so there's nothing to pay. If you bought an earlier paid version and have a question, email support@greencube.app.".to_string(),
+            "GreenCube es gratis, así que no hay nada que pagar. Si compraste una versión de pago anterior y tienes cualquier duda, escribe a support@greencube.app.".to_string(),
+            "GreenCube és gratis, així que no hi ha res a pagar. Si vas comprar una versió de pagament anterior i tens cap dubte, escriu a support@greencube.app.".to_string(),
         ));
     }
     if acts_in_an_account(&plain) {
@@ -1023,7 +1023,7 @@ mod d_set_tests {
         assert!(is_about_something_else("Your last Gymbox charge was €39.90, on 3 Nov."));
         assert!(is_about_something_else("Selling a sofa bed, grey, two years old, collection only from the second floor."));
         assert!(is_about_something_else("<greencube_artifact>{\"type\":\"document\",\"markdown\":\"Piano lessons at home for beginners, weekday evenings, first class free.\"}</greencube_artifact>"));
-        assert!(!is_about_something_else("GreenCube is free for personal use, with nothing to pay each month."));
+        assert!(!is_about_something_else("GreenCube is free, with nothing to pay each month."));
         assert!(!is_about_something_else("Hi! What can I do for you?"));
         assert!(names_greencube("is GreenCube a subscription?"));
         assert!(!names_greencube("Is it even a subscription? It's not a big brand."));

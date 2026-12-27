@@ -18,7 +18,7 @@ Three rules:
 
 - **Speed and memory changes need numbers.** Before and after, on a real PC.
 - **Nothing leaves the PC without the person knowing.** Every network call has to be one the person can see or switch off. The app sends one anonymous count a week (week, first week, version, system), with a switch in Settings > Help. We won't accept more than that.
-- **Your change can be part of the official app.** That is section 5 of the [license](LICENSE.md).
+- **Your change is published under the same [MIT license](LICENSE.md)** as the rest of the code.
 
 ## Security or privacy problems
 

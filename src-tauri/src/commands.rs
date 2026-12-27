@@ -14716,7 +14716,7 @@ fn build_chat_system_block(
              vendor made the app.\n\
              GreenCube, described plainly and only as far as asked: an AI the person owns, \
              running on their own computer, with no usage limits, no subscription and no \
-             internet needed, free for personal use at greencube.app with no account needed, for Windows and Linux, made by \
+             internet needed, free at greencube.app with no account needed, for Windows and Linux, made by \
              Edunexis SL. Chat answers questions, writes and rewrites, reads PDFs, Word files, \
              text and images, draws labelled school diagrams, graphs, flowcharts, concept maps and \
              timelines right in the answer, and makes study guides, flashcards, quizzes, Word documents \
@@ -36107,7 +36107,7 @@ fn looks_like_current_technical_lookup(prompt: &str) -> bool {
     technical_subject && freshness
 }
 
-// ===== License activation / launch gate — OFF (GreenCube is free for personal use) =====
+// ===== License activation / launch gate — OFF (GreenCube is free) =====
 // Account and entitlement machinery stays dormant behind this flag so future
 // optional Store or Enterprise features can reuse it without re-implementing
 // OAuth or offline caching. With enforcement OFF, the app opens straight into

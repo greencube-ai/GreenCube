@@ -127,7 +127,7 @@ export default function WelcomeBack({ onTour, onSkip }: { onTour: () => void; on
               className="max-w-[560px] rounded-[18px] border border-[var(--border)] bg-[var(--surface-card)] px-[26px] py-[22px] text-left text-[16.5px] leading-relaxed text-[#2b2925] shadow-[var(--shadow-sm)]"
               style={{ fontFamily: "var(--serif)" }}
             >
-              {t("Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free for personal use, and it's yours.")}
+              {t("Big tech wants to own AI, lock it behind subscriptions, and control how everyone uses it. I built GreenCube because the future belongs to everyone: an AI that runs on your own PC, keeps your chats private, works offline, and works for you so we can all prosper. It's free, and it's yours.")}
               <br />
               <br />
               {t("You were here before this version existed, and a lot of what's new comes from people like you using it every day. Thank you.")}
