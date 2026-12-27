@@ -23,27 +23,41 @@ enum Part {
 }
 
 pub fn mend(patch: &str) -> String {
-    let mut lines: Vec<&str> = patch.trim().lines().collect();
-    if lines.first().is_some_and(|line| line.trim() == BEGIN) {
-        lines.remove(0);
-    }
-    if lines.last().is_some_and(|line| line.trim() == END) {
-        lines.pop();
-    }
-    if !lines.first().is_some_and(|line| part_of(line).is_some()) {
-        return patch.to_string();
-    }
+    in_codex_words(patch).unwrap_or_else(|| patch.to_string())
+}
+
+/// None when it is not clear what is meant: a guess could write a line of the format into the person's file.
+fn in_codex_words(patch: &str) -> Option<String> {
     let mut out = vec![BEGIN.to_string()];
     let mut part = Part::Before;
-    for line in lines {
+    let mut ended = false;
+    for (n, line) in patch.trim().lines().enumerate() {
+        if line.trim_end() == BEGIN && (n == 0 || ended) {
+            // Several patches in one call are one patch over several files.
+            (part, ended) = (Part::Before, false);
+            continue;
+        }
+        if ended {
+            // After the end: only the fence of a code block, or nothing.
+            if line.trim().is_empty() || line.trim() == "```" {
+                continue;
+            }
+            return None;
+        }
+        if line.trim_end() == END {
+            ended = true;
+            continue;
+        }
         if let Some(next) = part_of(line) {
             part = next;
             out.push(line.to_string());
             continue;
         }
         match &mut part {
+            Part::Before => return None,
             Part::Add { marked: None } if line_numbers(line).is_some() => {}
-            Part::Add { .. } if line == END_OF_FILE => {}
+            Part::Add { .. } if line.trim_end() == END_OF_FILE => {}
+            Part::Add { .. } if line.starts_with("*** ") => return None,
             Part::Add { marked } => {
                 let known = *marked.get_or_insert(line.starts_with('+'));
                 out.push(if known && line.starts_with('+') { line.to_string() } else { format!("+{line}") });
@@ -54,11 +68,11 @@ pub fn mend(patch: &str) -> String {
                 *reached |= !line.starts_with("*** ");
                 out.push(line_numbers(line).unwrap_or_else(|| line.to_string()));
             }
-            Part::Before | Part::Delete => out.push(line.to_string()),
+            Part::Delete => out.push(line.to_string()),
         }
     }
     out.push(END.to_string());
-    out.join("\n")
+    (out.len() > 2).then(|| out.join("\n"))
 }
 
 fn part_of(line: &str) -> Option<Part> {
@@ -131,5 +145,36 @@ mod tests {
         for text in ["", "+ line", "s/a/b/", "*** Begin Patch\nprint(1)\n*** End Patch"] {
             assert_eq!(mend(text), text);
         }
+    }
+
+    #[test]
+    fn two_patches_in_one_call_are_one() {
+        let two = "*** Begin Patch\n*** Add File: a.md\n+x\n*** End Patch\n*** Begin Patch\n*** Add File: b.md\n+y\n*** End Patch";
+        assert_eq!(mend(two), "*** Begin Patch\n*** Add File: a.md\n+x\n*** Add File: b.md\n+y\n*** End Patch");
+    }
+
+    #[test]
+    fn a_line_of_the_format_never_lands_in_a_file() {
+        let whole = "*** Begin Patch\n*** Add File: a.md\n+x\n*** End Patch";
+        assert_eq!(mend(&format!("{whole}\n```")), whole);
+        assert_eq!(mend(&format!("{whole}\n\n")), whole);
+        for unclear in [
+            format!("{whole}\nDone, the file is there."),
+            format!("{whole}\n*** End Patch"),
+            "*** Begin Patch\n*** Add File: a.md\n+x\n*** Begin Patch\n*** Add File: b.md\n+y\n*** End Patch".to_string(),
+            "*** Begin Patch\n*** Add File: a.md\nx\n*** Change Line\ny\n*** End Patch".to_string(),
+        ] {
+            assert_eq!(mend(&unclear), unclear);
+        }
+    }
+
+    #[test]
+    fn a_file_may_hold_such_lines_itself() {
+        let marked = "*** Begin Patch\n*** Add File: how.md\n+*** Begin Patch\n+*** Update File: a\n+*** End Patch\n+after\n*** End Patch";
+        assert_eq!(mend(marked), marked);
+        let changed = "*** Begin Patch\n*** Update File: how.md\n@@\n *** Begin Patch\n-*** End Patch\n+*** End Patch now\n*** End Patch";
+        assert_eq!(mend(changed), changed);
+        let plain = "*** Begin Patch\n*** Add File: how.md\nStart:\n*** Begin Patch\n*** End Patch\nafter\n*** End Patch";
+        assert_eq!(mend(plain), plain);
     }
 }
