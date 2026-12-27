@@ -1813,6 +1813,7 @@
   "Eight coding agents, and every model set your way": "เอเจนต์เขียนโค้ดแปดตัว และปรับทุกโมเดลได้ตามใจคุณ",
   "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**เอเจนต์เขียนโค้ดแปดตัว** เลือกหนึ่งตัวในแท็บโค้ด เปิดมาก็เชื่อมต่อกับโมเดลบนพีซีของคุณแล้ว",
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**ปรับโมเดลไหนก็ได้ด้วยตัวเอง** อยู่ในการตั้งค่า เอนจิน ปรับแต่ง กลับไปใช้แบบอัตโนมัติได้ทุกเมื่อ",
+  "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**โอเพนซอร์ส** โค้ดทั้งหมดของ GreenCube อยู่บน GitHub ภายใต้สัญญาอนุญาต MIT",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**อีเมลไปถึงคนที่ถูกต้องบ่อยขึ้น** แต่ยังควรดูชื่อก่อน จะไม่มีอะไรถูกส่งออกไปจนกว่าคุณจะกดส่ง",
   "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**การนับเล็กๆ หนึ่งอย่าง** สัปดาห์ละครั้ง GreenCube จะบอกเราว่ามีพีซีอีกเครื่องใช้งาน พร้อมเวอร์ชัน ระบบ และสัปดาห์ที่ติดตั้ง ไม่มีชื่อ ไม่มีสิ่งที่คุณเขียน ปิดได้ในการตั้งค่า ความช่วยเหลือ"
 }

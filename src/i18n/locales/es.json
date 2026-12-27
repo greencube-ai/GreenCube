@@ -1884,6 +1884,7 @@
   "Eight coding agents, and every model set your way": "Ocho agentes de programación, y cada modelo a tu manera",
   "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**Ocho agentes de programación.** Elige uno en la pestaña Código. Se abre ya conectado al modelo de tu PC.",
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**Ajusta cualquier modelo a mano.** Está en Ajustes, Motor, Ajustar. Puedes volver al modo automático cuando quieras.",
+  "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**Código abierto.** Todo el código de GreenCube está en GitHub, con la licencia MIT.",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**Los correos aciertan más con la persona.** Aun así, mira antes el nombre: no sale nada hasta que pulsas Enviar.",
   "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**Un pequeño recuento.** Una vez por semana GreenCube nos dice que un PC más lo ha usado, con la versión, el sistema y la semana en que se instaló. Ni tu nombre ni nada de lo que escribes. Puedes desactivarlo en Ajustes, Ayuda."
 }

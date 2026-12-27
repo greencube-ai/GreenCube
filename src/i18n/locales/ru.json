@@ -1813,6 +1813,7 @@
   "Eight coding agents, and every model set your way": "Восемь агентов для кода, и любая модель по-вашему",
   "**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC.": "**Восемь агентов для кода.** Выберите одного на вкладке «Код». Он откроется уже подключённым к модели на вашем ПК.",
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**Настройте любую модель вручную.** Это в разделе Настройки, Движок, Настроить. Вернуться к автоматическому режиму можно в любой момент.",
+  "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**Открытый код.** Весь код GreenCube лежит на GitHub под лицензией MIT.",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**Письма чаще находят нужного человека.** Всё равно сначала посмотрите на имя: ничего не уйдёт, пока вы не нажмёте «Отправить».",
   "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**Один небольшой подсчёт.** Раз в неделю GreenCube сообщает нам, что им воспользовался ещё один ПК: версию, систему и неделю установки. Без имени и без того, что вы пишете. Отключить можно в разделе Настройки, Помощь."
 }

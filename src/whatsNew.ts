@@ -26,6 +26,7 @@ export const WHATS_NEW: WhatsNewEntry = {
   items: [
     msg("**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC."),
     msg("**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want."),
+    msg("**Open source.** All of GreenCube's code is on GitHub, under the MIT license."),
     msg("**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send."),
     msg("**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help."),
   ],
