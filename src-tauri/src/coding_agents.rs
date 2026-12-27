@@ -605,7 +605,13 @@ fn setup_codex(given: &Given) -> Result<Told, String> {
     let folder = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
     save(&folder.join(format!("{PROVIDER_ID}.config.toml")), &codex_profile(given))?;
     // Without a key it asks the person to sign in first.
-    Ok(Told::in_terminal(vec![(CODEX_KEY, API_KEY.to_string())]))
+    let mut env = vec![(CODEX_KEY, API_KEY.to_string())];
+    // On Windows it cannot learn the terminal's background and would paint for a dark one. With sixteen colours it
+    // uses the terminal's own, which are right on paper and in the dark, and follow a change of look.
+    if cfg!(windows) {
+        env.push(("TERM", "xterm-16color".to_string()));
+    }
+    Ok(Told::in_terminal(env))
 }
 
 /// The name Codex reads the key by.
@@ -632,11 +638,21 @@ fn codex_profile(given: &Given) -> String {
 /// with GreenCube added, from a folder of GreenCube's.
 fn setup_crush(given: &Given) -> Result<Told, String> {
     let theirs = std::env::var_os("CRUSH_GLOBAL_CONFIG").map(PathBuf::from).unwrap_or_else(|| config_home().join("crush"));
-    let mut settings = std::fs::read_to_string(theirs.join("crush.json"))
+    let settings = std::fs::read_to_string(theirs.join("crush.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    let text = serde_json::to_string_pretty(&crush_settings(settings, given)).map_err(|error| error.to_string())?;
+    save(&given.own.join("crush.json"), &(text + "\n"))?;
+    Ok(Told::in_terminal(vec![
+        ("CRUSH_GLOBAL_CONFIG", given.own.to_string_lossy().into_owned()),
+        ("CRUSH_GLOBAL_DATA", given.own.join("data").to_string_lossy().into_owned()),
+        ("CRUSH_DISABLE_METRICS", "1".to_string()),
+    ]))
+}
+
+fn crush_settings(mut settings: Value, given: &Given) -> Value {
     object_at(&mut settings, "providers").insert(
         PROVIDER_ID.to_string(),
         json!({
@@ -649,13 +665,10 @@ fn setup_crush(given: &Given) -> Result<Told, String> {
     );
     let ours = json!({ "model": MODEL_ID, "provider": PROVIDER_ID });
     settings["models"] = json!({ "large": ours, "small": ours });
-    let text = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
-    save(&given.own.join("crush.json"), &(text + "\n"))?;
-    Ok(Told::in_terminal(vec![
-        ("CRUSH_GLOBAL_CONFIG", given.own.to_string_lossy().into_owned()),
-        ("CRUSH_GLOBAL_DATA", given.own.join("data").to_string_lossy().into_owned()),
-        ("CRUSH_DISABLE_METRICS", "1".to_string()),
-    ]))
+    // It has dark looks only and fills the terminal with one; without its background it sits on the app's own.
+    object_at(&mut settings, "options");
+    object_at(&mut settings["options"], "tui").entry("transparent").or_insert(json!(true));
+    settings
 }
 
 fn setup_goose(given: &Given) -> Result<Told, String> {
@@ -768,6 +781,16 @@ mod tests {
         assert!(session.lines().any(|line| line == "approval_policy = \"on-request\""));
         assert!(provider.lines().any(|line| line == "base_url = \"http://127.0.0.1:8484/v1\""));
         assert!(provider.lines().any(|line| line == "wire_api = \"responses\""));
+    }
+
+    #[test]
+    fn crush_keeps_their_settings_and_sits_on_our_background() {
+        let settings = crush_settings(json!({ "options": { "debug": true }, "providers": { "theirs": {} } }), &given(32_768));
+        assert_eq!(settings["options"], json!({ "debug": true, "tui": { "transparent": true } }));
+        assert!(settings["providers"]["theirs"].is_object());
+        assert_eq!(settings["models"]["large"]["model"], MODEL_ID);
+        let settings = crush_settings(json!({ "options": { "tui": { "transparent": false } } }), &given(32_768));
+        assert_eq!(settings["options"]["tui"]["transparent"], false);
     }
 
     #[test]
