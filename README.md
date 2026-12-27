@@ -4,7 +4,7 @@
 
 **Own your AI. Don't rent it.** Ask it anything, study, write emails, organise your files. Your chats stay on your computer.
 
-### [Download for Windows](https://greencube.app/download) · [Download for Linux](https://greencube.app/download)
+### [Download for Windows](https://greencube.app/download) · [Download for Linux](https://greencube.app/download) · [♥ Donate](https://greencube.app/support)
 
 Install it and start asking. GreenCube looks at your PC, picks a model that fits and sets it up. You don't need an account, and it works without internet. A Mac version is on its way.
 
