@@ -237,6 +237,29 @@ pub fn terminal_write(id: String, data: String) -> Result<(), String> {
         .map_err(|error| format!("Could not send that to the terminal: {error}"))
 }
 
+/// Sends a report meant for the program running in the shell, such as a change of colours. False, and nothing is
+/// sent, when no program runs there: an agent that was killed never said goodbye, and the shell would take the
+/// report for typing.
+#[tauri::command(async)]
+pub fn terminal_tell(id: String, data: String) -> Result<bool, String> {
+    let shell = sessions()
+        .lock()
+        .map_err(|_| "Terminal state is unavailable.".to_string())?
+        .get(&id)
+        .and_then(|session| session.child.process_id());
+    if !shell.is_some_and(runs_a_program) {
+        return Ok(false);
+    }
+    terminal_write(id, data).map(|_| true)
+}
+
+fn runs_a_program(shell: u32) -> bool {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes();
+    let shell = sysinfo::Pid::from_u32(shell);
+    system.processes().values().any(|process| process.parent() == Some(shell))
+}
+
 #[tauri::command]
 pub fn terminal_resize(id: String, cols: u16, rows: u16) -> Result<(), String> {
     let open = sessions().lock().map_err(|_| "Terminal state is unavailable.".to_string())?;
@@ -292,6 +315,20 @@ mod tests {
         assert!(text.starts_with("ok"));
         assert!(text.ends_with('!'));
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn a_program_in_the_shell_is_seen_and_missed_when_gone() {
+        let mut program = if cfg!(windows) {
+            std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()
+        } else {
+            std::process::Command::new("sleep").arg("30").spawn()
+        }
+        .unwrap();
+        assert!(runs_a_program(std::process::id()));
+        assert!(!runs_a_program(program.id()));
+        let _ = program.kill();
+        let _ = program.wait();
     }
 
     #[test]

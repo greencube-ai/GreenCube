@@ -68,6 +68,7 @@ export default function ProjectTerminal({
     const start = () => {
       exited = false;
       early = [];
+      starting = true;
       const run = firstStart ? runRef.current : undefined;
       firstStart = false;
       invoke<string>("terminal_start", { folder, cols: term.cols, rows: term.rows, env: { ...terminalLookEnv(), ...envRef.current }, run })
@@ -78,16 +79,20 @@ export default function ProjectTerminal({
           }
           idRef.current = id;
           for (const output of early) if (output.id === id) term.write(output.data);
-          early = [];
         })
-        .catch((error) => term.writeln(`\r\n${String(error).replace(/^Error:\s*/, "")}`));
+        .catch((error) => term.writeln(`\r\n${String(error).replace(/^Error:\s*/, "")}`))
+        .finally(() => {
+          starting = false;
+          early = [];
+        });
     };
 
     // The shell can speak before its id has come back; that is kept and written then.
+    let starting = false;
     let early: TerminalOutputEvent[] = [];
     const unlistenOutput = listen<TerminalOutputEvent>("terminal-output", (event) => {
       if (event.payload.id === idRef.current) term.write(event.payload.data);
-      else if (!idRef.current) early.push(event.payload);
+      else if (starting) early.push(event.payload);
     });
     const unlistenExit = listen<{ id: string }>("terminal-exit", (event) => {
       if (event.payload.id !== idRef.current) return;
@@ -105,13 +110,22 @@ export default function ProjectTerminal({
       const id = idRef.current;
       if (id) void invoke("terminal_write", { id, data }).catch(() => {});
     };
+    const tellLook = () => {
+      const id = idRef.current;
+      if (!id) return;
+      invoke<boolean>("terminal_tell", { id, data: terminalLookReport(keyEvents) })
+        .then((told) => {
+          if (!told) wantsLook = false; // the program that asked is gone
+        })
+        .catch(() => {});
+    };
     let wantsLook = false;
     let keyEvents = false; // Windows' console asks for key events (mode 9001) when it takes them
     const asked = (on: boolean) => (params: (number | number[])[]) => {
       if (params.includes(9001)) keyEvents = on;
       if (params.includes(2031)) {
         wantsLook = on;
-        if (on && keyEvents) send(terminalLookReport(keyEvents));
+        if (on && keyEvents) tellLook();
       }
       return false; // xterm handles the rest of the request
     };
@@ -119,7 +133,7 @@ export default function ProjectTerminal({
     term.parser.registerCsiHandler({ prefix: "?", final: "l" }, asked(false));
     term.parser.registerCsiHandler({ prefix: "?", final: "n" }, (params) => {
       if (params[0] !== 996) return false;
-      send(terminalLookReport(keyEvents));
+      tellLook();
       return true;
     });
     // A program may set the text and background colour itself (10 and 11) and draw
@@ -138,7 +152,7 @@ export default function ProjectTerminal({
     const onLook = () => {
       term.options.theme = terminalTheme();
       for (const [code, colour] of ownColours) term.write(`\x1b]${code};${colour}\x1b\\`);
-      if (wantsLook) send(terminalLookReport(keyEvents));
+      if (wantsLook) tellLook();
     };
     window.addEventListener(THEME_EVENT, onLook);
 
