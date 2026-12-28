@@ -78,7 +78,16 @@ impl Turn<'_> {
         if by_itself.is_some() || which_inbox || self.next_under_a_card() {
             return by_itself;
         }
-        self.bookings_on_a_day().or_else(|| self.whatsapp_card()).or_else(|| crate::agent_core::act_in_code(self.prompt))
+        self.bookings_on_a_day().or_else(|| self.whatsapp_card()).or_else(|| {
+            if self.moves_something_else() { None } else { crate::agent_core::act_in_code(self.prompt) }
+        })
+    }
+
+    /// "skip to the end" said about a list or some code: the chat has answers and never named music.
+    fn moves_something_else(&self) -> bool {
+        self.last_answer().is_some()
+            && crate::agent_core::plan_in_code(self.prompt).is_some_and(|(action, _)| moves_the_player(&action.id))
+            && chat_without_music(&self.said_by("user").map(str::to_string).chain([self.prompt.to_string()]).collect::<Vec<_>>())
     }
 
     /// "next" under a quiz or flashcards is the next question, not the next song: it pressed the media key and said

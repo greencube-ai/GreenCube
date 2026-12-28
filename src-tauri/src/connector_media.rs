@@ -227,6 +227,11 @@ fn url_encode(text: &str) -> String {
         .collect()
 }
 
+/// Asked to play something, by the connector's own words.
+pub fn asks_to_play(message: &str) -> bool {
+    message.split_whitespace().count() <= 25 && crate::agent_core::pick_actions(message, &Media.actions(), 1).first().is_some_and(|action| action.id == "media.play")
+}
+
 fn spotify_installed() -> bool {
     #[cfg(target_os = "windows")]
     {
