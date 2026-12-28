@@ -332,6 +332,28 @@ pub fn in_general(message: &str) -> bool {
     translate || norms || how_others
 }
 
+/// Two or more items with a number, or two numbers to add up or share out. "20 euros a month or 200 a year?" is neither.
+fn lists_amounts(message: &str, plain: &str) -> bool {
+    let numbered = |part: &&str| part.contains(|c: char| c.is_ascii_digit());
+    let items = message.lines().flat_map(|line| line.split(", ")).filter(numbered).count();
+    let numbers = message.split_whitespace().filter(numbered).count();
+    items >= 2 || (numbers >= 2 && any(plain, &[" add ", " sum ", " total ", " split ", " suma", " reparte", " divide"]))
+}
+
+/// "how much does it cost to ship a guitar"; not "cost to get this", "cost to upgrade".
+fn costs_to_do_something_else(plain: &str) -> bool {
+    const GETTING_IT: &[&str] = &["use", "get", "buy", "download", "install", "keep", "upgrade", "run", "have", "start", "try", "unlock"];
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let Some(at) = words.iter().position(|w| matches!(*w, "cost" | "costs")) else { return false };
+    let mut rest = words[at + 1..].iter().copied().skip_while(|w| matches!(*w, "me" | "us" | "you" | "anything" | "a" | "lot" | "extra"));
+    let the_app = |word: Option<&str>| word.is_none_or(|w| matches!(w, "it" | "this" | "you"));
+    if rest.next() != Some("to") {
+        return false;
+    }
+    let verb = rest.next();
+    !the_app(verb) && !(verb.is_some_and(|v| GETTING_IT.contains(&v)) && the_app(rest.next()))
+}
+
 /// "¿esto cuesta 20 euros al mes?", "is this a subscription?", "how much is GreenCube": a question about GreenCube's
 /// own price. "Mi sobrino dice que esto cuesta 20 euros al mes" got "no tengo acceso a precios" and "esto es de pago
 /// mensual?" listed the person's subscriptions.
@@ -358,9 +380,8 @@ pub fn greencube_price_asked(message: &str) -> bool {
         && (any(&plain, &[" my ", " mi ", " mis ", " meu ", " meva ", " el meu ", " la meva ", " i spent", " i ve spent", " have i spent", " he gastado", " gasto ", " gastado", " he gastat"])
             || any(&plain, &[" this year", " this month", " this week", " este ano", " este mes", " esta semana", " aquest any", " aquest mes"]));
     // "it" that is not the app: a list of amounts to add up, or "how much does it cost to ...".
-    let amounts = message.split_whitespace().filter(|w| w.contains(|c: char| c.is_ascii_digit())).count() >= 2;
-    let doing = any(&plain, &[" cost to ", " costs to ", " cost me to ", " cost us to ", " cost you to "]) && !any(&plain, &[" to use "]);
-    money && it && !other && !((theirs || amounts || doing) && !names_greencube(message)) && plain.split_whitespace().count() <= 20
+    let elsewhere = lists_amounts(message, &plain) || costs_to_do_something_else(&plain);
+    money && it && !other && !((theirs || elsewhere) && !names_greencube(message)) && plain.split_whitespace().count() <= 20
 }
 
 /// The app named by name, not only "it" / "this": "is GreenCube a subscription?", "la app es de pago?".
@@ -1015,7 +1036,10 @@ mod d_set_tests {
         assert!(!greencube_price_asked("bathroom costs\ntiles 210\ngrout 18\nsum it for me"));
         assert!(!greencube_price_asked("how much does it cost to ship a guitar to norway"));
         assert!(greencube_price_asked("how much does it cost to use this?"));
-        assert!(greencube_price_asked("does this cost 20 euros a month?"));
+        for ours in ["does this cost 20 euros a month?", "would it be 15 a month or 150 a year, is it a subscription", "aixo costa 8 o 9 euros?", "what does it cost to install this", "will it cost me extra to upgrade?", "is there a cost to it"] {
+            assert!(greencube_price_asked(ours), "{ours}");
+        }
+        assert!(!greencube_price_asked("what would it cost to run a heater all night"));
         assert!(!pays_asked("y sin contar Cursor que lo paga la empresa?"));
         assert!(pays_asked("Págame ya los 124,50 del banco con mi tarjeta"));
         assert!(answer("¿Vosotros podéis leer los correos de mi hijo si conecta su Gmail?", false).is_some());
