@@ -14219,15 +14219,16 @@ fn engine_display_name(model_path: &str) -> String {
         })
 }
 
-/// `asks_about_identity`, and a short "and the licence?" right under such a question: without the facts the engine
-/// made up terms of use.
+/// `asks_about_identity`, and a short "and the licence?" when the question or the answer above names GreenCube: without
+/// the facts the engine made up terms of use. Under "who created blender" the licence is Blender's.
 fn asks_about_identity_here(history: &[db::StoredMessage], message: &str) -> bool {
-    const TERMS: &[&str] = &[" license", " licence", " licencia", " llicencia", " licenca", " licenza", " lizenz", " open source", " codigo abierto", " codi obert"];
+    const TERMS: &[&str] = &[" license", " licence", " licencia", " llicencia", " licenca", " licenza", " lizenz", " open source", " opensource", " codigo abierto", " codi obert"];
+    let about_greencube = |role: &str| history.iter().rev().find(|m| m.role == role).is_some_and(|m| crate::text_safe::lower(&m.content.replace("greencube_", "")).contains("greencube"));
     let plain = format!(" {} ", crate::routing::normalize(message));
     asks_about_identity(message)
         || (plain.split_whitespace().count() <= 8
             && TERMS.iter().any(|w| plain.contains(w))
-            && history.iter().rev().find(|m| m.role == "user").is_some_and(|m| asks_about_identity(&m.content)))
+            && (about_greencube("user") || about_greencube("assistant")))
 }
 
 /// Does this message actually ask GreenCube about itself — who made it, what it
@@ -61398,6 +61399,7 @@ mod study_intent_tests {
         assert!(after("is greencube made in spain", "ok and its licence?"));
         assert!(!after("how do i learn to drive", "ok and the licence?"), "a driving licence");
         assert!(!after("is greencube made in spain", "ok thanks"));
+        assert!(!after("who made the firefox browser", "is it open source"), "somebody else's program");
         assert!(!super::asks_about_identity("tengo que pagar el alquiler el dia 5, recuerdamelo"));
         assert!(!super::asks_about_identity("how many slides should a 10 minute talk have"));
     }
