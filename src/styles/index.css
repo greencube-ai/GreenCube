@@ -58,13 +58,14 @@ body {
    the absence of effects, not the addition of them. */
 
 /* Paper grain — the site's signature, lifted verbatim (same 300px fractalNoise
-   tile, same feColorMatrix, same multiply). It's what makes cream read as PAPER
+   tile, same darkening). It's what makes cream read as PAPER
    rather than as a beige rectangle, and it's the cheapest way for the app to
    feel like greencube.app.
  *
- * The feColorMatrix pushes the turbulence's R channel into RGB and forces alpha
- * to 1 — OPAQUE grey static. A recipe that instead pins RGB and varies alpha
- * multiplies out to ~2% and is invisible at any opacity.
+ * Drawn as black whose alpha is 1 minus the noise, which darkens a pixel exactly
+ * as multiplying it by the noise would (the gamma step is the sRGB curve). No
+ * mix-blend-mode: WebKitGTK does not apply it to this layer, and the opaque grey
+ * tile then washed out every text on Linux.
  *
  * Lower opacity than the site (0.24 → 0.10): a landing page is scanned once,
  * this is read for hours, and grain over live text is fatigue. Fixed + tiled, so
@@ -85,8 +86,7 @@ body {
   /* The site runs 0.24. 0.10 was my own hedge against fatigue and it read as no
      grain at all — an invisible texture is just a wasted layer. */
   opacity: 0.25;
-  mix-blend-mode: multiply;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.6' numOctaves='5' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  0 0 0 0 1'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.6' numOctaves='5' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  1 0 0 0 0'/%3E%3CfeComponentTransfer%3E%3CfeFuncA type='gamma' amplitude='-1.055' exponent='0.41667' offset='1.055'/%3E%3C/feComponentTransfer%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 @media (prefers-reduced-motion: reduce) {
   /* Static texture, no motion — nothing to disable. Kept explicit so nobody
