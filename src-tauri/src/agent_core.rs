@@ -301,13 +301,21 @@ pub fn plan_in_code(message: &str) -> Option<(ActionSpec, Value)> {
 /// ("i wanna hear some drake", "mute pls"), nothing rules them out, and it is not a question
 /// about the thing. The engine then picks one of these or none (see `choice_grammar`).
 pub fn maybe_asks(message: &str) -> Vec<ActionSpec> {
+    // The whole connector, not one action: "mute" names no volume word but is the media
+    // connector's; the engine picks among its few actions.
+    let Some(first) = hinted(message).into_iter().next() else { return Vec::new() };
+    connectors().iter().filter(|c| c.id() == first.connector).flat_map(|c| c.actions()).collect()
+}
+
+/// The actions whose own words are in the message, before the rest of their connector is offered beside them.
+pub fn hinted(message: &str) -> Vec<ActionSpec> {
     if message.split_whitespace().count() > 25 || message.contains("<file name=\"") || is_a_question_about_it(message) {
         return Vec::new();
     }
     let words = words_of(message);
     let spaced = format!(" {} ", words.join(" "));
     let connectors = connectors();
-    let mut found: Vec<ActionSpec> = connectors
+    connectors
         .iter()
         .filter(|c| c.connected())
         .flat_map(|c| c.actions())
@@ -322,13 +330,7 @@ pub fn maybe_asks(message: &str) -> Vec<ActionSpec> {
             let lone = any(&spec.asks.things) || any(&spec.asks.alone) || any(&spec.asks.short) || any(&spec.asks.leading) || any(&spec.asks.hints);
             !any(&spec.asks.not_with) && (paired || (short_message && lone))
         })
-        .collect();
-    // The whole connector, not one action: "mute" names no volume word but is the media
-    // connector's; the engine picks among its few actions.
-    if let Some(first) = found.first().map(|a| a.connector.clone()) {
-        found = connectors.iter().filter(|c| c.id() == first).flat_map(|c| c.actions()).collect();
-    }
-    found
+        .collect()
 }
 
 /// The engine's choice among `actions`, or none: a grammar that allows only those ids.

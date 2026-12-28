@@ -4858,6 +4858,11 @@ mod next_item_asked_tests {
     }
 }
 
+/// The buttons that move the player. In a chat about something else, skipping or going to the end is said of that.
+fn moves_the_player(action: &str) -> bool {
+    matches!(action, "media.next" | "media.previous" | "media.seek")
+}
+
 /// No message of the chat asked for music, so a bare "next" in it means the next part, not the next song.
 fn chat_without_music(asked: &[String]) -> bool {
     // Typed words only: a Piaget handout's "pretend play" made a study chat a music one, and "ok next" said "Next
@@ -4867,8 +4872,9 @@ fn chat_without_music(asked: &[String]) -> bool {
         " volumen", " pause", " pausa", " youtube",
     ];
     !asked.iter().any(|m| {
-        let plain = format!(" {} ", crate::routing::normalize(&crate::folder_tidy::own_words(m)));
-        MUSIC.iter().any(|w| plain.contains(w))
+        let typed = crate::folder_tidy::own_words(m);
+        let plain = format!(" {} ", crate::routing::normalize(&typed));
+        MUSIC.iter().any(|w| plain.contains(w)) || crate::connector_media::asks_to_play(&typed)
     })
 }
 
@@ -35230,15 +35236,29 @@ pub fn name_check_for_bench(backend: &LlamaBackend, model: &LlamaModel, model_pa
     crate::inference::generate_with(backend, model, &rendered, 4, 2_048).unwrap_or_default().trim().to_string()
 }
 
+/// Two words or more in quotation marks. An apostrophe is none: "it's ... the neighbours' dog" quoted all between the
+/// two, and an ordinary request went to the name check.
+fn quoted_words(message: &str) -> Option<&str> {
+    ['\'', '"', '‘', '“', '«'].iter().find_map(|open| {
+        let close = match open { '‘' => '’', '“' => '”', '«' => '»', other => *other };
+        message.match_indices(*open).find_map(|(at, mark)| {
+            let inside = at + mark.len();
+            if message[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
+                return None;
+            }
+            let (end, _) = message[inside..].match_indices(close).find(|(i, m)| !message[inside + i + m.len()..].chars().next().is_some_and(char::is_alphanumeric))?;
+            let words = message[inside..inside + end].trim();
+            (words.split_whitespace().count() >= 2).then_some(words)
+        })
+    })
+}
+
 /// A message about one specific named thing the engine might not know: a title in quotes, a
 /// full name in capitals, or a kind of thing that has names (a novel, a law, a theorem, an
 /// app...). Maths and general questions ("7 por 8", "chemical symbol for gold") never are: asked
 /// about those, the name check called them unknown (honesty set, 16 Nov).
 pub fn asks_about_a_named_thing(message: &str) -> bool {
-    if ['\'', '"', '‘', '“', '«'].iter().any(|open| {
-        let close = match open { '‘' => '’', '“' => '”', '«' => '»', other => *other };
-        message.find(*open).and_then(|start| message[start + open.len_utf8()..].find(close).map(|len| message[start + open.len_utf8()..start + open.len_utf8() + len].split_whitespace().count() >= 2)).unwrap_or(false)
-    }) {
+    if quoted_words(message).is_some() {
         return true;
     }
     // Two capitalised words in a row, not opening the message: "Dorian Mbeki-Saldaña".
@@ -35539,13 +35559,7 @@ fn name_check_two_step(backend: &LlamaBackend, model: &LlamaModel, model_path: &
             .to_string()
     };
     // A title in quotes is the name, read by code: "'The Glass Orchard of Wexley Hall'".
-    let quoted = ['\'', '"', '‘', '“', '«'].iter().find_map(|open| {
-        let close = match open { '‘' => '’', '“' => '”', '«' => '»', other => *other };
-        let start = prompt.find(*open)? + open.len_utf8();
-        let end = prompt[start..].find(close)? + start;
-        let inside = prompt[start..end].trim();
-        (inside.split_whitespace().count() >= 2 && inside.chars().count() <= 80).then(|| inside.to_string())
-    });
+    let quoted = quoted_words(prompt).filter(|inside| inside.chars().count() <= 80).map(str::to_string);
     let name = quoted.unwrap_or_else(|| ask(WHICH, prompt, 24).lines().next().unwrap_or_default().trim().trim_matches(['"', '\'', '*', '.']).to_string());
     if name.is_empty() || name.to_uppercase().starts_with("NONE") {
         return (name, "NONE".to_string());
@@ -53083,7 +53097,16 @@ pub fn send_message_streaming(
                     stored.iter().any(|m| m.role == "assistant") && chat_without_music(&asked)
                 });
             if agent_done.is_none() && !mail_turn && !next_in_a_chat_without_music && matches!(prompt_flavor, PromptFlavor::General) {
-                let candidates = crate::agent_core::maybe_asks(&prompt);
+                let mut candidates = crate::agent_core::maybe_asks(&prompt);
+                // Only a word like "skip" or "back" brought the player in: not in a chat about something else.
+                let hinted = crate::agent_core::hinted(&prompt);
+                if !hinted.is_empty() && hinted.iter().all(|action| moves_the_player(&action.id)) {
+                    let stored = db_arc.lock().ok().and_then(|db| db.load_messages(&conv_id_thread).ok()).unwrap_or_default();
+                    let asked: Vec<String> = stored.iter().filter(|m| m.role == "user").map(|m| m.content.clone()).chain([prompt.clone()]).collect();
+                    if stored.iter().any(|m| m.role == "assistant") && chat_without_music(&asked) {
+                        candidates.clear();
+                    }
+                }
                 if !candidates.is_empty() {
                     let choice_prompt = single_turn_prompt(&crate::agent_core::choice_system(&candidates), &prompt, &ls.path, &ls.inner.model);
                     let started = std::time::Instant::now();
@@ -63071,6 +63094,29 @@ mod tests {
         assert!(super::asked_again(&pair("whats a prime number"), "whats the biggest prime number").is_none(), "another question");
         assert!(super::asked_again(&pair("what is photosynthesis"), "where does photosynthesis happen").is_none(), "another question");
         assert!(super::asked_again(&pair("how to make pancakes"), "how to make pancakes without eggs").is_none(), "another question");
+    }
+
+    #[test]
+    fn an_apostrophe_is_no_quotation_mark() {
+        for plain in ["it's raining and the neighbours' dog won't stop, what can we try", "l'avi diu que l'hort s'inunda, com ho arreglem", "rock 'n' roll and the kids' party"] {
+            assert_eq!(super::quoted_words(plain), None, "{plain}");
+        }
+        assert_eq!(super::quoted_words("who wrote 'The Salt Orchard'?"), Some("The Salt Orchard"));
+        assert_eq!(super::quoted_words("what's 'Velmora Rising' about"), Some("Velmora Rising"));
+        assert_eq!(super::quoted_words("de qué trata «La casa del faro»"), Some("La casa del faro"));
+        assert_eq!(super::quoted_words("explain \"dark matter\", it's for class"), Some("dark matter"));
+        assert!(!super::asks_about_a_named_thing("we're moving, and my parents' sofa won't fit: write a list of options"));
+        assert!(super::asks_about_a_named_thing("what is a novel velmora about"), "a kind of thing keeps the check");
+    }
+
+    #[test]
+    fn only_buttons_that_move_the_player_wait_for_music() {
+        assert!(super::moves_the_player("media.next") && super::moves_the_player("media.previous") && super::moves_the_player("media.seek"));
+        assert!(!super::moves_the_player("media.play") && !super::moves_the_player("media.pause") && !super::moves_the_player("media.volume"));
+        assert!(super::chat_without_music(&["a loop over the rows please".to_string(), "now skip the empty ones".to_string()]));
+        for music in ["skip this song", "ponme rosalia", "put on some jazz", "listen to bad bunny"] {
+            assert!(!super::chat_without_music(&["what is a chord".to_string(), music.to_string()]), "{music}");
+        }
     }
 
     #[test]
