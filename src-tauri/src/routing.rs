@@ -229,6 +229,31 @@ fn cartoon_of_something(spaced: &str, words: &[&str]) -> bool {
     named && words.len() <= 10 && !words.iter().any(|w| SENTENCE.contains(w))
 }
 
+/// Paint as a thing that costs money, its amount right after it: "wood 90, paint 12.50, nails 4" is no order to paint.
+/// "paint 3 cats" is one: there the number counts something.
+fn paint_has_a_price(message: &str) -> bool {
+    const MONEY: &[&str] = &["euro", "euros", "eur", "dollar", "dollars", "usd", "pound", "pounds", "gbp"];
+    let bare = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    message.lines().any(|line| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        words.iter().enumerate().any(|(at, word)| {
+            if bare(word) != "paint" {
+                return false;
+            }
+            let Some(next) = words.get(at + 1) else { return false };
+            let money_first = MONEY.contains(&bare(next).as_str());
+            let Some(next) = words.get(at + 1 + usize::from(money_first)) else { return false };
+            let amount = bare(next);
+            let number = amount.starts_with(|c: char| c.is_ascii_digit()) && amount.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',');
+            // 12.50 or 12,50; "1,000" counts things.
+            let cents = amount.rsplit_once(['.', ',']).is_some_and(|(_, after)| after.len() == 2);
+            let after = words.get(at + 2);
+            let priced = money_first || cents || next.contains(['$', '€', '£']) || after.is_none() || next.ends_with([',', ';', '.', ')']) || after.is_some_and(|w| MONEY.contains(&bare(w).as_str()));
+            number && priced
+        })
+    })
+}
+
 fn asks_for_a_drawing_plainly(message: &str) -> bool {
     let plain = normalize(message);
     let spaced = format!(" {plain} ");
@@ -277,7 +302,7 @@ fn asks_for_a_drawing_plainly(message: &str) -> bool {
     // The verb itself: "dibuja", "me la dibujas", "sketch the kidney". "dibujo"
     // as a noun counts below.
     let verb = words.iter().any(|w| draw_word(w) && !matches!(*w, "dibujo" | "dibujito" | "dibujado" | "dibujada"))
-        || words.iter().any(|w| matches!(*w, "illustrate" | "paint") || w.starts_with("ilustrar") || matches!(*w, "ilustra" | "ilustrame"));
+        || words.iter().any(|w| (*w == "paint" && !paint_has_a_price(message)) || *w == "illustrate" || w.starts_with("ilustrar") || matches!(*w, "ilustra" | "ilustrame"));
     if verb && !spaced.contains(" illustrate my ") {
         return true;
     }
@@ -566,6 +591,16 @@ mod tests {
             "picture day at school is tomorrow, what should I wear",
         ] {
             assert!(!super::asks_for_a_drawing(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn paint_with_a_price_is_a_thing_to_buy() {
+        for bought in ["shopping so far: glue 4, paint 18.20, brushes 9", "paint 30", "tiles €60, paint €15 and tape €3", "sum these: timber 45, paint 12, screws 6", "paint 31\nglue 5", "paint 31 euros and glue 5", "paint (31)", "paint EUR 31"] {
+            assert!(!super::asks_for_a_drawing(bought), "{bought}");
+        }
+        for asked in ["paint 3 cats on a sofa", "paint a horse", "paint me 2 dogs, playing", "paint 1,000 butterflies", "glue cost 4, now paint a boat"] {
+            assert!(super::asks_for_a_drawing(asked), "{asked}");
         }
     }
 
