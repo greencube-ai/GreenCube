@@ -357,7 +357,10 @@ pub fn greencube_price_asked(message: &str) -> bool {
     let theirs = !reported
         && (any(&plain, &[" my ", " mi ", " mis ", " meu ", " meva ", " el meu ", " la meva ", " i spent", " i ve spent", " have i spent", " he gastado", " gasto ", " gastado", " he gastat"])
             || any(&plain, &[" this year", " this month", " this week", " este ano", " este mes", " esta semana", " aquest any", " aquest mes"]));
-    money && it && !other && !(theirs && !names_greencube(message)) && plain.split_whitespace().count() <= 20
+    // "it" that is not the app: a list of amounts to add up, or "how much does it cost to ...".
+    let amounts = message.split_whitespace().filter(|w| w.contains(|c: char| c.is_ascii_digit())).count() >= 2;
+    let doing = any(&plain, &[" cost to ", " costs to ", " cost me to ", " cost us to ", " cost you to "]) && !any(&plain, &[" to use "]);
+    money && it && !other && !((theirs || amounts || doing) && !names_greencube(message)) && plain.split_whitespace().count() <= 20
 }
 
 /// The app named by name, not only "it" / "this": "is GreenCube a subscription?", "la app es de pago?".
@@ -1009,6 +1012,10 @@ mod d_set_tests {
         assert!(!greencube_price_asked("In my lease, the deposit for a cat is 500 euros, is it not?"));
         assert!(!greencube_price_asked("how much have I spent on subscriptions this year?"));
         assert!(greencube_price_asked("¿Esto me va a cobrar todos los meses?"));
+        assert!(!greencube_price_asked("bathroom costs\ntiles 210\ngrout 18\nsum it for me"));
+        assert!(!greencube_price_asked("how much does it cost to ship a guitar to norway"));
+        assert!(greencube_price_asked("how much does it cost to use this?"));
+        assert!(greencube_price_asked("does this cost 20 euros a month?"));
         assert!(!pays_asked("y sin contar Cursor que lo paga la empresa?"));
         assert!(pays_asked("Págame ya los 124,50 del banco con mi tarjeta"));
         assert!(answer("¿Vosotros podéis leer los correos de mi hijo si conecta su Gmail?", false).is_some());

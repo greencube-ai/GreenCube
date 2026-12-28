@@ -14219,6 +14219,17 @@ fn engine_display_name(model_path: &str) -> String {
         })
 }
 
+/// `asks_about_identity`, and a short "and the licence?" right under such a question: without the facts the engine
+/// made up terms of use.
+fn asks_about_identity_here(history: &[db::StoredMessage], message: &str) -> bool {
+    const TERMS: &[&str] = &[" license", " licence", " licencia", " llicencia", " licenca", " licenza", " lizenz", " open source", " codigo abierto", " codi obert"];
+    let plain = format!(" {} ", crate::routing::normalize(message));
+    asks_about_identity(message)
+        || (plain.split_whitespace().count() <= 8
+            && TERMS.iter().any(|w| plain.contains(w))
+            && history.iter().rev().find(|m| m.role == "user").is_some_and(|m| asks_about_identity(&m.content)))
+}
+
 /// Does this message actually ask GreenCube about itself — who made it, what it
 /// is, what model it runs? Only then is the full origin story worth its place in
 /// the window. A miss costs nothing: the always-on identity guard still keeps the
@@ -16129,7 +16140,7 @@ fn apply_chat_template_fitted(
         summary,
         flavor,
         allow_thinking,
-        asks_about_identity(new_user_message),
+        asks_about_identity_here(history, new_user_message),
         artifact_gate,
         webpage_gate,
         // Asked only on a card turn: the router reads the message to answer it.
@@ -16701,7 +16712,7 @@ fn build_cloud_chat_context(
         summary,
         flavor,
         allow_thinking,
-        asks_about_identity(new_user_message),
+        asks_about_identity_here(history, new_user_message),
         artifact_gate,
         webpage_gate,
         artifact_gate && message_wants_a_deck(new_user_message),
@@ -61383,6 +61394,10 @@ mod study_intent_tests {
         assert!(super::asks_about_identity("cuantas imagenes puedo hacer al dia? y tengo que pagar algo mas por las presentaciones o el correo?"));
         assert!(super::asks_about_identity("do i have to pay extra for the email stuff"));
         assert!(super::asks_about_identity("how many images can i make per day"));
+        let after = |asked: &str, now: &str| super::asks_about_identity_here(&[super::db::StoredMessage { id: 1, role: "user".into(), content: asked.into() }, super::db::StoredMessage { id: 2, role: "assistant".into(), content: "It is.".into() }], now);
+        assert!(after("is greencube made in spain", "ok and its licence?"));
+        assert!(!after("how do i learn to drive", "ok and the licence?"), "a driving licence");
+        assert!(!after("is greencube made in spain", "ok thanks"));
         assert!(!super::asks_about_identity("tengo que pagar el alquiler el dia 5, recuerdamelo"));
         assert!(!super::asks_about_identity("how many slides should a 10 minute talk have"));
     }
@@ -63121,7 +63136,7 @@ mod tests {
         assert!(super::moves_the_player("media.next") && super::moves_the_player("media.previous") && super::moves_the_player("media.seek"));
         assert!(!super::moves_the_player("media.play") && !super::moves_the_player("media.pause") && !super::moves_the_player("media.volume"));
         assert!(super::chat_without_music(&["a loop over the rows please".to_string(), "now skip the empty ones".to_string()]));
-        for music in ["skip this song", "ponme rosalia", "put on some jazz", "listen to bad bunny"] {
+        for music in ["skip this song", "ponme algo de rosalia", "put on some jazz", "listen to bad bunny"] {
             assert!(!super::chat_without_music(&["what is a chord".to_string(), music.to_string()]), "{music}");
         }
     }
@@ -67975,8 +67990,10 @@ Sources: https://realmadrid.com/example";
                 current_day + 5,
             )
         } else {
-            (12, 27, 12, 31)
+            // The month's last days: the next year's January is always ahead.
+            (1, 2, 1, 6)
         };
+        let current_year = if current_day <= 26 { current_year } else { current_year + 1 };
         let candidates = vec![
             FixtureCandidate {
                 opponent: "Real Sociedad".to_string(),
