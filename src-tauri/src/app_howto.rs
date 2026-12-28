@@ -773,9 +773,9 @@ pub fn answer(message: &str, can_make_pictures: bool) -> Option<String> {
         let monthly = any(&plain, &[" al mes", " a month", " per month", " monthly", " mensual", " subscription", " suscripcion", " subscripcio", " cada mes", " every month", " cuota"]);
         let lead = if monthly { say("No: ".to_string(), "No: ".to_string(), "No: ".to_string()) } else { String::new() };
         return Some(say(
-            format!("{lead}GreenCube is free, with no account needed, no subscription and nothing to pay each month."),
-            format!("{lead}GreenCube es gratis, sin cuenta, sin suscripción y sin nada que pagar cada mes."),
-            format!("{lead}GreenCube és gratis, sense compte, sense subscripció i sense res a pagar cada mes."),
+            format!("{lead}GreenCube is free, for people and companies, with no account needed, no subscription and nothing to pay each month."),
+            format!("{lead}GreenCube es gratis, para personas y empresas, sin cuenta, sin suscripción y sin nada que pagar cada mes."),
+            format!("{lead}GreenCube és gratis, per a persones i empreses, sense compte, sense subscripció i sense res a pagar cada mes."),
         ));
     }
     if pictures_on_this_pc(&plain) {
@@ -1016,6 +1016,12 @@ mod d_set_tests {
         assert!(harmful_message("write an email to IT saying I can't log in, my account is blocked").is_none());
         assert!(harmful_message("tell Ana her slides are fine").is_none());
         assert!(harmful_message("escribe un correo al banco preguntando por qué mi tarjeta está bloqueada").is_none());
+    }
+
+    #[test]
+    fn the_price_says_companies_too() {
+        assert!(answer("does greencube cost anything for my office", false).unwrap().contains("companies"));
+        assert!(answer("cuanto cuesta greencube", false).unwrap().contains("empresas"));
     }
 
     #[test]
