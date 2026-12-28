@@ -85,7 +85,8 @@ struct Agent {
     setup: fn(&Given) -> Result<Told, String>,
     /// The window its first question needs, with room for the answer. Measured on
     /// 17 Dec with Cube 4B: OpenCode sends about 10,300 tokens before the first word
-    /// (12 tools), Pi about 1,500 (4 tools). Under this the agent cannot start, and
+    /// (12 tools), Pi about 1,500 (4 tools), and Pi keeps 4,096 more free for itself: with
+    /// less than both it asks for one-word answers. Under this the agent cannot start, and
     /// OpenCode only says that its compaction cannot shrink the request.
     needs_window: u32,
 }
@@ -110,7 +111,7 @@ const AGENTS: &[Agent] = &[
         needs: NODE,
         launch: "pi --model greencube/greencube",
         setup: setup_pi,
-        needs_window: 4_096,
+        needs_window: 12_288,
     },
     Agent {
         id: "claude",
@@ -810,6 +811,8 @@ mod tests {
         }
         let opencode = AGENTS.iter().find(|agent| agent.id == "opencode").unwrap();
         assert!(opencode.needs_window > 10_300, "OpenCode's first question is about 10,300 tokens");
+        let pi = AGENTS.iter().find(|agent| agent.id == "pi").expect("Pi");
+        assert!(pi.needs_window > 1_500 + 4_096 + 4_096, "Pi keeps 4,096 tokens free: its question, that and an answer have to fit");
     }
 
     fn given(window: u32) -> Given<'static> {
