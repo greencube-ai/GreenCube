@@ -6578,6 +6578,8 @@ mod forced_artifact_grammar_tests {
 
     #[test]
     fn side_call_preserves_long_resident_context_without_affecting_followups() {
+        use llama_cpp_2::token::LlamaToken;
+        use super::{ephemeral_side_window, should_preserve_resident_for_side_call};
         let live: Vec<LlamaToken> = (0..12_000).map(LlamaToken).collect();
         // Short unrelated title-generation call after a 12k coding-agent turn.
         let title_prompt: Vec<LlamaToken> = (90_000..90_180).map(LlamaToken).collect();
@@ -6604,6 +6606,7 @@ mod forced_artifact_grammar_tests {
 
     #[test]
     fn sliding_window_and_recurrent_models_both_enable_lightweight_way_points() {
+        use super::should_use_way_points;
         assert!(!should_use_way_points(false, false, Some(1024)));
         assert!(!should_use_way_points(true, true, None));
         // Recurrent / hybrid models (e.g. Qwen 3.5) cannot rewind KV directly.
