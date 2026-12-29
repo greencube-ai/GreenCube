@@ -132,13 +132,56 @@ fn way_point_to_drop(points: &[usize]) -> Option<usize> {
 }
 
 /// Go back to way point `at`: its running state, and every later word forgotten.
-fn return_to_way_point(ctx: &mut LlamaContext, points: &[WayPoint], at: usize) -> bool {
+fn return_to_way_point(
+    ctx: &mut LlamaContext,
+    points: &[WayPoint],
+    at: usize,
+    sliding_window: Option<usize>,
+) -> bool {
     let Some(point) = points.iter().find(|point| point.at == at) else {
         return false;
     };
     ctx.state_seq_set(&point.state, 0).is_ok()
         && matches!(ctx.clear_kv_cache_seq(Some(0), Some(at as u32), None), Ok(true))
         && ctx.kv_cache_seq_pos_max(0) == at as i32 - 1
+        && window_intact(ctx.kv_cache_seq_pos_min(0), at, sliding_window)
+}
+
+/// Short unrelated side calls (for example, a coding agent requesting a chat
+/// title or short summary right after a long turn) should run in a tiny
+/// temporary context instead of wiping a long live resident KV cache.
+const SIDE_CALL_MIN_RESIDENT_TOKENS: usize = 2_048;
+const SIDE_CALL_MAX_PROMPT_TOKENS: usize = 1_024;
+const SIDE_CALL_MAX_TOTAL_TOKENS: usize = 4_096;
+
+fn should_preserve_resident_for_side_call(
+    live_tokens: &[LlamaToken],
+    prompt_tokens: &[LlamaToken],
+    max_tokens: u32,
+) -> bool {
+    live_tokens.len() >= SIDE_CALL_MIN_RESIDENT_TOKENS
+        && prompt_tokens.len() <= SIDE_CALL_MAX_PROMPT_TOKENS
+        && prompt_tokens.len().saturating_add(max_tokens as usize) <= SIDE_CALL_MAX_TOTAL_TOKENS
+        && common_prefix_len(live_tokens, prompt_tokens) < MIN_PREFIX_REUSE
+}
+
+fn ephemeral_side_window(prompt_tokens: usize, max_tokens: u32) -> u32 {
+    prompt_tokens
+        .saturating_add(max_tokens as usize)
+        .saturating_add(256)
+        .clamp(1_024, SIDE_CALL_MAX_TOTAL_TOKENS) as u32
+}
+
+/// Whether `ResidentContext` should record lightweight `PARTIAL_ONLY` way points
+/// during prefill: needed for both recurrent/hybrid models (`!can_rewind`) and
+/// sliding-window models (`sliding_window.is_some()`), where a full snapshot can
+/// exceed tight RAM budgets while `PARTIAL_ONLY` saves only the small window/state.
+fn should_use_way_points(
+    use_resident: bool,
+    can_rewind: bool,
+    sliding_window: Option<usize>,
+) -> bool {
+    use_resident && (!can_rewind || sliding_window.is_some())
 }
 
 /// Keep a way point after `at` tokens, within the memory all saved states share.
@@ -989,7 +1032,7 @@ fn remember_checkpoint(ctx: &LlamaContext, model_key: usize, ctx_window: u32, to
     };
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let available = sys.available_memory() as usize;
+    let available = crate::hardware::available_memory_bytes(&sys) as usize;
     let new_len = tokens.len();
     let replaced_bytes = checkpoint()
         .lock()
@@ -2036,7 +2079,7 @@ fn remember_prefix(ctx: &LlamaContext, model_key: usize, ctx_window: u32, tokens
     // the copy is the wrong trade, so it is simply not kept.
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let available = sys.available_memory() as usize;
+    let available = crate::hardware::available_memory_bytes(&sys) as usize;
     let snapshot = state.byte_len();
     let replaced_bytes = prefix_cache()
         .lock()
@@ -4678,6 +4721,10 @@ where
     // question for the same processor.
     let _busy = crate::benchmark::EngineBusy::start();
 
+    let tokens = model
+        .str_to_token(prompt, AddBos::Always)
+        .context("Failed to tokenize prompt")?;
+
     let model_key = model.identity_key();
     let want_qkv = should_use_quantized_kv(model);
     let want_cpu = is_processor_only_context();
@@ -4689,7 +4736,7 @@ where
     // Only main chat windows (>= 4096 tokens) own the persistent ResidentContext.
     // Short helper calls (e.g. 1024-token title generation or memory extraction)
     // must use a small temporary context without evicting the live chat KV cache!
-    let use_resident = resident_context_enabled() && want_window >= 4096;
+    let mut use_resident = resident_context_enabled() && want_window >= 4096;
     let model_sig = (model.size(), model.n_vocab());
     let has_matching_mtp = use_resident
         && mtp_enabled()
@@ -4697,6 +4744,54 @@ where
             .lock()
             .ok()
             .is_some_and(|s| s.as_ref().is_some_and(|d| d.target_model_sig == model_sig));
+
+    // When a coding agent or chat already has a long warmed ResidentContext and
+    // fires a short unrelated background call (e.g. title or summary generation)
+    // through the same full-window endpoint, serve the side call in a small
+    // temporary context so the long conversation's KV cache is not wiped.
+    let mut is_side_call = false;
+    let mut side_ctx_result = None;
+    if use_resident {
+        let should_keep_resident = resident_context()
+            .lock()
+            .ok()
+            .is_some_and(|slot| {
+                slot.as_ref().is_some_and(|r| {
+                    resident_context_matches(
+                        r.model_key,
+                        r.n_ctx,
+                        r.requested_n_ctx,
+                        r.requested_qkv,
+                        r.processor_only,
+                        r.mtp_active,
+                        model_key,
+                        want_window,
+                        want_qkv,
+                        want_cpu,
+                        has_matching_mtp,
+                    ) && should_preserve_resident_for_side_call(&r.live_tokens, &tokens, max_tokens)
+                })
+            });
+        if should_keep_resident {
+            let side_window = ephemeral_side_window(tokens.len(), max_tokens);
+            let static_model: &'static LlamaModel = unsafe { &*(model as *const LlamaModel) };
+            match new_context_with_fallback_ex(backend, static_model, side_window) {
+                Ok(created) => {
+                    log::info!(
+                        "Serving short unrelated request ({} prompt tokens) in ephemeral {} context; keeping resident KV cache warm",
+                        tokens.len(),
+                        created.1
+                    );
+                    side_ctx_result = Some(created);
+                    use_resident = false;
+                    is_side_call = true;
+                }
+                Err(e) => {
+                    log::debug!("Ephemeral side context unavailable ({e}); falling back to resident context");
+                }
+            }
+        }
+    }
 
     // Reuse the resident context directly when model, window, KV mode, MTP state and
     // processor-only flag match — avoids per-turn Vulkan/RAM buffer teardown
@@ -4728,90 +4823,90 @@ where
     };
 
     let mut way_points: Vec<WayPoint> = Vec::new();
-    let (mut handle, ctx_window, actual_qkv, live_tokens_opt) = match reused_resident {
-        Some(res) => {
-            way_points = res.way_points;
-            (res.handle, res.n_ctx, res.quantized_kv, Some(res.live_tokens))
-        }
-        None => {
-            // SAFETY: when `use_resident` is true, LoadedModel::drop and
-            // clear_mtp_draft_model() + forget_prefix_cache() always drop
-            // RESIDENT_CONTEXT before `model` or any companion MTP draft model
-            // is freed; when false, `handle` is dropped before this function returns.
-            let static_model: &'static LlamaModel = unsafe { &*(model as *const LlamaModel) };
-            let (ctx, mut w, mut actual_qkv) = new_context_with_fallback_ex(backend, static_model, n_ctx)?;
-            let handle = if has_matching_mtp {
-                // SAFETY: `MTP_DRAFT_MODEL` stores a boxed LlamaModel whose heap address
-                // stays fixed until `clear_mtp_draft_model()`, which drops `RESIDENT_CONTEXT` first.
-                let draft_info: Option<(*const LlamaModel, bool, llama_cpp_2::speculative::SpeculativeKind)> = mtp_draft_slot()
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.as_ref()
-                            .filter(|d| d.target_model_sig == model_sig)
-                            .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
-                    });
-                if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
-                    let static_draft: &'static LlamaModel = unsafe { &*ptr };
-                    let target_ctx_len = ctx.n_ctx();
-                    // Only the ceiling, the same for every computer: `DraftDepth`
-                    // finds the best depth below it while writing (block drafters
-                    // run their full trained block in one parallel pass).
-                    let base_n_max = crate::engine_tuning::helper_depth()
-                        .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
-                        .unwrap_or(DEEPEST_DRAFT);
-                    let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
-                    let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
-                    let draft_params = helper_params_for_kind(
-                        draft_params,
-                        target_ctx_len,
-                        draft_on_gpu,
-                        draft_kind,
-                        n_max,
-                    );
-                    // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
-                    // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
-                    // all read target layer state or shared tensors from `ctx_other`.
-                    match static_draft.new_context_with_ctx_other(backend, draft_params, &ctx) {
-                        Ok(draft_ctx) => {
-                            let mtp_params = llama_cpp_2::speculative::MtpSpeculativeParams {
-                                n_max,
-                                n_min: 0,
-                                p_min: 0.0,
-                            };
-                            match llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, draft_kind, mtp_params) {
-                                Ok(mtp) => {
-                                    log::info!("Speculative context initialized (kind={}, n_max={n_max}, window={w})", draft_kind.label());
-                                    ResidentHandle::Mtp(mtp)
-                                }
-                                Err(e) => {
-                                    log::warn!("Speculative init failed (kind={}, err={e}); using plain decode", draft_kind.label());
-                                    let (fallback_ctx, fb_w, fb_qkv) =
-                                        new_context_with_fallback_ex(backend, static_model, w)?;
-                                    w = fb_w;
-                                    actual_qkv = fb_qkv;
-                                    ResidentHandle::Plain(fallback_ctx)
+    let (mut handle, ctx_window, actual_qkv, live_tokens_opt) = if let Some((ctx, w, actual_qkv)) = side_ctx_result {
+        (ResidentHandle::Plain(ctx), w, actual_qkv, None)
+    } else {
+        match reused_resident {
+            Some(res) => {
+                way_points = res.way_points;
+                (res.handle, res.n_ctx, res.quantized_kv, Some(res.live_tokens))
+            }
+            None => {
+                // SAFETY: when `use_resident` is true, LoadedModel::drop and
+                // clear_mtp_draft_model() + forget_prefix_cache() always drop
+                // RESIDENT_CONTEXT before `model` or any companion MTP draft model
+                // is freed; when false, `handle` is dropped before this function returns.
+                let static_model: &'static LlamaModel = unsafe { &*(model as *const LlamaModel) };
+                let (ctx, mut w, mut actual_qkv) = new_context_with_fallback_ex(backend, static_model, n_ctx)?;
+                let handle = if has_matching_mtp && use_resident {
+                    // SAFETY: `MTP_DRAFT_MODEL` stores a boxed LlamaModel whose heap address
+                    // stays fixed until `clear_mtp_draft_model()`, which drops `RESIDENT_CONTEXT` first.
+                    let draft_info: Option<(*const LlamaModel, bool, llama_cpp_2::speculative::SpeculativeKind)> = mtp_draft_slot()
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            s.as_ref()
+                                .filter(|d| d.target_model_sig == model_sig)
+                                .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
+                        });
+                    if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
+                        let static_draft: &'static LlamaModel = unsafe { &*ptr };
+                        let target_ctx_len = ctx.n_ctx();
+                        // Only the ceiling, the same for every computer: `DraftDepth`
+                        // finds the best depth below it while writing (block drafters
+                        // run their full trained block in one parallel pass).
+                        let base_n_max = crate::engine_tuning::helper_depth()
+                            .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
+                            .unwrap_or(DEEPEST_DRAFT);
+                        let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
+                        let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
+                        let draft_params = helper_params_for_kind(
+                            draft_params,
+                            target_ctx_len,
+                            draft_on_gpu,
+                            draft_kind,
+                            n_max,
+                        );
+                        // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
+                        // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
+                        // all read target layer state or shared tensors from `ctx_other`.
+                        match static_draft.new_context_with_ctx_other(backend, draft_params, &ctx) {
+                            Ok(draft_ctx) => {
+                                let mtp_params = llama_cpp_2::speculative::MtpSpeculativeParams {
+                                    n_max,
+                                    n_min: 0,
+                                    p_min: 0.0,
+                                };
+                                match llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, draft_kind, mtp_params) {
+                                    Ok(mtp) => {
+                                        log::info!("Speculative context initialized (kind={}, n_max={n_max}, window={w})", draft_kind.label());
+                                        ResidentHandle::Mtp(mtp)
+                                    }
+                                    Err(e) => {
+                                        log::warn!("Speculative init failed (kind={}, err={e}); using plain decode", draft_kind.label());
+                                        let (fallback_ctx, fb_w, fb_qkv) =
+                                            new_context_with_fallback_ex(backend, static_model, w)?;
+                                        w = fb_w;
+                                        actual_qkv = fb_qkv;
+                                        ResidentHandle::Plain(fallback_ctx)
+                                    }
                                 }
                             }
+                            Err(e) => {
+                                log::warn!("MTP draft context init failed ({e}); using plain decode");
+                                ResidentHandle::Plain(ctx)
+                            }
                         }
-                        Err(e) => {
-                            log::warn!("MTP draft context init failed ({e}); using plain decode");
-                            ResidentHandle::Plain(ctx)
-                        }
+                    } else {
+                        ResidentHandle::Plain(ctx)
                     }
                 } else {
                     ResidentHandle::Plain(ctx)
-                }
-            } else {
-                ResidentHandle::Plain(ctx)
-            };
-            (handle, w, actual_qkv, None)
+                };
+                (handle, w, actual_qkv, None)
+            }
         }
     };
-
-    let tokens = model
-        .str_to_token(prompt, AddBos::Always)
-        .context("Failed to tokenize prompt")?;
 
     let n_prompt = tokens.len() as i32;
 
@@ -4819,6 +4914,23 @@ where
     // otherwise a prompt that fits the request but not the clamped window slips
     // past here and crashes llama.cpp during decode. Clean error instead of crash.
     if tokens.len() >= ctx_window as usize {
+        if use_resident {
+            let mtp_active = matches!(handle, ResidentHandle::Mtp(_));
+            if let Ok(mut slot) = resident_context().lock() {
+                *slot = Some(ResidentContext {
+                    handle,
+                    model_key,
+                    n_ctx: ctx_window,
+                    requested_n_ctx: want_window,
+                    quantized_kv: actual_qkv,
+                    requested_qkv: want_qkv,
+                    processor_only: want_cpu,
+                    mtp_active,
+                    live_tokens: live_tokens_opt.unwrap_or_default(),
+                    way_points,
+                });
+            }
+        }
         return Err(anyhow::anyhow!(
             "Prompt is too long ({} tokens) for this model's context window ({} tokens). \
              The attached file or conversation history is too large — try a shorter message, \
@@ -4842,16 +4954,26 @@ where
     // then fall back to PREFIX_CACHE / CHECKPOINT snapshots.
     let mut reused = 0usize;
     let mut reused_from_live = false;
-    let use_way_points = use_resident && !can_rewind(model);
+    let swa = sliding_window(model);
+    let use_way_points = should_use_way_points(use_resident, can_rewind(model), swa);
     if let Some(live_tokens) = live_tokens_opt.as_ref() {
-        let candidate = reusable_prefix_len(live_tokens, &tokens, can_rewind(model));
+        let raw_candidate = reusable_prefix_len(live_tokens, &tokens, can_rewind(model));
+        let live_pos_min = handle.target_ctx().kv_cache_seq_pos_min(0);
+        // On sliding-window models, live truncation only works when the window
+        // before `raw_candidate` is still intact; otherwise prefer a lightweight
+        // `PARTIAL_ONLY` way point captured before the previous reply moved it.
+        let candidate = if raw_candidate > 0 && window_intact(live_pos_min, raw_candidate, swa) {
+            raw_candidate
+        } else {
+            0
+        };
         let shared = common_prefix_len(live_tokens, &tokens).min(n_tokens.saturating_sub(1));
         way_points.retain(|point| point.at <= shared);
         let places: Vec<usize> = way_points.iter().map(|point| point.at).collect();
         let saved_elsewhere = checkpoint_covers(model_key, ctx_window, &tokens);
         let way_point = way_point_to_use(&places, shared, candidate).filter(|&at| at >= saved_elsewhere);
         if let Some(at) = way_point {
-            if return_to_way_point(handle.target_ctx_mut(), &way_points, at) {
+            if return_to_way_point(handle.target_ctx_mut(), &way_points, at, swa) {
                 reused = at;
                 reused_from_live = true;
             } else {
@@ -4861,7 +4983,7 @@ where
         } else if candidate > 0 {
             if handle.target_ctx_mut().clear_kv_cache_seq(Some(0), Some(candidate as u32), None).is_ok() {
                 let pos_min = handle.target_ctx().kv_cache_seq_pos_min(0);
-                if window_intact(pos_min, candidate, sliding_window(model)) {
+                if window_intact(pos_min, candidate, swa) {
                     reused = candidate;
                     reused_from_live = true;
                 } else {
@@ -4944,6 +5066,26 @@ where
     while pos < n_tokens {
         if let Some(check) = keep_going {
             if !check() {
+                // Keep everything read so far in ResidentContext so cancelling
+                // mid-prefill (e.g. pressing Esc in a coding agent) never throws
+                // away thousands of already-decoded KV tokens on the next turn.
+                if use_resident {
+                    let mtp_active = matches!(handle, ResidentHandle::Mtp(_));
+                    if let Ok(mut slot) = resident_context().lock() {
+                        *slot = Some(ResidentContext {
+                            handle,
+                            model_key,
+                            n_ctx: ctx_window,
+                            requested_n_ctx: want_window,
+                            quantized_kv: actual_qkv,
+                            requested_qkv: want_qkv,
+                            processor_only: want_cpu,
+                            mtp_active,
+                            live_tokens: tokens[..pos].to_vec(),
+                            way_points,
+                        });
+                    }
+                }
                 return Ok(StreamStop::Halted);
             }
         }
@@ -5454,8 +5596,11 @@ where
     crate::hip_check::engine_worked();
 
     // Persist the active conversation's warmed KV state to SSD so reopening the app
-    // resumes this chat without re-reading thousands of tokens.
-    save_disk_chat(handle.target_ctx(), model, actual_qkv, &read_tokens);
+    // resumes this chat without re-reading thousands of tokens. Short side calls
+    // leave the main conversation's disk chat and PREFIX_CACHE untouched.
+    if !is_side_call {
+        save_disk_chat(handle.target_ctx(), model, actual_qkv, &read_tokens);
+    }
 
     if use_resident {
         // Also keep a SeqState snapshot for sliding-window / non-rewindable models
@@ -5478,7 +5623,7 @@ where
                 way_points,
             });
         }
-    } else {
+    } else if !is_side_call {
         remember_prefix(handle.target_ctx(), model_key, ctx_window, read_tokens);
     }
 
@@ -6489,5 +6634,45 @@ mod forced_artifact_grammar_tests {
         // With MoE cache active, draft depth clamps to <= 5 so verify batch <= 6 <= max_in_graph(8).
         assert_eq!(effective_speculative_n_max(16, 4096), 5);
         assert_eq!(effective_speculative_n_max(3, 4096), 3);
+    }
+
+    #[test]
+    fn side_call_preserves_long_resident_context_without_affecting_followups() {
+        use llama_cpp_2::token::LlamaToken;
+        use super::{ephemeral_side_window, should_preserve_resident_for_side_call};
+        let live: Vec<LlamaToken> = (0..12_000).map(LlamaToken).collect();
+        // Short unrelated title-generation call after a 12k coding-agent turn.
+        let title_prompt: Vec<LlamaToken> = (90_000..90_180).map(LlamaToken).collect();
+        assert!(should_preserve_resident_for_side_call(&live, &title_prompt, 64));
+        assert_eq!(ephemeral_side_window(title_prompt.len(), 64), 1_024);
+        assert_eq!(ephemeral_side_window(900, 1_500), 2_656);
+
+        // A continuation sharing the 12k prefix must reuse ResidentContext, never a side call.
+        let mut followup: Vec<LlamaToken> = (0..600).map(LlamaToken).collect();
+        followup.push(LlamaToken(99_999));
+        assert!(!should_preserve_resident_for_side_call(&live, &followup, 512));
+
+        // A long brand-new conversation (> 1024 prompt tokens) legitimately replaces ResidentContext.
+        let new_long_chat: Vec<LlamaToken> = (50_000..52_000).map(LlamaToken).collect();
+        assert!(!should_preserve_resident_for_side_call(&live, &new_long_chat, 512));
+
+        // A short existing ResidentContext (< 2048 tokens) does not need side-call protection.
+        let short_live: Vec<LlamaToken> = (0..500).map(LlamaToken).collect();
+        assert!(!should_preserve_resident_for_side_call(&short_live, &title_prompt, 64));
+
+        // Large max_tokens that cannot fit inside the 4096 side-context ceiling stays on ResidentContext.
+        assert!(!should_preserve_resident_for_side_call(&live, &title_prompt, 4_096));
+    }
+
+    #[test]
+    fn sliding_window_and_recurrent_models_both_enable_lightweight_way_points() {
+        use super::should_use_way_points;
+        assert!(!should_use_way_points(false, false, Some(1024)));
+        assert!(!should_use_way_points(true, true, None));
+        // Recurrent / hybrid models (e.g. Qwen 3.5) cannot rewind KV directly.
+        assert!(should_use_way_points(true, false, None));
+        // Sliding-window models (e.g. Gemma 4 E4B) need PARTIAL_ONLY way points
+        // so Turn 2+ reuses the prefix even when RAM is too tight for a 230 MB full snapshot.
+        assert!(should_use_way_points(true, true, Some(1024)));
     }
 }
