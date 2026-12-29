@@ -6459,6 +6459,7 @@ mod forced_artifact_grammar_tests {
 
     #[test]
     fn cpu_block_drafter_gate_requires_12gb_ram_and_respects_override() {
+        use super::allow_cpu_block_drafters;
         let gib = 1024 * 1024 * 1024u64;
         assert!(!allow_cpu_block_drafters(8 * gib, None));
         assert!(allow_cpu_block_drafters(12 * gib, None));
