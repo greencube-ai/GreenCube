@@ -463,13 +463,17 @@ pub fn load_mtp_companion(
     if !mtp_enabled() {
         return;
     }
-    let Some(draft_path) = speculative_companion_path(model_path, use_gpu) else {
+    let moe_cache_active = crate::runtime::auto_moe_cache_fit_active();
+    // Under `-cmoe` + LRFU MoE caching, parallel block drafters (DFlash/DFlash2)
+    // thrash host experts and slow down decode; only sequential MTP is eligible.
+    let prefer_gpu_drafters = use_gpu && !moe_cache_active;
+    let Some(draft_path) = speculative_companion_path(model_path, prefer_gpu_drafters) else {
         return;
     };
     let draft_kind = llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&draft_path);
-    if !use_gpu && !draft_kind.needs_mtp_context() {
+    if (!use_gpu || moe_cache_active) && !draft_kind.needs_mtp_context() {
         log::info!(
-            "Skipping GPU-oriented speculative drafter {} ({}) on processor-only run",
+            "Skipping GPU block speculative drafter {} ({}) (use_gpu={use_gpu}, moe_cache={moe_cache_active})",
             draft_path.file_name().unwrap_or_default().to_string_lossy(),
             draft_kind.label()
         );
@@ -2455,6 +2459,20 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
     );
     if moe_cache > 0 {
         params = params.with_moe_cache_size(moe_cache);
+        let cpu_share = moe_cache_cpu_share_for(
+            std::env::var("GREENCUBE_MOE_CACHE_CPU_SHARE").ok().as_deref(),
+        );
+        if cpu_share > 0.0 {
+            params = params.with_moe_cache_cpu_share(cpu_share);
+            let logical = std::thread::available_parallelism()
+                .map(|n| n.get() as i32)
+                .unwrap_or(4);
+            // llama_moe_cache only runs in-graph CPU miss overlap when n_threads <= n_cpu - 2.
+            let max_in_graph_threads = (logical - 2).max(2);
+            if params.n_threads() > max_in_graph_threads {
+                params = params.with_n_threads(max_in_graph_threads);
+            }
+        }
         if std::env::var_os("GREENCUBE_UBATCH").is_none() {
             params = params
                 .with_n_batch(safe_ctx.min(4096))
@@ -2462,6 +2480,30 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
         }
     }
     (params, safe_ctx)
+}
+
+/// Parse optional `GREENCUBE_MOE_CACHE_CPU_SHARE` (`0.0..=1.0`, default `0.0`).
+/// Kept off by default because weak CPUs slowed down at 0.25/0.50; exposed for
+/// real-PC tuning and future autotuner gating on fast multi-core desktop CPUs.
+fn moe_cache_cpu_share_for(env_override: Option<&str>) -> f32 {
+    env_override
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(0.0)
+}
+
+/// Maximum speculative draft depth while `-cmoe` + LRFU MoE caching is active:
+/// keeps the verify batch (`1 + n_draft <= 6`) strictly inside `llama_moe_cache`'s
+/// `max_in_graph = 8` threshold so expert lookup and DMA stay inside the CUDA graph.
+const MOE_CACHE_MAX_DRAFT_TOKENS: usize = 5;
+
+fn effective_speculative_n_max(base_n_max: usize, moe_cache_mib: u32) -> usize {
+    if moe_cache_mib > 0 {
+        base_n_max.min(MOE_CACHE_MAX_DRAFT_TOKENS)
+    } else {
+        base_n_max
+    }
 }
 
 /// The two types of a quantized cache: Q8_0 (about half of F16 per token) unless one was
@@ -2833,14 +2875,14 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                     return Ok((ctx, q_window, true));
                 }
                 Err(err) => {
-                    if crate::runtime::auto_moe_cache_mib() > 0 {
+                    while crate::runtime::auto_moe_cache_mib() > 0 {
+                        let next_cache = crate::runtime::step_down_auto_moe_cache();
                         log::warn!(
-                            "Quantized KV context failed at window {q_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                            "Quantized KV context failed at window {q_window} with auto MoE cache ({err}); stepping MoE cache down to {next_cache} MiB and retrying full window"
                         );
-                        crate::runtime::disable_auto_moe_cache();
                         let (retry_params, retry_window) = build_ctx_params(requested, true);
                         if let Ok(ctx) = model.new_context(backend, retry_params) {
-                            log::info!("Inference context: Q8_0 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                            log::info!("Inference context: Q8_0 KV cache, window {retry_window} tokens (MoE cache {next_cache} MiB)");
                             note_answer_window(n_ctx, retry_window);
                             return Ok((ctx, retry_window, true));
                         }
@@ -2896,14 +2938,14 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                 return Ok((ctx, f_window, false));
             }
             Err(err) => {
-                if crate::runtime::auto_moe_cache_mib() > 0 {
+                while crate::runtime::auto_moe_cache_mib() > 0 {
+                    let next_cache = crate::runtime::step_down_auto_moe_cache();
                     log::warn!(
-                        "F16 context failed at window {f_window} with auto MoE cache ({err}); disabling MoE cache and retrying full window"
+                        "F16 context failed at window {f_window} with auto MoE cache ({err}); stepping MoE cache down to {next_cache} MiB and retrying full window"
                     );
-                    crate::runtime::disable_auto_moe_cache();
                     let (retry_params, retry_window) = build_ctx_params(requested, false);
                     if let Ok(ctx) = model.new_context(backend, retry_params) {
-                        log::info!("Inference context: F16 KV cache, window {retry_window} tokens (MoE cache disabled)");
+                        log::info!("Inference context: F16 KV cache, window {retry_window} tokens (MoE cache {next_cache} MiB)");
                         note_answer_window(n_ctx, retry_window);
                         return Ok((ctx, retry_window, false));
                     }
@@ -4715,9 +4757,10 @@ where
                     // Only the ceiling, the same for every computer: `DraftDepth`
                     // finds the best depth below it while writing (block drafters
                     // run their full trained block in one parallel pass).
-                    let n_max = crate::engine_tuning::helper_depth()
+                    let base_n_max = crate::engine_tuning::helper_depth()
                         .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
                         .unwrap_or(DEEPEST_DRAFT);
+                    let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
                     let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
                     let draft_params = helper_params_for_kind(
                         draft_params,
@@ -6429,5 +6472,21 @@ mod forced_artifact_grammar_tests {
         assert_eq!(params.n_rs_seq(), 0);
         assert_eq!(params.n_outputs_max(), 16);
         assert_eq!(params.n_outputs_max_per_seq(), 16);
+    }
+
+    #[test]
+    fn moe_cache_cpu_share_and_in_graph_draft_depth_cap() {
+        assert_eq!(moe_cache_cpu_share_for(None), 0.0);
+        assert_eq!(moe_cache_cpu_share_for(Some("0.25")), 0.25);
+        assert_eq!(moe_cache_cpu_share_for(Some("2.0")), 1.0);
+        assert_eq!(moe_cache_cpu_share_for(Some("-0.5")), 0.0);
+        assert_eq!(moe_cache_cpu_share_for(Some("NaN")), 0.0);
+
+        // Without MoE cache, full draft depth is preserved.
+        assert_eq!(effective_speculative_n_max(16, 0), 16);
+        assert_eq!(effective_speculative_n_max(8, 0), 8);
+        // With MoE cache active, draft depth clamps to <= 5 so verify batch <= 6 <= max_in_graph(8).
+        assert_eq!(effective_speculative_n_max(16, 4096), 5);
+        assert_eq!(effective_speculative_n_max(3, 4096), 3);
     }
 }

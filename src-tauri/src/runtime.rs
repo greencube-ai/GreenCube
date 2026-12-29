@@ -350,8 +350,19 @@ pub fn auto_moe_cache_mib() -> u32 {
     AUTO_MOE_CACHE_MIB.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn disable_auto_moe_cache() {
-    AUTO_MOE_CACHE_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
+pub fn auto_moe_cache_fit_active() -> bool {
+    AUTO_MOE_CACHE_FIT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Halve the automatic MoE expert cache budget on context OOM before falling
+/// back to 0, so a busy 8 GB card keeps part of its hot expert cache instead of
+/// dropping all the way to uncached PCIe misses.
+pub(crate) fn step_down_auto_moe_cache() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cur = AUTO_MOE_CACHE_MIB.load(Relaxed);
+    let next = if cur >= 512 { cur / 2 } else { 0 };
+    AUTO_MOE_CACHE_MIB.store(next, Relaxed);
+    next
 }
 
 /// Pure host-RAM gate for automatic `-cmoe` + LRFU MoE expert caching: keeping all
@@ -414,6 +425,61 @@ pub(crate) fn moe_cache_fit_enabled_for(model_path: &str) -> bool {
     has_enough_host_ram_for_moe_cache(model_bytes, total_ram_bytes)
 }
 
+/// Pure VRAM reserve formula for `-cmoe` + LRFU MoE expert caching, scaled to
+/// post-load free VRAM so 8 GB and 12 GB cards do not leave ~1 GiB of VRAM idle.
+/// Measured on Qwen4-35B-A3B (Q8_0 KV, 16k ctx, single resident slot): post-load
+/// KV + compute + CUDA overhead is ~1,000 MiB (total 6,945 MiB at 4,096 MiB cache
+/// with 89.3% hit rate; 11,121 MiB at 8,192 MiB cache with 99.3% hit rate).
+fn compute_auto_moe_cache_reserve_mib(free_vram_mib: u64) -> u64 {
+    if free_vram_mib <= 7_168 {
+        1_536
+    } else if free_vram_mib <= 11_264 {
+        1_792
+    } else {
+        2_048
+    }
+}
+
+/// Pure host-RAM load mode policy for `-cmoe` + CUDA MoE caching.
+///
+/// Using `LlamaLoadMode::None` allocates host experts in pinned CUDA RAM, which
+/// cut Qwen4-35B load time by 16x (161s -> 10s), prefill by +61%, and decode by
+/// +10% on roomy RAM — but disables lazy mmap, so it must only activate when
+/// both total and available host RAM comfortably exceed the full GGUF size.
+fn choose_moe_cache_load_mode(
+    model_bytes: u64,
+    total_ram_bytes: u64,
+    available_ram_bytes: u64,
+    is_cuda: bool,
+    env_override: Option<&str>,
+) -> llama_cpp_2::model::params::LlamaLoadMode {
+    use llama_cpp_2::model::params::LlamaLoadMode;
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => return LlamaLoadMode::Auto,
+            "none" => return LlamaLoadMode::None,
+            "mmap" => return LlamaLoadMode::Mmap,
+            "mlock" => return LlamaLoadMode::Mlock,
+            "mmap+mlock" => return LlamaLoadMode::MmapMlock,
+            "dio" | "direct_io" => return LlamaLoadMode::DirectIo,
+            _ => {}
+        }
+    }
+    if !is_cuda || model_bytes == 0 {
+        return LlamaLoadMode::Auto;
+    }
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let need_avail = model_bytes.saturating_add(6 * GIB);
+    let need_total = model_bytes
+        .saturating_add(model_bytes / 2)
+        .saturating_add(4 * GIB);
+    if available_ram_bytes >= need_avail && total_ram_bytes >= need_total {
+        LlamaLoadMode::None
+    } else {
+        LlamaLoadMode::Auto
+    }
+}
+
 /// Pure VRAM budget formula for the dynamic LRFU MoE expert cache when routed
 /// experts are pinned to host RAM (`-cmoe`) on a discrete GPU.
 fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
@@ -425,30 +491,50 @@ fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
     (free_vram_mib - reserve_mib).clamp(MIN_CACHE_MIB, MAX_CACHE_MIB) as u32
 }
 
+/// Minimum extra VRAM reserved when allowing a sequential MTP drafter alongside
+/// `-cmoe` + LRFU MoE caching (weights + `h_nextn` + draft KV/compute buffer).
+const MOE_CACHE_MTP_EXTRA_RESERVE_MIB: u64 = 1_280;
+/// Minimum MoE expert cache size required after reserving MTP VRAM so MTP never
+/// starves the LRFU expert cache on tight 8 GB cards.
+const MOE_CACHE_MIN_WITH_MTP_MIB: u64 = 2_048;
+
+/// Decide `(cache_mib, allow_gpu_mtp)` for `-cmoe` + LRFU MoE caching.
+/// Block drafters (DFlash/DFlash2) stay off under `-cmoe`, while sequential MTP
+/// (`n_max <= 5`, keeping verify batches inside `max_in_graph = 8`) is allowed
+/// when the GPU still has >= 2 GiB left for hot experts after MTP's VRAM share.
+fn plan_auto_moe_cache_and_mtp(free_vram_mib: u64, has_sequential_mtp: bool) -> (u32, bool) {
+    let base_reserve = compute_auto_moe_cache_reserve_mib(free_vram_mib);
+    if has_sequential_mtp {
+        let with_mtp_reserve = base_reserve.saturating_add(MOE_CACHE_MTP_EXTRA_RESERVE_MIB);
+        if free_vram_mib >= with_mtp_reserve.saturating_add(MOE_CACHE_MIN_WITH_MTP_MIB) {
+            return (compute_auto_moe_cache_mib(free_vram_mib, with_mtp_reserve), true);
+        }
+    }
+    (compute_auto_moe_cache_mib(free_vram_mib, base_reserve), false)
+}
+
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn size_auto_moe_cache_after_load(_model_path: &str) {
+fn size_auto_moe_cache_after_load(model_path: &str) {
     use std::sync::atomic::Ordering::Relaxed;
     if !AUTO_MOE_CACHE_FIT_ACTIVE.load(Relaxed) {
         return;
     }
-    // Keep speculative drafting disabled while `-cmoe` + LRFU MoE caching is active:
-    // speculative wrappers drop the resident context each turn (forcing a multi-GB MoE
-    // cache re-warmup every message) and multi-token block verification activates ~8x
-    // more distinct experts per step, thrashing the LRFU cache (measured 16-24 tok/s
-    // + 25s TTFT with DFlash vs 31-38 tok/s without on a 12 GB simulated card).
-    GPU_MTP_ALLOWED.store(false, Relaxed);
     let free_vram_bytes: u64 = llama_cpp_2::list_llama_ggml_backend_devices()
         .into_iter()
         .filter(|d| d.device_type == llama_cpp_2::LlamaBackendDeviceType::Gpu)
         .map(|d| d.memory_free as u64)
         .sum();
     let free_vram_mib = free_vram_bytes / (1024 * 1024);
-    // Reserve ~2.5 GiB for KV cache + compute buffers + 1 GiB safety margin.
-    const BASE_RESERVE_MIB: u64 = 2_560;
-    let cache_mib = compute_auto_moe_cache_mib(free_vram_mib, BASE_RESERVE_MIB);
+    // Only sequential MTP drafters (`prefer_gpu_drafters = false`) are eligible under `-cmoe`;
+    // parallel block drafters (DFlash/DFlash2) thrash host-offloaded MoE experts and stay off.
+    let has_sequential_mtp = crate::inference::speculative_companion_path(model_path, false).is_some();
+    let (cache_mib, allow_mtp) = plan_auto_moe_cache_and_mtp(free_vram_mib, has_sequential_mtp);
+    GPU_MTP_ALLOWED.store(allow_mtp, Relaxed);
     AUTO_MOE_CACHE_MIB.store(cache_mib, Relaxed);
+    let reserve_mib = compute_auto_moe_cache_reserve_mib(free_vram_mib)
+        + if allow_mtp { MOE_CACHE_MTP_EXTRA_RESERVE_MIB } else { 0 };
     log::info!(
-        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {BASE_RESERVE_MIB} MiB)"
+        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {reserve_mib} MiB, sequential_mtp={allow_mtp})"
     );
 }
 
@@ -1754,10 +1840,26 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                 && win.params.as_mut().set_cpu_moe_experts()
             {
                 win.params.as_mut().set_n_gpu_layers(999);
+                let is_cuda = crate::engine_backends::gpu_engine()
+                    == Some(crate::engine_backends::GpuEngine::Cuda);
+                let model_bytes = total_gguf_bytes(path);
+                let mut sys = sysinfo::System::new();
+                sys.refresh_memory();
+                let load_mode = choose_moe_cache_load_mode(
+                    model_bytes,
+                    sys.total_memory(),
+                    crate::hardware::available_memory_bytes(&sys),
+                    is_cuda,
+                    std::env::var("GREENCUBE_LOAD_MODE").ok().as_deref(),
+                );
+                win.params.as_mut().set_load_mode(load_mode);
+                if load_mode == llama_cpp_2::model::params::LlamaLoadMode::None {
+                    win.params.as_mut().set_no_host(false);
+                }
                 win.fitted_layers = 999;
                 AUTO_MOE_CACHE_FIT_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
                 log::info!(
-                    "Auto-Fit MoE Cache Fit active: routed experts pinned to host RAM (-cmoe), attention layers on GPU"
+                    "Auto-Fit MoE Cache Fit active: routed experts pinned to host RAM (-cmoe), attention layers on GPU, load_mode={load_mode:?}"
                 );
             }
             if let Some(key) = cache_key {
@@ -3596,5 +3698,60 @@ mod launch_memory_tests {
         // 22 GiB MoE on 16 GiB RAM would page-fault to SSD -> stays off.
         assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib));
         assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib));
+    }
+
+    #[test]
+    fn moe_cache_load_mode_pins_only_when_cuda_and_ram_fit_safely() {
+        use llama_cpp_2::model::params::LlamaLoadMode;
+        use super::choose_moe_cache_load_mode;
+        let gib = 1024 * 1024 * 1024u64;
+
+        // 15.8 GiB MoE on 32 GiB RAM (24 GiB free) + CUDA -> pinned None.
+        assert_eq!(
+            choose_moe_cache_load_mode(16 * gib, 32 * gib, 24 * gib, true, None),
+            LlamaLoadMode::None
+        );
+        // 22 GiB lazy-Engram MoE on 32 GiB RAM -> stays on safe Auto (avoids OOM).
+        assert_eq!(
+            choose_moe_cache_load_mode(22 * gib, 32 * gib, 26 * gib, true, None),
+            LlamaLoadMode::Auto
+        );
+        // 22 GiB MoE on 64 GiB RAM (50 GiB free) + CUDA -> pinned None (16x faster load).
+        assert_eq!(
+            choose_moe_cache_load_mode(22 * gib, 64 * gib, 50 * gib, true, None),
+            LlamaLoadMode::None
+        );
+        // Non-CUDA (Vulkan) stays on Auto even with 64 GiB RAM.
+        assert_eq!(
+            choose_moe_cache_load_mode(16 * gib, 64 * gib, 50 * gib, false, None),
+            LlamaLoadMode::Auto
+        );
+        // Explicit env overrides work for benchmarking.
+        assert_eq!(
+            choose_moe_cache_load_mode(22 * gib, 16 * gib, 8 * gib, false, Some("dio")),
+            LlamaLoadMode::DirectIo
+        );
+        assert_eq!(
+            choose_moe_cache_load_mode(22 * gib, 16 * gib, 8 * gib, false, Some("none")),
+            LlamaLoadMode::None
+        );
+    }
+
+    #[test]
+    fn auto_moe_cache_reserve_and_mtp_plan_maximize_8gb_and_12gb_vram() {
+        use super::{compute_auto_moe_cache_reserve_mib, plan_auto_moe_cache_and_mtp};
+
+        // 8 GB card (~5,700 MiB free after attention/shared weights): 1,536 MiB reserve -> 4,164 MiB cache.
+        assert_eq!(compute_auto_moe_cache_reserve_mib(5_700), 1_536);
+        assert_eq!(plan_auto_moe_cache_and_mtp(5_700, false), (4_164, false));
+        // 8 GB card WITH sequential MTP: 5,700 >= 1,536 + 1,280 + 2,048 = 4,864 -> 2,884 MiB cache + MTP ON.
+        assert_eq!(plan_auto_moe_cache_and_mtp(5_700, true), (2_884, true));
+        // Tighter 8 GB card (4,500 MiB free): cannot spare 1,280 MiB + 2,048 MiB cache -> skips MTP cleanly.
+        assert_eq!(plan_auto_moe_cache_and_mtp(4_500, true), (2_964, false));
+
+        // 12 GB card (~10,000 MiB free after weights): 1,792 MiB reserve -> 8,208 MiB cache (or 6,928 + MTP).
+        assert_eq!(compute_auto_moe_cache_reserve_mib(10_000), 1_792);
+        assert_eq!(plan_auto_moe_cache_and_mtp(10_000, false), (8_208, false));
+        assert_eq!(plan_auto_moe_cache_and_mtp(10_000, true), (6_928, true));
     }
 }

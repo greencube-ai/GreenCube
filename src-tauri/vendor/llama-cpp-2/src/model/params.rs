@@ -153,6 +153,49 @@ fn load_mode_from_flags(use_mmap: bool, use_mlock: bool) -> llama_cpp_sys_2::lla
     }
 }
 
+/// Safe wrapper around `llama_load_mode`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LlamaLoadMode {
+    /// Let llama.cpp choose (`mmap` + in-place pinning where supported).
+    Auto,
+    /// Read tensors into host memory without `mmap` (uses pinned CUDA host RAM when `!no_host`).
+    None,
+    /// Memory-map model weights without pinning them in place.
+    Mmap,
+    /// Lock loaded model weights into RAM without `mmap`.
+    Mlock,
+    /// Memory-map and lock weights into RAM.
+    MmapMlock,
+    /// Read model weights with Direct I/O when supported.
+    DirectIo,
+}
+
+impl From<LlamaLoadMode> for llama_cpp_sys_2::llama_load_mode {
+    fn from(mode: LlamaLoadMode) -> Self {
+        match mode {
+            LlamaLoadMode::Auto => llama_cpp_sys_2::LLAMA_LOAD_MODE_AUTO,
+            LlamaLoadMode::None => llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE,
+            LlamaLoadMode::Mmap => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP,
+            LlamaLoadMode::Mlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK,
+            LlamaLoadMode::MmapMlock => llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK,
+            LlamaLoadMode::DirectIo => llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO,
+        }
+    }
+}
+
+impl From<llama_cpp_sys_2::llama_load_mode> for LlamaLoadMode {
+    fn from(mode: llama_cpp_sys_2::llama_load_mode) -> Self {
+        match mode {
+            x if x == llama_cpp_sys_2::LLAMA_LOAD_MODE_NONE => LlamaLoadMode::None,
+            x if x == llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP => LlamaLoadMode::Mmap,
+            x if x == llama_cpp_sys_2::LLAMA_LOAD_MODE_MLOCK => LlamaLoadMode::Mlock,
+            x if x == llama_cpp_sys_2::LLAMA_LOAD_MODE_MMAP_MLOCK => LlamaLoadMode::MmapMlock,
+            x if x == llama_cpp_sys_2::LLAMA_LOAD_MODE_DIRECT_IO => LlamaLoadMode::DirectIo,
+            _ => LlamaLoadMode::Auto,
+        }
+    }
+}
+
 /// A safe wrapper around `llama_model_params`.
 #[allow(clippy::module_name_repetitions)]
 pub struct LlamaModelParams {
@@ -465,6 +508,16 @@ impl LlamaModelParams {
     pub fn set_n_gpu_layers(mut self: Pin<&mut Self>, n_gpu_layers: u32) {
         self.params.n_gpu_layers = i32::try_from(n_gpu_layers).unwrap_or(i32::MAX);
     }
+
+    /// Update `load_mode` in place on a pinned `LlamaModelParams`.
+    pub fn set_load_mode(mut self: Pin<&mut Self>, load_mode: LlamaLoadMode) {
+        self.params.load_mode = load_mode.into();
+    }
+
+    /// Update `no_host` in place on a pinned `LlamaModelParams`.
+    pub fn set_no_host(mut self: Pin<&mut Self>, no_host: bool) {
+        self.params.no_host = no_host;
+    }
 }
 
 impl LlamaModelParams {
@@ -585,6 +638,19 @@ impl LlamaModelParams {
     pub fn with_no_host(mut self, no_host: bool) -> Self {
         self.params.no_host = no_host;
         self
+    }
+
+    /// Sets `load_mode` directly (`Auto`, `None`, `Mmap`, `Mlock`, `MmapMlock`, `DirectIo`).
+    #[must_use]
+    pub fn with_load_mode(mut self, load_mode: LlamaLoadMode) -> Self {
+        self.params.load_mode = load_mode.into();
+        self
+    }
+
+    /// Get the current `load_mode`.
+    #[must_use]
+    pub fn load_mode(&self) -> LlamaLoadMode {
+        LlamaLoadMode::from(self.params.load_mode)
     }
 
     /// sets `use_mmap`
