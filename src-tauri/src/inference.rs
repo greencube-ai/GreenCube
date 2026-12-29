@@ -2496,9 +2496,9 @@ fn moe_cache_cpu_share_for(env_override: Option<&str>) -> f32 {
 /// Maximum speculative draft depth while `-cmoe` + LRFU MoE caching is active:
 /// keeps the verify batch (`1 + n_draft <= 6`) strictly inside `llama_moe_cache`'s
 /// `max_in_graph = 8` threshold so expert lookup and DMA stay inside the CUDA graph.
-const MOE_CACHE_MAX_DRAFT_TOKENS: usize = 5;
+const MOE_CACHE_MAX_DRAFT_TOKENS: i32 = 5;
 
-fn effective_speculative_n_max(base_n_max: usize, moe_cache_mib: u32) -> usize {
+fn effective_speculative_n_max(base_n_max: i32, moe_cache_mib: u32) -> i32 {
     if moe_cache_mib > 0 {
         base_n_max.min(MOE_CACHE_MAX_DRAFT_TOKENS)
     } else {
@@ -6476,6 +6476,7 @@ mod forced_artifact_grammar_tests {
 
     #[test]
     fn moe_cache_cpu_share_and_in_graph_draft_depth_cap() {
+        use super::{effective_speculative_n_max, moe_cache_cpu_share_for};
         assert_eq!(moe_cache_cpu_share_for(None), 0.0);
         assert_eq!(moe_cache_cpu_share_for(Some("0.25")), 0.25);
         assert_eq!(moe_cache_cpu_share_for(Some("2.0")), 1.0);
