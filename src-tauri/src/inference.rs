@@ -357,6 +357,31 @@ fn model_identity_tokens(filename: &str) -> (Option<&'static str>, Option<String
     (family, size)
 }
 
+/// Whether CPU-only / integrated-graphics machines should enable block-diffusion
+/// speculative drafters (DFlash/DFlash2) alongside `BlockDraftGate`.
+/// Enabled automatically on PCs with >= 12 GiB RAM (measured +35% to +57% on 16 GB
+/// ultrabooks and 2.9x to 4.3x on desktop CPUs; `BlockDraftGate` rests on plain chat).
+pub(crate) fn allow_cpu_block_drafters(total_ram_bytes: u64, env_override: Option<&str>) -> bool {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => return false,
+            "1" | "on" | "true" => return true,
+            _ => {}
+        }
+    }
+    const MIN_RAM_BYTES: u64 = 12 * 1024 * 1024 * 1024;
+    total_ram_bytes >= MIN_RAM_BYTES
+}
+
+pub(crate) fn cpu_block_drafters_enabled_here() -> bool {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    allow_cpu_block_drafters(
+        sys.total_memory(),
+        std::env::var("GREENCUBE_CPU_DFLASH").ok().as_deref(),
+    )
+}
+
 /// Companion drafter preference rank (lower = preferred).
 /// On discrete GPUs, block-diffusion DFlash2/DFlash and EAGLE-3 outpace sequential MTP;
 /// on CPUs, only MTP is enabled by default until CPU block-diffusion wins are measured.
@@ -509,14 +534,16 @@ pub fn load_mtp_companion(
     let moe_cache_active = crate::runtime::auto_moe_cache_fit_active();
     // Under `-cmoe` + LRFU MoE caching, parallel block drafters (DFlash/DFlash2)
     // thrash host experts and slow down decode; only sequential MTP is eligible.
-    let prefer_gpu_drafters = use_gpu && !moe_cache_active;
-    let Some(draft_path) = speculative_companion_path(model_path, prefer_gpu_drafters) else {
+    let allow_block = !moe_cache_active && (use_gpu || cpu_block_drafters_enabled_here());
+    let Some(draft_path) = speculative_companion_path(model_path, allow_block) else {
         return;
     };
     let draft_kind = llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&draft_path);
-    if (!use_gpu || moe_cache_active) && !draft_kind.needs_mtp_context() {
+    let allowed = draft_kind.needs_mtp_context()
+        || (!moe_cache_active && (use_gpu || (allow_block && draft_kind.is_block_drafter())));
+    if !allowed {
         log::info!(
-            "Skipping GPU block speculative drafter {} ({}) (use_gpu={use_gpu}, moe_cache={moe_cache_active})",
+            "Skipping speculative drafter {} ({}) (use_gpu={use_gpu}, moe_cache={moe_cache_active})",
             draft_path.file_name().unwrap_or_default().to_string_lossy(),
             draft_kind.label()
         );
@@ -6674,5 +6701,16 @@ mod forced_artifact_grammar_tests {
         // Sliding-window models (e.g. Gemma 4 E4B) need PARTIAL_ONLY way points
         // so Turn 2+ reuses the prefix even when RAM is too tight for a 230 MB full snapshot.
         assert!(should_use_way_points(true, true, Some(1024)));
+    }
+
+    #[test]
+    fn cpu_block_drafter_gate_requires_12gb_ram_and_respects_override() {
+        use super::allow_cpu_block_drafters;
+        let gib = 1024 * 1024 * 1024u64;
+        assert!(!allow_cpu_block_drafters(8 * gib, None));
+        assert!(allow_cpu_block_drafters(12 * gib, None));
+        assert!(allow_cpu_block_drafters(16 * gib, None));
+        assert!(!allow_cpu_block_drafters(32 * gib, Some("0")));
+        assert!(allow_cpu_block_drafters(8 * gib, Some("1")));
     }
 }

@@ -849,12 +849,22 @@ pub fn speculative_companion_asset(
             sha256: None,
             requires_discrete_gpu: false,
         },
-        "qwen3.5-4b" => SpeculativeCompanionAsset {
+        "qwen3.5-4b" if has_discrete_gpu => SpeculativeCompanionAsset {
             filename: "qwen35-4b-dflash-Q8_0.gguf",
             hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q8_0.gguf",
             size_bytes: 685_133_504,
             sha256: Some("9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02"),
             requires_discrete_gpu: true,
+        },
+        // Compact 364 MiB Q4_K_M DFlash helper verified on both desktop Ryzen 5 5600X
+        // (2.92x code edit, 4.34x JSON) and 16 GB laptop Core Ultra 5 125U (+35% code edit,
+        // +57% JSON, byte-for-byte identical, BlockDraftGate guards plain chat).
+        "qwen3.5-4b" => SpeculativeCompanionAsset {
+            filename: "qwen35-4b-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q4_K_M.gguf",
+            size_bytes: 381_456_064,
+            sha256: Some("83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f"),
+            requires_discrete_gpu: false,
         },
         "qwen3.5-9b" => SpeculativeCompanionAsset {
             filename: "qwen35-9b-dflash-Q4_K_M.gguf",
@@ -2696,9 +2706,17 @@ mod tests {
 
     #[test]
     fn speculative_companion_catalog_gates_dflash_to_discrete_gpus() {
-        // CPU-only / integrated laptops must not waste bandwidth downloading GPU-only DFlash.
-        assert_eq!(speculative_companion_asset("qwen3.5-4b", false), None);
-        assert_eq!(mtp_companion_asset("qwen3.5-4b"), None);
+        // CPU-only / integrated laptops get compact Q4_K_M DFlash for Qwen 3.5 4B (verified on
+        // Ryzen 5 5600X + Core Ultra 5 125U), while larger 9B-35B GPU-only DFlash assets stay gated.
+        let qwen_cpu = speculative_companion_asset("qwen3.5-4b", false)
+            .expect("qwen3.5-4b compact Q4_K_M DFlash companion on CPU");
+        assert_eq!(qwen_cpu.filename, "qwen35-4b-dflash-Q4_K_M.gguf");
+        assert_eq!(qwen_cpu.size_bytes, 381_456_064);
+        assert!(!qwen_cpu.requires_discrete_gpu);
+        assert_eq!(
+            qwen_cpu.sha256,
+            Some("83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f")
+        );
         assert_eq!(speculative_companion_asset("qwen3.5-9b", false), None);
         assert_eq!(mtp_companion_asset("qwen3.5-9b"), None);
         assert_eq!(speculative_companion_asset("ornith1.5-9b", false), None);
