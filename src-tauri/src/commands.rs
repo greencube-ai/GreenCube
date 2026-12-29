@@ -59742,15 +59742,22 @@ pub fn download_model(model_id: String, app: AppHandle) -> Result<(), String> {
     // Qwen 3.5 4B DFlash only when a discrete GPU with >= 4 GB VRAM is present;
     // R2 CDN first, silent public ungated HF fallback — zero user account needed).
     let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    let allow_cpu_dflash = crate::inference::cpu_block_drafters_enabled_here();
     let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
-        models::speculative_companion_asset(model.id, has_discrete_gpu).map(|asset| {
-            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
-            let dest = dest_path
-                .parent()
-                .map(|p| p.join(asset.filename))
-                .unwrap_or_else(|| models::models_dir().join(asset.filename));
-            (cdn_url, asset.hf_url.to_string(), dest, asset.size_bytes, asset.sha256)
-        });
+        models::speculative_companion_asset(model.id, has_discrete_gpu)
+            .filter(|asset| {
+                has_discrete_gpu
+                    || allow_cpu_dflash
+                    || !asset.filename.to_ascii_lowercase().contains("dflash")
+            })
+            .map(|asset| {
+                let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
+                let dest = dest_path
+                    .parent()
+                    .map(|p| p.join(asset.filename))
+                    .unwrap_or_else(|| models::models_dir().join(asset.filename));
+                (cdn_url, asset.hf_url.to_string(), dest, asset.size_bytes, asset.sha256)
+            });
 
     std::thread::spawn(move || {
         let _download_guard = download_gate()
@@ -60713,11 +60720,18 @@ pub fn replace_model(
         });
 
     let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    let allow_cpu_dflash = crate::inference::cpu_block_drafters_enabled_here();
     let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
-        models::speculative_companion_asset(new_model.id, has_discrete_gpu).map(|asset| {
-            let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
-            (cdn_url, asset.hf_url.to_string(), own_dir.join(asset.filename), asset.size_bytes, asset.sha256)
-        });
+        models::speculative_companion_asset(new_model.id, has_discrete_gpu)
+            .filter(|asset| {
+                has_discrete_gpu
+                    || allow_cpu_dflash
+                    || !asset.filename.to_ascii_lowercase().contains("dflash")
+            })
+            .map(|asset| {
+                let cdn_url = format!("{}/{}", models::MODEL_CDN_BASE_URL, asset.filename);
+                (cdn_url, asset.hf_url.to_string(), own_dir.join(asset.filename), asset.size_bytes, asset.sha256)
+            });
 
     let loaded_arc = state.loaded.clone();
     let dev_override_arc = state.dev_model_override.clone();
