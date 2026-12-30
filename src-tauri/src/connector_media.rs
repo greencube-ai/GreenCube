@@ -50,7 +50,7 @@ impl Connector for Media {
             verbs: list(PLAY_VERBS),
             things: list(&[MUSIC, STYLES, &["algo de", "la de", "lo de", "something", "algo", "alguna cosa de", "alguna cosa"][..]].concat()),
             alone: list(&["on spotify", "en spotify", "a spotify", "in spotify", "open spotify", "open spotfy", "abre spotify", "obre spotify", "focus music", "study music", "musica para estudiar", "musica per estudiar"]),
-            leading: list(&["play", "paly", "plya", "put on", "put some", "put music", "can u play", "can you play", "could you play", "quiero escuchar", "vull escoltar", "listen to", "escuchar", "ponme algo", "pon algo", "posa algo", "posam algo", "posa m la", "posam la", "pon la de", "ponme la de", "pon lo de", "posa m alguna", "posam alguna", "posa m una", "posa m musica", "fica m", "posa m algo"]),
+            leading: list(&["play", "paly", "plya", "put on", "put music", "can u play", "can you play", "could you play", "quiero escuchar", "vull escoltar", "listen to", "escuchar", "ponme algo", "pon algo", "posa algo", "posam algo", "posa m la", "posam la", "pon la de", "ponme la de", "pon lo de", "posa m alguna", "posam alguna", "posa m una", "posa m musica", "fica m", "posa m algo"]),
             short: Vec::new(),
             not_with: games,
             // Only hints: the engine decides ("i wanna hear some drake", "chuck on some bad bunny").
@@ -227,9 +227,24 @@ fn url_encode(text: &str) -> String {
         .collect()
 }
 
-/// Asked to play something, by the connector's own words.
+/// Asked to play something, by the connector's own words or hints (so casual
+/// asks like "wanna hear ..." mark the chat as a music chat too).
 pub fn asks_to_play(message: &str) -> bool {
-    message.split_whitespace().count() <= 25 && crate::agent_core::pick_actions(message, &Media.actions(), 1).first().is_some_and(|action| action.id == "media.play")
+    let words: Vec<String> = crate::routing::normalize(message).split_whitespace().map(str::to_string).collect();
+    if words.len() > 25 {
+        return false;
+    }
+    let actions = Media.actions();
+    if crate::agent_core::pick_actions(message, &actions, 1).first().is_some_and(|action| action.id == "media.play") {
+        return true;
+    }
+    if words.len() > 12 {
+        return false;
+    }
+    let spaced = format!(" {} ", words.join(" "));
+    let Some(play) = actions.iter().find(|a| a.id == "media.play") else { return false };
+    let has = |list: &[String]| list.iter().any(|entry| spaced.contains(&format!(" {entry} ")));
+    !has(&play.asks.not_with) && has(&play.asks.hints)
 }
 
 fn spotify_installed() -> bool {
@@ -329,6 +344,12 @@ mod tests {
         assert_eq!(first("y la siguiente?"), None, "the next question");
         assert!(crate::agent_core::maybe_asks("no the one before that one").is_empty());
         assert_eq!(first("previous song").as_deref(), Some("media.previous"));
+        // "put some ..." without a music word is ordinary writing/coding, not Spotify.
+        assert_eq!(first("put some notes at the top of the file"), None);
+        assert_eq!(first("put some jazz on").as_deref(), Some("media.play"));
+        assert!(asks_to_play("i wanna hear some miles davis"));
+        assert!(asks_to_play("chuck on some daft punk"));
+        assert!(!asks_to_play("put some notes at the top of the file"));
     }
 
     #[test]

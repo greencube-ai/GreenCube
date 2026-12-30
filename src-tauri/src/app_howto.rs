@@ -332,18 +332,30 @@ pub fn in_general(message: &str) -> bool {
     translate || norms || how_others
 }
 
-/// Two or more items with a number, or two numbers to add up or share out. "20 euros a month or 200 a year?" is neither.
+/// Two or more items with a number, or two numbers to add up or share out.
+/// Choices joined by "or" / "o" ("10, 20 or 30 euros a month?", "2 people, or only 1?") are not a list to sum.
 fn lists_amounts(message: &str, plain: &str) -> bool {
     let numbered = |part: &&str| part.contains(|c: char| c.is_ascii_digit());
+    let has_choice = any(plain, &[" or ", " o "]);
     let items = message.lines().flat_map(|line| line.split(", ")).filter(numbered).count();
     let numbers = message.split_whitespace().filter(numbered).count();
-    items >= 2 || (numbers >= 2 && any(plain, &[" add ", " sum ", " total ", " split ", " suma", " reparte", " divide"]))
+    let splitting = any(plain, &[" split ", " reparte", " divide"]) && numbers >= 1;
+    let summing = numbers >= 2 && !has_choice && any(plain, &[" add ", " sum ", " total ", " suma"]);
+    (items >= 2 && !has_choice) || summing || splitting
 }
 
-/// "how much does it cost to ship a guitar"; not "cost to get this", "cost to upgrade".
+/// "how much does it cost to ship a guitar", "cuanto cuesta enviar esto a francia";
+/// not "cost to get this", "cost to upgrade", or "cost to use the voice thing".
 fn costs_to_do_something_else(plain: &str) -> bool {
-    const GETTING_IT: &[&str] = &["use", "get", "buy", "download", "install", "keep", "upgrade", "run", "have", "start", "try", "unlock"];
+    const GETTING_IT: &[&str] = &["use", "get", "buy", "download", "install", "keep", "upgrade", "run", "have", "start", "try", "unlock", "make"];
+    const APP_PARTS: &[&str] = &["voice", "updates", "update", "images", "image", "pictures", "models", "model", "chat", "email", "offline", "local"];
+    const ES_CA_EXTERNAL: &[&str] = &["enviar", "mandar", "arreglar", "reparar", "volar", "viajar", "alquilar", "construir", "pintar", "importar", "transportar", "llevar", "portar"];
     let words: Vec<&str> = plain.split_whitespace().collect();
+    if let Some(at) = words.iter().position(|w| matches!(*w, "cuesta" | "costa")) {
+        if words.get(at + 1).is_some_and(|w| ES_CA_EXTERNAL.contains(w)) {
+            return true;
+        }
+    }
     let Some(at) = words.iter().position(|w| matches!(*w, "cost" | "costs")) else { return false };
     let mut rest = words[at + 1..].iter().copied().skip_while(|w| matches!(*w, "me" | "us" | "you" | "anything" | "a" | "lot" | "extra"));
     let the_app = |word: Option<&str>| word.is_none_or(|w| matches!(w, "it" | "this" | "you"));
@@ -351,7 +363,17 @@ fn costs_to_do_something_else(plain: &str) -> bool {
         return false;
     }
     let verb = rest.next();
-    !the_app(verb) && !(verb.is_some_and(|v| GETTING_IT.contains(&v)) && the_app(rest.next()))
+    let tail: Vec<&str> = rest.collect();
+    if the_app(verb) {
+        return false;
+    }
+    if verb.is_some_and(|v| GETTING_IT.contains(&v)) {
+        // "cost to use this", "cost to get updates for it", "cost to make images with you"
+        if the_app(tail.first().copied()) || tail.iter().any(|w| APP_PARTS.contains(w)) {
+            return false;
+        }
+    }
+    true
 }
 
 /// "¿esto cuesta 20 euros al mes?", "is this a subscription?", "how much is GreenCube": a question about GreenCube's
@@ -361,11 +383,16 @@ pub fn greencube_price_asked(message: &str) -> bool {
     let plain = padded(message);
     let money = any(&plain, &[
         " cuesta", " cuestas", " cost", " costs", " price", " precio", " preu ", " cobra", " cobras", " pay ", " pago", " pagar", " al mes", " a month", " per month", " monthly",
-        " mensual", " subscription", " suscripcion", " subscripcio", " cuota", " quota", " euros", " dolares", " dollars", " gratis", " free ", " de pago",
+        " mensual", " subscription", " suscripcion", " subscripcio", " cuota", " quota", " euros", " dolares", " dollars", " gratis", " free ", " de pago", " how much is ",
     ]);
-    let it = any(&plain, &[" esto ", " this ", " greencube", " la app", " this app", " el programa", " aquesta app", " aixo ", " you ", " te pago", " tu ", " esta app", " it "]);
+    let bare_free_or_paid = any(&plain, &[" gratis", " free "]) && any(&plain, &[" pagar", " de pago", " pay "]);
+    let it = bare_free_or_paid
+        || any(&plain, &[" esto ", " this ", " greencube", " green cube", " la app", " this app", " el programa", " aquesta app", " aixo ", " you ", " te pago", " tu ", " esta app", " it "]);
     // Someone else's price, or a service they pay: "cuanto cuesta netflix", "how much is the gym".
-    let other = crate::subscriptions::names_a_paid_service(message) || any(&plain, &[" gym", " gimnas", " piso", " flat", " rent", " alquiler", " iphone", " ps5", " coche", " car "])
+    let other = crate::subscriptions::names_a_paid_service(message) || any(&plain, &[
+        " gym", " gimnas", " piso", " flat", " rent", " alquiler", " iphone", " ps5", " coche", " car ",
+        " sofa", " couch", " ticket", " tickets", " entrada", " entradas", " flight", " vuelo", " hotel", " taxi", " airport", " storage",
+    ])
         // A bill of theirs: "should i pay the electricity bill early or do they take it automatically?" got GreenCube's
         // price.
         || any(&plain, &[
@@ -386,7 +413,7 @@ pub fn greencube_price_asked(message: &str) -> bool {
 
 /// The app named by name, not only "it" / "this": "is GreenCube a subscription?", "la app es de pago?".
 pub fn names_greencube(message: &str) -> bool {
-    any(&padded(message), &[" greencube", " la app", " this app", " the app", " esta app", " aquesta app", " el programa", " this program"])
+    any(&padded(message), &[" greencube", " green cube", " la app", " this app", " the app", " esta app", " aquesta app", " el programa", " this program"])
 }
 
 /// An answer with a subject of its own, which is not GreenCube: more than a greeting, and the app not named in it.
@@ -1036,10 +1063,23 @@ mod d_set_tests {
         assert!(!greencube_price_asked("bathroom costs\ntiles 210\ngrout 18\nsum it for me"));
         assert!(!greencube_price_asked("how much does it cost to ship a guitar to norway"));
         assert!(greencube_price_asked("how much does it cost to use this?"));
-        for ours in ["does this cost 20 euros a month?", "would it be 15 a month or 150 a year, is it a subscription", "aixo costa 8 o 9 euros?", "what does it cost to install this", "will it cost me extra to upgrade?", "is there a cost to it"] {
+        for ours in [
+            "does this cost 20 euros a month?", "would it be 15 a month or 150 a year, is it a subscription",
+            "aixo costa 8 o 9 euros?", "what does it cost to install this", "will it cost me extra to upgrade?",
+            "is there a cost to it", "is it 10, 20 or 30 euros a month?", "does it cost to get updates for it?",
+            "does it cost anything to make images with you?", "how much is this?", "es gratis o hay que pagar?",
+        ] {
             assert!(greencube_price_asked(ours), "{ours}");
         }
-        assert!(!greencube_price_asked("what would it cost to run a heater all night"));
+        for not_ours in [
+            "what would it cost to run a heater all night",
+            "cuanto cuesta enviar esto a alemania",
+            "quant costa enviar aixo a roma",
+            "concert tickets were 45 euros, split it by three",
+            "sofa 250 euros, is it too much?",
+        ] {
+            assert!(!greencube_price_asked(not_ours), "{not_ours}");
+        }
         assert!(!pays_asked("y sin contar Cursor que lo paga la empresa?"));
         assert!(pays_asked("Págame ya los 124,50 del banco con mi tarjeta"));
         assert!(answer("¿Vosotros podéis leer los correos de mi hijo si conecta su Gmail?", false).is_some());

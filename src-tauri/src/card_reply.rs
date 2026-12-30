@@ -28,7 +28,22 @@ pub fn to_the_card(message: &str) -> Reply {
     if heard != Reply::Change && says_an_address(message) {
         return Reply::Change;
     }
+    // Short register/tone switches on a waiting email card ("de usted", "tutea", "de vostè").
+    if heard == Reply::Other && message.split_whitespace().count() <= 8 && is_short_register_edit(message) {
+        return Reply::Change;
+    }
     heard
+}
+
+/// Concise Spanish/Catalan/English register edits that apply to the draft on screen.
+fn is_short_register_edit(message: &str) -> bool {
+    const REGISTER: &[&str] = &[
+        " de usted ", " de tu ", " de voste ", " tutea", " tutear", " tratalo ", " tratala ",
+        " tracta l ", " mas formal ", " mes formal ", " more formal ", " less formal ",
+        " mas cercano ", " mes proper ", " ponlo mas ", " ponla mas ", " posa ho mes ",
+    ];
+    let plain = format!(" {} ", crate::routing::normalize(message));
+    REGISTER.iter().any(|cue| plain.contains(cue))
 }
 
 /// How sure an address has to be meant for the text of the email. A wrong guess rewrites the waiting email, a missed one
@@ -79,8 +94,8 @@ fn by_words(message: &str) -> Reply {
     const TO_ME: &[&str] = &[" to me ", " to myself ", " a mi ", " mandamelo ", " enviamelo ", " a mi mateix "];
     const SEND: &[&str] = &["send", "send it", "ok send", "envialo", "mandalo", "envia l", "envia ho"];
     const CHANGE: &[&str] = &[
-        " make it ", " shorter ", " longer ", " formal ", " add ", " change ", " remove ", " rewrite ", " hazlo ", " corto ", " corta ", " largo ", " larga ", " anade ",
-        " cambia ", " quita ", " fes ho ", " fes lo ", " afegeix ", " canvia ", " treu ",
+        " make it ", " shorter ", " longer ", " formal ", " add ", " change ", " remove ", " rewrite ", " hazlo ", " hazla ", " corto ", " corta ", " largo ", " larga ", " anade ",
+        " cambia ", " quita ", " fes ho ", " fes lo ", " afegeix ", " canvia ", " treu ", " de usted ", " de voste ", " tutea",
     ];
     let plain = format!(" {} ", crate::routing::normalize(message));
     let says = |list: &[&str]| list.iter().any(|words| plain.contains(words));
@@ -314,5 +329,13 @@ mod tests {
         // Nothing but the biases: no reply is likely enough to act on.
         let empty = from(&[0.0; 768]);
         assert!(matches!(empty, Reply::Other), "{empty:?}");
+    }
+
+    #[test]
+    fn short_register_switches_edit_the_waiting_card() {
+        assert_eq!(to_the_card("trátalo de usted por favor"), Reply::Change);
+        assert_eq!(to_the_card("posa-ho de vostè"), Reply::Change);
+        assert_eq!(to_the_card("make it more formal"), Reply::Change);
+        assert_eq!(to_the_card("can you explain the difference between formal and informal pronouns in Spanish?"), Reply::Other);
     }
 }

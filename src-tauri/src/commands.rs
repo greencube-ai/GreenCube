@@ -14223,7 +14223,12 @@ fn engine_display_name(model_path: &str) -> String {
 /// the facts the engine made up terms of use. Under "who created blender" the licence is Blender's.
 fn asks_about_identity_here(history: &[db::StoredMessage], message: &str) -> bool {
     const TERMS: &[&str] = &[" license", " licence", " licencia", " llicencia", " licenca", " licenza", " lizenz", " open source", " opensource", " codigo abierto", " codi obert"];
-    let about_greencube = |role: &str| history.iter().rev().find(|m| m.role == role).is_some_and(|m| crate::text_safe::lower(&m.content.replace("greencube_", "")).contains("greencube"));
+    let about_greencube = |role: &str| {
+        history.iter().rev().find(|m| m.role == role).is_some_and(|m| {
+            let lower = crate::text_safe::lower(&m.content.replace("greencube_", ""));
+            lower.contains("greencube") || lower.contains("green cube")
+        })
+    };
     let plain = format!(" {} ", crate::routing::normalize(message));
     asks_about_identity(message)
         || (plain.split_whitespace().count() <= 8
@@ -35254,6 +35259,7 @@ pub fn name_check_for_bench(backend: &LlamaBackend, model: &LlamaModel, model_pa
 /// two, and an ordinary request went to the name check. Only an apostrophe sits inside words; the other marks may touch
 /// a letter, as they do in Korean and Chinese. After a digit they are inches.
 fn quoted_words(message: &str) -> Option<&str> {
+    const ELISIONS: &[&str] = &["em", "til", "till", "cause", "cos", "round", "tis", "twas", "twere", "n"];
     ['\'', '"', '‘', '“', '«'].iter().find_map(|open| {
         let close = match open { '‘' => '’', '“' => '”', '«' => '»', other => *other };
         message.match_indices(*open).find_map(|(at, mark)| {
@@ -35261,6 +35267,12 @@ fn quoted_words(message: &str) -> Option<&str> {
             let in_a_word = |c: char| if *open == '\'' { c.is_alphanumeric() } else { c.is_ascii_digit() };
             if message[..at].chars().next_back().is_some_and(in_a_word) {
                 return None;
+            }
+            if matches!(*open, '\'' | '‘') {
+                let first: String = message[inside..].chars().take_while(|c| c.is_alphabetic()).collect();
+                if ELISIONS.contains(&first.to_lowercase().as_str()) {
+                    return None;
+                }
             }
             let apostrophe = matches!(close, '\'' | '’');
             let (end, _) = message[inside..].match_indices(close).find(|(i, m)| !(apostrophe && message[inside + i + m.len()..].chars().next().is_some_and(char::is_alphanumeric)))?;
@@ -35292,7 +35304,24 @@ pub fn asks_about_a_named_thing(message: &str) -> bool {
         " acid ", " acido ", " acid ", " app ", " aplicacion", " videogame", " video game", " videojuego", " philosopher", " filosofo", " filosof", " scientist", " cientifico",
         " quimico", " chemist", " physicist", " fisico ", " biografia", " biography", " who was ", " quien fue ", " qui era ", " quem foi ", " chi era ", " qui etait ",
     ];
-    KINDS.iter().any(|kind| plain.contains(kind))
+    // Possessive + ordinary noun ("our app", "my book", "mi novela") refers to the person's own work,
+    // not a third-party published title to look up.
+    const POSSESSIVES: &[&str] = &["my", "our", "your", "mi", "mis", "nuestro", "nuestra", "tu", "meu", "meva", "nostre", "nostra", "mon", "ma", "notre"];
+    let norm_words: Vec<&str> = plain.split_whitespace().collect();
+    KINDS.iter().any(|kind| {
+        if !plain.contains(kind) {
+            return false;
+        }
+        let trimmed = kind.trim();
+        if trimmed.contains(' ') {
+            return true;
+        }
+        // Require at least one occurrence not immediately preceded by a possessive.
+        norm_words.iter().enumerate().any(|(i, w)| {
+            let matches_kind = if kind.ends_with(' ') { *w == trimmed } else { w.starts_with(trimmed) };
+            matches_kind && !(i > 0 && POSSESSIVES.contains(&norm_words[i - 1]))
+        })
+    })
 }
 
 /// A name the person introduces in a statement: "an offer from a company called Northwind",
@@ -63132,6 +63161,9 @@ mod tests {
         assert_eq!(super::quoted_words("dell'\"ombra del faro\" chi è l'autore"), Some("ombra del faro"));
         assert_eq!(super::quoted_words("a 6' 2\" shelf and a 5' 10\" door"), None);
         assert!(!super::asks_about_a_named_thing("we're moving, and my parents' sofa won't fit: write a list of options"));
+        assert!(!super::asks_about_a_named_thing("tell 'em the kids' schedule moved to Tuesday"));
+        assert!(!super::asks_about_a_named_thing("'til the neighbours' meeting wraps up, draft a note"));
+        assert!(!super::asks_about_a_named_thing("outline a launch checklist for our app"));
         assert!(super::asks_about_a_named_thing("what is a novel velmora about"), "a kind of thing keeps the check");
     }
 
