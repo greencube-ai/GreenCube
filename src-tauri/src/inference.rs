@@ -1039,9 +1039,40 @@ const MIN_PREFIX_REUSE: usize = 256;
 // --- Disk Prompt Cache (instant startup & chat switching across restarts) ---
 
 const DISK_CACHE_VERSION: u32 = 1;
-const DISK_CACHE_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024; // 256 MB cap across all snapshots
-const DISK_CACHE_MAX_CHAT_BYTES: u64 = 128 * 1024 * 1024;
+const DISK_CACHE_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MB cap across all snapshots
+const DISK_CACHE_MAX_CHAT_BYTES: u64 = 256 * 1024 * 1024;
 const DISK_CACHE_MIN_CHAT_TOKENS: usize = 512;
+/// Minimum static coding-agent prefix (`system + tools`) worth persisting across sessions.
+pub const MIN_AGENT_PREFIX_TOKENS: usize = 512;
+
+static STATIC_AGENT_PREFIX: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+
+/// Remember the exact static `system + tools` token prefix boundary of the next
+/// coding-agent request so brand-new sessions (and app restarts) skip re-prefilling
+/// thousands of identical tool schemas — even on recurrent/hybrid models that cannot rewind.
+pub fn remember_static_agent_prefix(prefix_tokens: &[LlamaToken]) {
+    if prefix_tokens.len() < MIN_AGENT_PREFIX_TOKENS {
+        return;
+    }
+    if let Ok(mut slot) = STATIC_AGENT_PREFIX.lock() {
+        *slot = Some((hash_tokens(prefix_tokens), prefix_tokens.len()));
+    }
+}
+
+/// Consume the remembered static agent prefix boundary if and only if it matches
+/// the start of `tokens` (leaving it intact if an unrelated side call runs in between).
+fn take_static_agent_prefix(tokens: &[LlamaToken]) -> Option<usize> {
+    let mut slot = STATIC_AGENT_PREFIX.lock().ok()?;
+    let (expected_hash, prefix_len) = (*slot)?;
+    if prefix_len < MIN_AGENT_PREFIX_TOKENS
+        || prefix_len >= tokens.len()
+        || hash_tokens(&tokens[..prefix_len]) != expected_hash
+    {
+        return None;
+    }
+    *slot = None;
+    Some(prefix_len)
+}
 
 fn disk_prompt_cache_enabled() -> bool {
     !no_checkpoints()
@@ -1118,6 +1149,82 @@ fn disk_instr_path(model: &LlamaModel, quantized_kv: bool, tokens: &[LlamaToken]
     let msig = disk_cache_model_sig(model, quantized_kv);
     let thash = hash_tokens(tokens);
     Some(dir.join(format!("instr_{msig:016x}_{thash:016x}_{}.bin", tokens.len())))
+}
+
+fn disk_agent_prefix_path(model: &LlamaModel, quantized_kv: bool, tokens: &[LlamaToken]) -> Option<std::path::PathBuf> {
+    let dir = disk_prompt_cache_dir()?;
+    let msig = disk_cache_model_sig(model, quantized_kv);
+    let thash = hash_tokens(tokens);
+    Some(dir.join(format!("agent_{msig:016x}_{thash:016x}_{}.bin", tokens.len())))
+}
+
+fn disk_agent_prefix_exists(model: &LlamaModel, quantized_kv: bool, tokens: &[LlamaToken]) -> bool {
+    disk_prompt_cache_enabled()
+        && disk_agent_prefix_path(model, quantized_kv, tokens).is_some_and(|p| p.exists())
+}
+
+fn try_load_disk_agent_prefix(
+    ctx: &mut LlamaContext,
+    model: &LlamaModel,
+    quantized_kv: bool,
+    expected_tokens: &[LlamaToken],
+) -> bool {
+    if !disk_prompt_cache_enabled() {
+        return false;
+    }
+    let Some(path) = disk_agent_prefix_path(model, quantized_kv, expected_tokens) else {
+        return false;
+    };
+    if !path.exists() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    match ctx.state_seq_load_file(&path, 0, expected_tokens.len()) {
+        Ok((loaded_tokens, bytes)) if loaded_tokens == expected_tokens => {
+            let pos_min = ctx.kv_cache_seq_pos_min(0);
+            if !window_intact(pos_min, loaded_tokens.len(), sliding_window(model)) {
+                ctx.clear_kv_cache();
+                return false;
+            }
+            log::info!(
+                "Disk prompt cache HIT (agent prefix): {} tokens ({:.1} MB) restored in {} ms",
+                loaded_tokens.len(),
+                bytes as f64 / 1_048_576.0,
+                t0.elapsed().as_millis()
+            );
+            note_instructions_in_use(&path);
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+            true
+        }
+        Ok(_) => {
+            log::warn!("Disk agent prefix token mismatch; rebuilding {}", path.display());
+            ctx.clear_kv_cache();
+            let _ = std::fs::remove_file(&path);
+            false
+        }
+        Err(err) => {
+            log::warn!("Disk agent prefix load failed ({err}); removing stale {}", path.display());
+            ctx.clear_kv_cache();
+            let _ = std::fs::remove_file(&path);
+            false
+        }
+    }
+}
+
+fn save_disk_agent_prefix(ctx: &LlamaContext, model: &LlamaModel, quantized_kv: bool, tokens: &[LlamaToken]) {
+    if !disk_prompt_cache_enabled() || tokens.len() < MIN_AGENT_PREFIX_TOKENS {
+        return;
+    }
+    if let Some(path) = disk_agent_prefix_path(model, quantized_kv, tokens) {
+        if path.exists() {
+            return;
+        }
+        note_instructions_in_use(&path);
+        atomic_save_seq_file(ctx, &path, tokens, DISK_CACHE_MAX_CHAT_BYTES);
+    }
 }
 
 const DISK_CACHE_MAX_CHAT_SLOTS: usize = 3;
@@ -4849,6 +4956,26 @@ where
     if reused == 0 {
         reused = try_load_disk_chat(handle.target_ctx_mut(), model, actual_qkv, ctx_window, &tokens);
     }
+    let static_agent_prefix_at = if use_resident {
+        take_static_agent_prefix(&tokens)
+    } else {
+        None
+    };
+    if let Some(agent_at) = static_agent_prefix_at {
+        if agent_at > reused && disk_agent_prefix_exists(model, actual_qkv, &tokens[..agent_at]) {
+            if reused > 0 {
+                handle.target_ctx_mut().clear_kv_cache();
+                reused = 0;
+                reused_from_live = false;
+            }
+            if try_load_disk_agent_prefix(handle.target_ctx_mut(), model, actual_qkv, &tokens[..agent_at]) {
+                reused = agent_at;
+            }
+        }
+    }
+    let save_agent_prefix_at = static_agent_prefix_at.filter(|&at| {
+        at > reused && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
+    });
     if !can_rewind(model) || sliding_window(model).is_some() {
         checkpoint_at = live_tokens_opt
             .as_deref()
@@ -4905,8 +5032,8 @@ where
             }
         }
         let end = (pos + prefill_chunk).min(n_tokens);
-        // Stop the batch exactly at the checkpoint, so the state there can be kept.
-        let end = [checkpoint_at, near_end].into_iter().flatten().filter(|&at| pos < at && at < end).min().unwrap_or(end);
+        // Stop the batch exactly at the checkpoint or static agent prefix boundary, so the state there can be kept.
+        let end = [checkpoint_at, near_end, save_agent_prefix_at].into_iter().flatten().filter(|&at| pos < at && at < end).min().unwrap_or(end);
         let last_point = way_points.last().map_or(0, |point| point.at);
         let keep_point = use_way_points
             && end < n_tokens
@@ -4915,9 +5042,11 @@ where
         let mut batch = LlamaBatch::new(end - pos, 1);
         for (i, &token) in tokens[pos..end].iter().enumerate() {
             let actual_pos = pos + i;
-            // Request logits at both the final prompt token AND any intermediate
-            // checkpoint boundary so Gemma 4 never skips upper layers on snapshot.
-            let is_last = actual_pos == n_tokens - 1 || checkpoint_at == Some(actual_pos + 1);
+            // Request logits at the final prompt token AND any intermediate
+            // checkpoint / agent-prefix boundary so Gemma 4 never skips upper layers on snapshot.
+            let is_last = actual_pos == n_tokens - 1
+                || checkpoint_at == Some(actual_pos + 1)
+                || save_agent_prefix_at == Some(actual_pos + 1);
             batch
                 .add(token, actual_pos as i32, &[0], is_last)
                 .context("Failed to add token to batch")?;
@@ -4936,6 +5065,9 @@ where
         }
         if let Some(mtp) = handle.mtp_mut() {
             let _ = mtp.process(&batch);
+        }
+        if save_agent_prefix_at == Some(end) {
+            save_disk_agent_prefix(handle.target_ctx(), model, actual_qkv, &tokens[..end]);
         }
         if checkpoint_at == Some(end) {
             remember_checkpoint(handle.target_ctx(), model_key, ctx_window, tokens[..end].to_vec());
@@ -6429,5 +6561,27 @@ mod forced_artifact_grammar_tests {
         assert_eq!(params.n_rs_seq(), 0);
         assert_eq!(params.n_outputs_max(), 16);
         assert_eq!(params.n_outputs_max_per_seq(), 16);
+    }
+
+    #[test]
+    fn static_agent_prefix_hint_matches_exact_prefix_and_survives_side_calls() {
+        use llama_cpp_2::token::LlamaToken;
+        use super::{remember_static_agent_prefix, take_static_agent_prefix};
+
+        let static_prefix: Vec<LlamaToken> = (1..=600).map(LlamaToken).collect();
+        let mut full_prompt = static_prefix.clone();
+        full_prompt.extend((9000..9040).map(LlamaToken));
+        let unrelated_side_call: Vec<LlamaToken> = (70_000..70_050).map(LlamaToken).collect();
+
+        // Short prefixes below MIN_AGENT_PREFIX_TOKENS are ignored.
+        remember_static_agent_prefix(&static_prefix[..128]);
+        assert_eq!(take_static_agent_prefix(&full_prompt), None);
+
+        // A valid >= 512 prefix survives an unrelated side call and is consumed by the real prompt.
+        remember_static_agent_prefix(&static_prefix);
+        assert_eq!(take_static_agent_prefix(&unrelated_side_call), None);
+        assert_eq!(take_static_agent_prefix(&full_prompt), Some(600));
+        // Consumed once.
+        assert_eq!(take_static_agent_prefix(&full_prompt), None);
     }
 }
