@@ -99,11 +99,15 @@ fn by_words(message: &str) -> Reply {
     ];
     let plain = format!(" {} ", crate::routing::normalize(message));
     let says = |list: &[&str]| list.iter().any(|words| plain.contains(words));
+    let asks_explanation = message.contains('?')
+        && [" explain ", " difference ", " what is ", " how do ", " explica ", " diferencia ", " que es "]
+            .iter()
+            .any(|q| plain.contains(q));
     if SEND.contains(&plain.trim()) {
         Reply::Send
     } else if says(TO_ME) {
         Reply::ToThemselves
-    } else if says(CHANGE) {
+    } else if !asks_explanation && says(CHANGE) {
         Reply::Change
     } else {
         Reply::Other

@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(first("previous song").as_deref(), Some("media.previous"));
         // "put some ..." without a music word is ordinary writing/coding, not Spotify.
         assert_eq!(first("put some notes at the top of the file"), None);
-        assert_eq!(first("put some jazz on").as_deref(), Some("media.play"));
+        assert_eq!(first("put on some jazz").as_deref(), Some("media.play"));
         assert!(asks_to_play("i wanna hear some miles davis"));
         assert!(asks_to_play("chuck on some daft punk"));
         assert!(!asks_to_play("put some notes at the top of the file"));
