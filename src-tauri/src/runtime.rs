@@ -2900,6 +2900,7 @@ mod tests {
         let win_tight_ctx = run_fit_ladder(policy, |spec| match spec.kv {
             FitProbeKv::Preferred => Ok(outcome(44, 4_096)),
             FitProbeKv::Q8_0 => Ok(outcome(-1, 6_144)),
+            FitProbeKv::Q8Q4 => Err(FitProbeError::NoFit),
         })
         .expect("Rung 2 win");
         assert_eq!(win_tight_ctx.rung, FitRung::Rung2QuantizedKv);
@@ -2915,6 +2916,7 @@ mod tests {
         let win_bulky = run_fit_ladder(bulky_mtp_policy, |spec| match spec.kv {
             FitProbeKv::Preferred => Ok(outcome(44, 4_096)),
             FitProbeKv::Q8_0 => Ok(outcome(-1, 16_384)),
+            FitProbeKv::Q8Q4 => Err(FitProbeError::NoFit),
         })
         .expect("Rung 2 win");
         assert!(!win_bulky.gpu_mtp_allowed, "bulky MTP + runtime overhead eroding 1536 MiB margin must stay off GPU");
