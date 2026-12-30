@@ -808,6 +808,8 @@ struct GgufHeader {
     block_count: Option<u32>,
     /// The longest conversation it was trained for. None if the file does not say.
     context_length: Option<u32>,
+    /// Routed expert count (`{arch}.expert_count`) for MoE models; None for dense.
+    expert_count: Option<u32>,
 }
 
 /// Read the engine's architecture and layer count straight from a GGUF v2/v3
@@ -922,14 +924,21 @@ fn gguf_header_from_reader<R: std::io::Read + std::io::Seek>(reader: &mut R) -> 
     // word list. Not finding them is fine, so nothing from here on fails the read.
     let block_count_key = format!("{architecture}.block_count");
     let context_length_key = format!("{architecture}.context_length");
-    let (mut block_count, mut context_length) = (None, None);
+    let expert_count_key = format!("{architecture}.expert_count");
+    let (mut block_count, mut context_length, mut expert_count) = (None, None, None);
     for _ in entries {
         let Some(key) = read_string(reader, 1_024) else { break };
         let Some(val_type) = read_u32(reader) else { break };
-        if val_type == 4 && (key == block_count_key || key == context_length_key) {
+        if val_type == 4 && (key == block_count_key || key == context_length_key || key == expert_count_key) {
             let Some(number) = read_u32(reader) else { break };
-            if key == block_count_key { block_count = Some(number) } else { context_length = Some(number) }
-            if block_count.is_some() && context_length.is_some() {
+            if key == block_count_key {
+                block_count = Some(number);
+            } else if key == context_length_key {
+                context_length = Some(number);
+            } else {
+                expert_count = Some(number);
+            }
+            if block_count.is_some() && context_length.is_some() && expert_count.is_some() {
                 break;
             }
             continue;
@@ -938,7 +947,7 @@ fn gguf_header_from_reader<R: std::io::Read + std::io::Seek>(reader: &mut R) -> 
             break;
         }
     }
-    Some(GgufHeader { architecture, block_count, context_length })
+    Some(GgufHeader { architecture, block_count, context_length, expert_count })
 }
 
 /// Whether a projector (mmproj) file can hear: its header carries
@@ -2165,6 +2174,12 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     log::info!("Skipping Vulkan: this engine would fill all the memory built-in graphics can take");
                     return load_on_cpu(backend, path, true, true);
                 }
+                None if crate::inference::graphics_is_integrated()
+                    && gguf_header(path).is_some_and(|h| h.expert_count.unwrap_or(0) > 0) =>
+                {
+                    log::info!("Skipping Vulkan: sparse MoE runs faster on CPU than integrated graphics");
+                    return load_on_cpu(backend, path, true, false);
+                }
                 None => fitted_gpu_params(path),
             };
             let (gpu_params, fitted_layers) = match fitted {
@@ -2574,15 +2589,24 @@ fn cpu_plain_memory(op_offload_enabled: bool, fills_shared: bool) -> bool {
 
 /// Whether CPU online weight repacking (`CPU_REPACK` via `use_extra_bufts`) should
 /// stay enabled on a pure-CPU load. Repacking duplicates repackable `Q4_K`/`Q8_0`
-/// tensors out of `mmap` into private RAM — faster when RAM is roomy, but on tight
-/// RAM (`model_bytes * 2 > total_ram_bytes`, e.g. a 10 GB model on a 16 GB laptop)
-/// the extra private copy evicts other weights into the pagefile (`+6%` faster with
-/// repacking disabled on a 16 GB Core Ultra 5 laptop).
-fn should_repack_cpu_weights(model_bytes: u64, total_ram_bytes: u64) -> bool {
+/// tensors out of `mmap` into private RAM — faster when RAM has ample headroom,
+/// but when `2 * model_bytes` exceeds total RAM or `2 * model_bytes + 2 GiB`
+/// exceeds available RAM, the duplicate buffers evict weights into the pagefile
+/// (measured on a 16 GB Core Ultra 5 laptop: LFM2.5-8B 13.1 -> 21.4 tok/s,
+/// Mellum2-12B 11.5 -> 12.8 tok/s, Qwen4-35B +6%).
+fn should_repack_cpu_weights(model_bytes: u64, available_ram_bytes: u64, total_ram_bytes: u64) -> bool {
+    const REPACK_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
     if model_bytes == 0 || total_ram_bytes == 0 {
         return true;
     }
-    model_bytes.saturating_mul(2) <= total_ram_bytes
+    let doubled = model_bytes.saturating_mul(2);
+    if doubled > total_ram_bytes {
+        return false;
+    }
+    if available_ram_bytes > 0 && doubled.saturating_add(REPACK_HEADROOM_BYTES) > available_ram_bytes {
+        return false;
+    }
+    true
 }
 
 /// Every layer on the processor, and say so out loud. `resident`: this is the
@@ -2597,7 +2621,7 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
     let model_bytes = std::fs::metadata(path).map_or(0, |m| m.len());
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
-    let use_repack = should_repack_cpu_weights(model_bytes, sys.total_memory());
+    let use_repack = should_repack_cpu_weights(model_bytes, sys.available_memory(), sys.total_memory());
     // Map the file instead of copying it: beside a built-in graphics chip llama.cpp's automatic
     // choice is a full copy, for the chip's sake, even with every layer on the processor. The
     // tables that are not repacked (1.9 GB of Gemma E4B) then stay in memory for nothing.
@@ -3412,13 +3436,17 @@ mod tests {
         let without = synthetic_gguf_with_arch("gemma4");
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&without)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: None })
+            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: None, expert_count: None })
         );
 
-        // Same file with one more entry: gemma4.block_count = 35.
+        // Same file with context_length, block_count, and expert_count.
         let mut with = without.clone();
-        with[16..24].copy_from_slice(&4u64.to_le_bytes());
-        for (key, number) in [("gemma4.context_length", 131_072u32), ("gemma4.block_count", 35)] {
+        with[16..24].copy_from_slice(&5u64.to_le_bytes());
+        for (key, number) in [
+            ("gemma4.context_length", 131_072u32),
+            ("gemma4.block_count", 35),
+            ("gemma4.expert_count", 128),
+        ] {
             with.extend_from_slice(&(key.len() as u64).to_le_bytes());
             with.extend_from_slice(key.as_bytes());
             with.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
@@ -3426,14 +3454,24 @@ mod tests {
         }
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: Some(35), context_length: Some(131_072) })
+            Some(GgufHeader {
+                architecture: "gemma4".into(),
+                block_count: Some(35),
+                context_length: Some(131_072),
+                expert_count: Some(128),
+            })
         );
 
-        // Cut off in the middle of the count: what came before it still stands.
+        // Cut off in the middle of the expert count: what came before it still stands.
         with.truncate(with.len() - 2);
         assert_eq!(
             gguf_header_from_reader(&mut std::io::Cursor::new(&with)),
-            Some(GgufHeader { architecture: "gemma4".into(), block_count: None, context_length: Some(131_072) })
+            Some(GgufHeader {
+                architecture: "gemma4".into(),
+                block_count: Some(35),
+                context_length: Some(131_072),
+                expert_count: None,
+            })
         );
     }
 
@@ -3904,10 +3942,12 @@ mod launch_memory_tests {
             super::plan_auto_moe_cache_with_mtp_reserve(5_700, super::MOE_CACHE_BUILTIN_MTP_RESERVE_MIB),
             (3_780, true)
         );
-        // Tight-RAM CPU repack guard: disable repacking when model > 50% of system RAM.
+        // Tight-RAM CPU repack guard: disable repacking when 2*model > total RAM
+        // or 2*model + 2 GiB > available RAM (avoids Windows/Linux pagefile thrashing).
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert!(super::should_repack_cpu_weights(4 * GIB, 16 * GIB));
-        assert!(!super::should_repack_cpu_weights(10 * GIB, 16 * GIB));
-        assert!(super::should_repack_cpu_weights(10 * GIB, 32 * GIB));
+        assert!(super::should_repack_cpu_weights(3 * GIB, 10 * GIB, 16 * GIB));
+        assert!(!super::should_repack_cpu_weights(5 * GIB, 10 * GIB, 16 * GIB));
+        assert!(!super::should_repack_cpu_weights(10 * GIB, 12 * GIB, 16 * GIB));
+        assert!(super::should_repack_cpu_weights(10 * GIB, 24 * GIB, 32 * GIB));
     }
 }
