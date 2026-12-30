@@ -137,6 +137,7 @@ fn return_to_way_point(
     points: &[WayPoint],
     at: usize,
     sliding_window: Option<usize>,
+    can_rewind: bool,
 ) -> bool {
     let Some(point) = points.iter().find(|point| point.at == at) else {
         return false;
@@ -144,7 +145,13 @@ fn return_to_way_point(
     ctx.state_seq_set(&point.state, 0).is_ok()
         && matches!(ctx.clear_kv_cache_seq(Some(0), Some(at as u32), None), Ok(true))
         && ctx.kv_cache_seq_pos_max(0) == at as i32 - 1
-        && window_intact(ctx.kv_cache_seq_pos_min(0), at, sliding_window)
+        && prefix_intact(
+            ctx.kv_cache_seq_pos_min(0),
+            ctx.kv_cache_seq_pos_max(0),
+            at,
+            sliding_window,
+            can_rewind,
+        )
 }
 
 /// Short unrelated side calls (for example, a coding agent requesting a chat
@@ -1263,7 +1270,8 @@ fn try_load_disk_agent_prefix(
     match ctx.state_seq_load_file(&path, 0, expected_tokens.len()) {
         Ok((loaded_tokens, bytes)) if loaded_tokens == expected_tokens => {
             let pos_min = ctx.kv_cache_seq_pos_min(0);
-            if !window_intact(pos_min, loaded_tokens.len(), sliding_window(model)) {
+            let pos_max = ctx.kv_cache_seq_pos_max(0);
+            if !prefix_intact(pos_min, pos_max, loaded_tokens.len(), sliding_window(model), can_rewind(model)) {
                 ctx.clear_kv_cache();
                 return false;
             }
@@ -1543,7 +1551,8 @@ fn try_load_disk_chat(
         return 0;
     }
     let pos_min = ctx.kv_cache_seq_pos_min(0);
-    if !window_intact(pos_min, reusable, sliding_window(model)) {
+    let pos_max = ctx.kv_cache_seq_pos_max(0);
+    if !prefix_intact(pos_min, pos_max, reusable, sliding_window(model), rewind) {
         ctx.clear_kv_cache();
         return 0;
     }
@@ -1818,14 +1827,27 @@ fn prepare_helper_first(backend: &LlamaBackend, model: &LlamaModel) -> bool {
     true
 }
 
-/// The helper's context: the engine's own settings, in small batches, configured for the
-/// exact speculative kind (Gemma MTP vs DFlash/DFlash2/DSpark/LiliCorr vs EAGLE-3).
+/// True when the speculative draft context owns its own KV cache (standalone
+/// drafters like DFlash/EAGLE-3/Simple, or built-in NextN MTP layers like
+/// Qwen 4 / DeepSeek that run their own attention layer instead of sharing
+/// `target_ctx`'s KV cache as Gemma 4 MTP does).
+fn draft_has_own_kv(
+    kind: llama_cpp_2::speculative::SpeculativeKind,
+    target_n_layer_nextn: u32,
+) -> bool {
+    !kind.needs_mtp_context() || target_n_layer_nextn > 0
+}
+
+/// The helper's context: the engine's own settings, configured for the exact
+/// speculative kind (Gemma 4 shared-KV MTP vs built-in NextN MTP vs
+/// DFlash/DFlash2/DSpark/LiliCorr vs EAGLE-3).
 fn helper_params_for_kind(
     params: LlamaContextParams,
     window: u32,
     on_card: bool,
     kind: llama_cpp_2::speculative::SpeculativeKind,
     n_max: i32,
+    full_prefill_batch: bool,
 ) -> LlamaContextParams {
     let ctx_type = if kind.needs_mtp_context() {
         llama_cpp_2::context::params::LlamaContextType::Mtp
@@ -1835,9 +1857,13 @@ fn helper_params_for_kind(
     let mut params = params
         .with_n_ctx(NonZeroU32::new(window))
         .with_context_type(ctx_type)
-        .with_n_rs_seq(0)
-        .with_n_batch(64)
-        .with_n_ubatch(64);
+        .with_n_rs_seq(0);
+    // Built-in NextN MTP (Qwen 4 / DeepSeek) decodes every prefill chunk into
+    // `ctx_dft` in a single `llama_process()` call, so it must keep the target's
+    // prefill batch size; shared-KV / chunked drafters only need a 64-token batch.
+    if !full_prefill_batch {
+        params = params.with_n_batch(64).with_n_ubatch(64);
+    }
     if kind.is_block_drafter() {
         // DFlash/DFlash2/DSpark/LiliCorr decode anchor + n_max masks in one pass
         // and attach a backend sampler that needs n_max + 1 outputs per sequence.
@@ -1865,7 +1891,7 @@ fn prepare_helper(backend: &LlamaBackend, model: &LlamaModel) -> Result<()> {
     let n_max = if helper.kind.is_block_drafter() { DEEPEST_DRAFT } else { 1 };
     let params = || context_params_at(WINDOW, should_use_quantized_kv(model)).with_n_batch(64).with_n_ubatch(64);
     let ctx = model.new_context(backend, params())?;
-    let draft_params = helper_params_for_kind(params(), WINDOW, true, helper.kind, n_max);
+    let draft_params = helper_params_for_kind(params(), WINDOW, true, helper.kind, n_max, false);
     let draft_ctx = helper.draft_model.new_context_with_ctx_other(backend, draft_params, &ctx)?;
     let settings = llama_cpp_2::speculative::MtpSpeculativeParams { n_max, n_min: 0, p_min: 0.0 };
     let mut mtp = llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, helper.kind, settings)?;
@@ -2191,9 +2217,10 @@ fn reuse_prefix(
     // "Explain photosynthesis." (2026-09-28). llama.cpp's own server makes the
     // same check before reusing a cache.
     let pos_min = ctx.kv_cache_seq_pos_min(0);
-    if !window_intact(pos_min, reusable, sliding_window(model)) {
+    let pos_max = ctx.kv_cache_seq_pos_max(0);
+    if !prefix_intact(pos_min, pos_max, reusable, sliding_window(model), can_rewind(model)) {
         log::info!(
-            "Not reusing {reusable} tokens: the sliding window before them is gone (oldest kept {pos_min})"
+            "Not reusing {reusable} tokens: the sliding window before them is gone (oldest kept {pos_min}, newest {pos_max})"
         );
         ctx.clear_kv_cache();
         return 0;
@@ -2229,6 +2256,30 @@ fn window_intact(pos_min: i32, reused: usize, window: Option<usize>) -> bool {
         None => 0,
     };
     pos_min >= 0 && pos_min <= needed_from as i32
+}
+
+/// Whether the cached state covering `0..reused` is intact for reuse across all
+/// llama.cpp memory types:
+/// - Ordinary / sliding-window KV (`can_rewind = true`): checks `window_intact`.
+/// - Recurrent and hybrid Attention+Recurrent (`can_rewind = false`, e.g. Qwen 3.5,
+///   Qwen 4, LFM 2.5, Nemotron-H, Mamba): the recurrent layer holds a single running
+///   cell at `reused - 1`, so `llama_memory_hybrid::seq_pos_min` returns
+///   `max(attn_min, recr_min) == reused - 1` and `seq_pos_max` returns
+///   `min(attn_max, recr_max) == reused - 1` (or `-1` if either cache is empty).
+fn prefix_intact(
+    pos_min: i32,
+    pos_max: i32,
+    reused: usize,
+    window: Option<usize>,
+    can_rewind: bool,
+) -> bool {
+    if reused == 0 {
+        return false;
+    }
+    if !can_rewind {
+        return pos_min >= 0 && pos_max == (reused as i32) - 1;
+    }
+    window_intact(pos_min, reused, window)
 }
 
 /// Remember what the model has read, for the next message to start from.
@@ -5042,12 +5093,15 @@ where
                             .unwrap_or(DEEPEST_DRAFT);
                         let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
                         let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
+                        let full_prefill_batch =
+                            draft_kind.needs_mtp_context() && model.n_layer_nextn() > 0;
                         let draft_params = helper_params_for_kind(
                             draft_params,
                             target_ctx_len,
                             draft_on_gpu,
                             draft_kind,
                             n_max,
+                            full_prefill_batch,
                         );
                         // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
                         // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
@@ -5141,10 +5195,13 @@ where
     if let Some(live_tokens) = live_tokens_opt.as_ref() {
         let raw_candidate = reusable_prefix_len(live_tokens, &tokens, can_rewind(model));
         let live_pos_min = handle.target_ctx().kv_cache_seq_pos_min(0);
+        let live_pos_max = handle.target_ctx().kv_cache_seq_pos_max(0);
         // On sliding-window models, live truncation only works when the window
         // before `raw_candidate` is still intact; otherwise prefer a lightweight
         // `PARTIAL_ONLY` way point captured before the previous reply moved it.
-        let candidate = if raw_candidate > 0 && window_intact(live_pos_min, raw_candidate, swa) {
+        let candidate = if raw_candidate > 0
+            && prefix_intact(live_pos_min, live_pos_max, raw_candidate, swa, can_rewind(model))
+        {
             raw_candidate
         } else {
             0
@@ -5155,7 +5212,7 @@ where
         let saved_elsewhere = checkpoint_covers(model_key, ctx_window, &tokens);
         let way_point = way_point_to_use(&places, shared, candidate).filter(|&at| at >= saved_elsewhere);
         if let Some(at) = way_point {
-            if return_to_way_point(handle.target_ctx_mut(), &way_points, at, swa) {
+            if return_to_way_point(handle.target_ctx_mut(), &way_points, at, swa, can_rewind(model)) {
                 reused = at;
                 reused_from_live = true;
             } else {
@@ -5165,7 +5222,8 @@ where
         } else if candidate > 0 {
             if handle.target_ctx_mut().clear_kv_cache_seq(Some(0), Some(candidate as u32), None).is_ok() {
                 let pos_min = handle.target_ctx().kv_cache_seq_pos_min(0);
-                if window_intact(pos_min, candidate, swa) {
+                let pos_max = handle.target_ctx().kv_cache_seq_pos_max(0);
+                if prefix_intact(pos_min, pos_max, candidate, swa, can_rewind(model)) {
                     reused = candidate;
                     reused_from_live = true;
                 } else {
@@ -5236,10 +5294,11 @@ where
             checkpoint_at = Some(at);
         }
     }
-    // Keep standalone draft KV caches (DFlash, EAGLE-3, Simple) aligned with `target_ctx`
-    // across multi-turn resident reuse so new feature injections never collide with old positions.
+    // Keep draft KV caches (DFlash, EAGLE-3, Simple, and built-in NextN MTP) aligned
+    // with `target_ctx` across multi-turn resident reuse so new feature injections never
+    // collide with old positions. Gemma 4 MTP shares `target_ctx`'s KV and needs no trim.
     if let Some(mtp) = handle.mtp_mut() {
-        if !mtp.kind().needs_mtp_context() {
+        if draft_has_own_kv(mtp.kind(), model.n_layer_nextn()) {
             if reused_from_live && reused > 0 {
                 if mtp
                     .draft_context_mut()
@@ -5502,7 +5561,18 @@ where
                 }
                 return Err(pass_failed("MTP verify pass", error));
             }
+            let own_draft_kv = draft_has_own_kv(mtp.kind(), model.n_layer_nextn());
+            let nextn_own_kv = mtp.kind().needs_mtp_context() && model.n_layer_nextn() > 0;
             if !using_pld {
+                // Built-in NextN MTP (`draft()`) wrote speculative draft tokens at
+                // positions `>= pos0` into `ctx_dft`; trim them before `process()`
+                // writes the verified target hidden states at `pos0..`, avoiding
+                // M-RoPE `X >= Y` position collisions.
+                if nextn_own_kv {
+                    let _ = mtp
+                        .draft_context_mut()
+                        .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
+                }
                 let _ = mtp.process(&verify_batch);
             }
 
@@ -5552,6 +5622,11 @@ where
             // Keep MTP's hidden-state cursor (`pending_h`) aligned to the exact last
             // accepted token when Prompt Lookup supplied this step's draft.
             if using_pld {
+                if nextn_own_kv {
+                    let _ = mtp
+                        .draft_context_mut()
+                        .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
+                }
                 accepted_batch.clear();
                 let _ = accepted_batch.add(next_token, pos0, &[0], true);
                 for (i, &dtok) in draft[..n_accepted as usize].iter().enumerate() {
@@ -5562,11 +5637,11 @@ where
 
             if (n_accepted as usize) < draft.len() {
                 undo_guesses(mtp.target_context_mut(), n_cur)?;
-                if !mtp.kind().needs_mtp_context() {
-                    // `process(&verify_batch)` injected target features for every verified
-                    // position including rejected drafts; trim standalone draft KV caches
-                    // (DFlash, DFlash2, EAGLE-3, Simple) to `n_cur` so the next step stays
-                    // consecutive with `target_ctx`.
+                if own_draft_kv {
+                    // `process(&verify_batch)` wrote KV entries for every verified
+                    // position including rejected drafts; trim draft KV caches
+                    // (DFlash, DFlash2, EAGLE-3, Simple, and built-in NextN MTP) to
+                    // `n_cur` so the next step stays consecutive with `target_ctx`.
                     let _ = mtp
                         .draft_context_mut()
                         .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
@@ -6021,6 +6096,36 @@ mod tests {
         // Nothing kept (llama.cpp's -1) is a hole, never "old enough".
         assert!(!window_intact(-1, 1_325, Some(512)));
         assert!(!window_intact(-1, 1_000, None));
+    }
+
+    #[test]
+    fn hybrid_and_recurrent_prefixes_stay_intact_at_tail_position() {
+        // Hybrid DeltaNet/Mamba + Attention (Qwen 3.5, Qwen 4, LFM 2.5):
+        // llama_memory_hybrid::seq_pos_min returns max(attn_min=0, recr_min=reused-1) == reused-1.
+        assert!(prefix_intact(4303, 4303, 4304, None, false));
+        // Empty either side (pos_max == -1) or truncated length must fail.
+        assert!(!prefix_intact(4303, -1, 4304, None, false));
+        assert!(!prefix_intact(-1, -1, 4304, None, false));
+        assert!(!prefix_intact(2000, 2000, 4304, None, false));
+        assert!(!prefix_intact(0, 0, 0, None, false));
+        // Rewindable KV / SWA models still obey window_intact.
+        assert!(prefix_intact(0, 999, 1_000, None, true));
+        assert!(!prefix_intact(10, 999, 1_000, None, true));
+        assert!(prefix_intact(488, 999, 1_000, Some(512), true));
+        assert!(!prefix_intact(700, 999, 1_000, Some(512), true));
+    }
+
+    #[test]
+    fn nextn_mtp_owns_draft_kv_and_keeps_full_prefill_batch() {
+        use llama_cpp_2::speculative::SpeculativeKind;
+        // Gemma 4 shared-KV MTP (`n_layer_nextn == 0`) shares target KV.
+        assert!(!draft_has_own_kv(SpeculativeKind::Mtp, 0));
+        // Qwen 4 / DeepSeek built-in NextN MTP owns its own attention KV cache.
+        assert!(draft_has_own_kv(SpeculativeKind::Mtp, 1));
+        // Standalone drafters always own their own KV cache.
+        assert!(draft_has_own_kv(SpeculativeKind::DFlash, 0));
+        assert!(draft_has_own_kv(SpeculativeKind::DFlash2, 0));
+        assert!(draft_has_own_kv(SpeculativeKind::Eagle3, 0));
     }
 
     #[test]

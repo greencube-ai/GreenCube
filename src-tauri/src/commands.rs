@@ -43301,9 +43301,9 @@ pub(crate) fn init_selected_model_from_settings(
                 .flatten()
         })
         .filter(|id| !id.is_empty())
-        // A stored id that is no longer in the catalog (a model we dropped)
+        // A stored id that is no longer in the catalog or installed custom GGUFs
         // must not stick around as a broken override.
-        .filter(|id| models::MODELS.iter().any(|m| m.id == id));
+        .filter(|id| models::is_known_or_custom_model_id(id));
 
     if let (Ok(mut guard), Some(id)) = (selected.lock(), stored) {
         log::info!("Restored chosen model: {id}");
