@@ -16166,6 +16166,10 @@ fn apply_chat_template_fitted(
     if let Some(note) = ABOUT_EMAIL.read().ok().and_then(|note| note.clone()) {
         per_turn.push_str(&note);
     }
+    let prior_user_msgs: Vec<&str> = history.iter().rev().filter(|m| m.role == "user").take(4).map(|m| m.content.as_str()).collect();
+    if let Some(note) = crate::typed_figures::price_list_math_note(new_user_message, &prior_user_msgs) {
+        per_turn.push_str(&note);
+    }
     // A length asked of the card on screen: "word for word" made the engine copy it back
     // unchanged, twice ("make it 300 words again": 426, then 426, robot, 13 Nov).
     if words_asked(new_user_message).or_else(|| ArtifactInProgress::peek().filter(|card| card.kind == "document").and_then(|_| words_asked_of_document(new_user_message))).is_some() {
