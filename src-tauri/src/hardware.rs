@@ -1032,6 +1032,15 @@ pub(crate) fn choose_decode_threads_from_classes(classes: &[u8]) -> usize {
     if distinct.len() <= 1 {
         return fallback;
     }
+    // 3-tier hybrid CPUs (P-cores + E-cores + low-power LP-E island cores):
+    // exclude the slowest LP-E tier whose low clock causes OpenMP barrier stalls.
+    if distinct.len() >= 3 {
+        let slowest = distinct[0];
+        let non_lpe = classes.iter().filter(|&&c| c > slowest).count();
+        if non_lpe >= 4 {
+            return non_lpe;
+        }
+    }
     let fastest = *distinct.last().unwrap_or(&0);
     let p_cores = classes.iter().filter(|&&c| c == fastest).count();
     if p_cores >= 6 {
@@ -1442,6 +1451,11 @@ mod tests {
         assert_eq!(
             choose_decode_threads_from_classes(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
             11
+        );
+        // 3-tier hybrid (2 P + 8 E + 2 LP-E): drop the 2 slow LP-E stragglers -> 10 threads.
+        assert_eq!(
+            choose_decode_threads_from_classes(&[2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]),
+            10
         );
     }
 

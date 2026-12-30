@@ -513,9 +513,12 @@ fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
     (free_vram_mib - reserve_mib).clamp(MIN_CACHE_MIB, MAX_CACHE_MIB) as u32
 }
 
-/// Minimum extra VRAM reserved when allowing a sequential MTP drafter alongside
-/// `-cmoe` + LRFU MoE caching (weights + `h_nextn` + draft KV/compute buffer).
+/// Minimum extra VRAM reserved when allowing an external sequential MTP drafter
+/// alongside `-cmoe` + LRFU MoE caching (weights + `h_nextn` + draft KV/compute buffer).
 const MOE_CACHE_MTP_EXTRA_RESERVE_MIB: u64 = 1_280;
+/// Extra VRAM reserved when the loaded model already holds a built-in NextN / MTP
+/// layer (`model.n_layer_nextn() > 0`): only the draft context scratch is needed.
+const MOE_CACHE_BUILTIN_MTP_RESERVE_MIB: u64 = 384;
 /// Minimum MoE expert cache size required after reserving MTP VRAM so MTP never
 /// starves the LRFU expert cache on tight 8 GB cards.
 const MOE_CACHE_MIN_WITH_MTP_MIB: u64 = 2_048;
@@ -525,9 +528,14 @@ const MOE_CACHE_MIN_WITH_MTP_MIB: u64 = 2_048;
 /// (`n_max <= 5`, keeping verify batches inside `max_in_graph = 8`) is allowed
 /// when the GPU still has >= 2 GiB left for hot experts after MTP's VRAM share.
 fn plan_auto_moe_cache_and_mtp(free_vram_mib: u64, has_sequential_mtp: bool) -> (u32, bool) {
+    let extra_reserve = if has_sequential_mtp { MOE_CACHE_MTP_EXTRA_RESERVE_MIB } else { 0 };
+    plan_auto_moe_cache_with_mtp_reserve(free_vram_mib, extra_reserve)
+}
+
+fn plan_auto_moe_cache_with_mtp_reserve(free_vram_mib: u64, mtp_extra_reserve_mib: u64) -> (u32, bool) {
     let base_reserve = compute_auto_moe_cache_reserve_mib(free_vram_mib);
-    if has_sequential_mtp {
-        let with_mtp_reserve = base_reserve.saturating_add(MOE_CACHE_MTP_EXTRA_RESERVE_MIB);
+    if mtp_extra_reserve_mib > 0 {
+        let with_mtp_reserve = base_reserve.saturating_add(mtp_extra_reserve_mib);
         if free_vram_mib >= with_mtp_reserve.saturating_add(MOE_CACHE_MIN_WITH_MTP_MIB) {
             return (compute_auto_moe_cache_mib(free_vram_mib, with_mtp_reserve), true);
         }
@@ -536,7 +544,7 @@ fn plan_auto_moe_cache_and_mtp(free_vram_mib: u64, has_sequential_mtp: bool) -> 
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-fn size_auto_moe_cache_after_load(model_path: &str) {
+fn size_auto_moe_cache_after_load(model_path: &str, has_builtin_mtp: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if !AUTO_MOE_CACHE_FIT_ACTIVE.load(Relaxed) {
         return;
@@ -547,16 +555,24 @@ fn size_auto_moe_cache_after_load(model_path: &str) {
         .map(|d| d.memory_free as u64)
         .sum();
     let free_vram_mib = free_vram_bytes / (1024 * 1024);
-    // Only sequential MTP drafters (`prefer_gpu_drafters = false`) are eligible under `-cmoe`;
-    // parallel block drafters (DFlash/DFlash2) thrash host-offloaded MoE experts and stay off.
-    let has_sequential_mtp = crate::inference::speculative_companion_path(model_path, false).is_some();
-    let (cache_mib, allow_mtp) = plan_auto_moe_cache_and_mtp(free_vram_mib, has_sequential_mtp);
+    // Only sequential MTP drafters (`prefer_gpu_drafters = false`) or built-in NextN
+    // MTP layers are eligible under `-cmoe`; parallel block drafters (DFlash/DFlash2)
+    // thrash host-offloaded MoE experts and burn ~1.8-4.2 GB extra VRAM.
+    let has_external_mtp = crate::inference::speculative_companion_path(model_path, false).is_some();
+    let mtp_extra_reserve = if has_external_mtp {
+        MOE_CACHE_MTP_EXTRA_RESERVE_MIB
+    } else if has_builtin_mtp && crate::inference::mtp_enabled() {
+        MOE_CACHE_BUILTIN_MTP_RESERVE_MIB
+    } else {
+        0
+    };
+    let (cache_mib, allow_mtp) = plan_auto_moe_cache_with_mtp_reserve(free_vram_mib, mtp_extra_reserve);
     GPU_MTP_ALLOWED.store(allow_mtp, Relaxed);
     AUTO_MOE_CACHE_MIB.store(cache_mib, Relaxed);
     let reserve_mib = compute_auto_moe_cache_reserve_mib(free_vram_mib)
-        + if allow_mtp { MOE_CACHE_MTP_EXTRA_RESERVE_MIB } else { 0 };
+        + if allow_mtp { mtp_extra_reserve } else { 0 };
     log::info!(
-        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {reserve_mib} MiB, sequential_mtp={allow_mtp})"
+        "Auto MoE expert cache: {cache_mib} MiB (free VRAM after load: {free_vram_mib} MiB, reserved: {reserve_mib} MiB, sequential_mtp={allow_mtp}, builtin_mtp={has_builtin_mtp})"
     );
 }
 
@@ -1824,10 +1840,11 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
     let winner = run_fit_ladder_with_hint(policy, cached_hint, |spec| {
         // Asked for every layer up front, the fitter only answers yes (it fits,
         // perhaps with a shorter window) or no, and skips counting layers.
+        let load_mtp = crate::inference::mtp_enabled();
         let mut params = Box::pin(if spec.yes_or_no {
-            LlamaModelParams::default().with_n_gpu_layers(999)
+            LlamaModelParams::default().with_n_gpu_layers(999).with_load_mtp(load_mtp)
         } else {
-            LlamaModelParams::default()
+            LlamaModelParams::default().with_load_mtp(load_mtp)
         });
         let mut cparams = build_cparams(spec.kv);
         let min_context = match spec.window {
@@ -2193,7 +2210,7 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     }
                     // Size the LRFU MoE expert cache AFTER the 1k fit probe so the
                     // throwaway probe never pays an extra multi-GB warmup pass.
-                    size_auto_moe_cache_after_load(path);
+                    size_auto_moe_cache_after_load(path, model.n_layer_nextn() > 0);
                     // Built-in graphics keep the conversation in the PC's own memory, so its
                     // cost is measured as on the processor, within what the chip's share allows.
                     // The table of memory bands gave Cube 4B 4,096 tokens on a 16 GB laptop's Intel
@@ -2570,7 +2587,8 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
     let cpu_params = LlamaModelParams::default()
         .with_n_gpu_layers(0)
         .with_no_host(plain_memory)
-        .with_use_mmap(true);
+        .with_use_mmap(true)
+        .with_load_mtp(resident && crate::inference::mtp_enabled());
     match LlamaModel::load_from_file(&backend, path, &cpu_params) {
         Ok(model) => {
             log::info!("Loaded model on CPU (no_host={plain_memory})");
@@ -2600,7 +2618,8 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
                 &LlamaModelParams::default()
                     .with_n_gpu_layers(0)
                     .with_no_host(plain_memory)
-                    .with_use_mmap(false),
+                    .with_use_mmap(false)
+                    .with_load_mtp(resident && crate::inference::mtp_enabled()),
             ) {
                 Ok(m) => m,
                 Err(no_mmap_error) => {
@@ -3852,5 +3871,17 @@ mod launch_memory_tests {
         assert_eq!(compute_auto_moe_cache_reserve_mib(10_000), 1_792);
         assert_eq!(plan_auto_moe_cache_and_mtp(10_000, false), (8_208, false));
         assert_eq!(plan_auto_moe_cache_and_mtp(10_000, true), (6_928, true));
+
+        // Built-in NextN MTP (already loaded inside the target GGUF, e.g. Qwen4-35B-A3B):
+        // only needs 384 MiB draft scratch, unlocking MTP even on tight 8 GB cards (4,500 MiB free)
+        // while leaving +896 MiB more LRFU expert cache than an external 1,280 MiB companion.
+        assert_eq!(
+            super::plan_auto_moe_cache_with_mtp_reserve(4_500, super::MOE_CACHE_BUILTIN_MTP_RESERVE_MIB),
+            (2_580, true)
+        );
+        assert_eq!(
+            super::plan_auto_moe_cache_with_mtp_reserve(5_700, super::MOE_CACHE_BUILTIN_MTP_RESERVE_MIB),
+            (3_780, true)
+        );
     }
 }

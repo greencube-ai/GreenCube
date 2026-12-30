@@ -1963,12 +1963,13 @@ pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel, 
         && speculative_companion_path(model_path, true).is_some_and(|p| {
             llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&p).is_block_drafter()
         });
+    let has_builtin_mtp = mtp_enabled() && model.n_layer_nextn() > 0;
     let auto_pays = copying_pays_with_running_state(
         crate::runtime::gpu_layers_in_use(),
         crate::runtime::experts_run_from_memory(),
     );
     let copies = crate::engine_tuning::copying().unwrap_or(auto_pays);
-    let needs_room = (copies || (has_block_drafter && auto_pays)) && !can_rewind(model);
+    let needs_room = (copies || has_builtin_mtp || (has_block_drafter && auto_pays)) && !can_rewind(model);
     let room = if !needs_room {
         0
     } else if let Some(without) = bytes(0) {
@@ -1987,7 +1988,7 @@ pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel, 
                 }
             }
         }
-        if chosen == 0 && copies {
+        if chosen == 0 && (copies || has_builtin_mtp) {
             let wanted = PROMPT_LOOKUP_DRAFT as u32;
             if let Some(with) = bytes(wanted) {
                 let extra = with.saturating_sub(without);
@@ -4906,12 +4907,18 @@ where
     // must use a small temporary context without evicting the live chat KV cache!
     let mut use_resident = resident_context_enabled() && want_window >= 4096;
     let model_sig = (model.size(), model.n_vocab());
-    let has_matching_mtp = use_resident
+    let has_external_mtp = use_resident
         && mtp_enabled()
         && mtp_draft_slot()
             .lock()
             .ok()
             .is_some_and(|s| s.as_ref().is_some_and(|d| d.target_model_sig == model_sig));
+    let has_builtin_mtp = use_resident
+        && !has_external_mtp
+        && mtp_enabled()
+        && model.n_layer_nextn() > 0
+        && (want_cpu || crate::runtime::gpu_mtp_allowed());
+    let has_matching_mtp = has_external_mtp || has_builtin_mtp;
 
     // When a coding agent or chat already has a long warmed ResidentContext and
     // fires a short unrelated background call (e.g. title or summary generation)
@@ -5016,6 +5023,13 @@ where
                             s.as_ref()
                                 .filter(|d| d.target_model_sig == model_sig)
                                 .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
+                        })
+                        .or_else(|| {
+                            has_builtin_mtp.then_some((
+                                static_model as *const LlamaModel,
+                                !want_cpu,
+                                llama_cpp_2::speculative::SpeculativeKind::Mtp,
+                            ))
                         });
                     if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
                         let static_draft: &'static LlamaModel = unsafe { &*ptr };

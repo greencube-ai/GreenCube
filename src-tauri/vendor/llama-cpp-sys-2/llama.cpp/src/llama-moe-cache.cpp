@@ -961,8 +961,9 @@ struct moe_cache_pins {
         size_t ram_total;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
         const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
 #ifdef _WIN32
+        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
+        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
         size_t n_dev = 0;
         for (const auto & d : model.devices) {
             if (ggml_backend_dev_backend_reg(d.dev) == reg) {
@@ -972,6 +973,9 @@ struct moe_cache_pins {
         if (n_dev > 1) {
             budget /= n_dev;
         }
+#else
+        // Linux has no WDDM 50% shared-memory cap; rem_free still keeps 4 GiB free for the OS
+        size_t budget       = ram_total > margin ? ram_total - margin : 0;
 #endif
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
