@@ -49,6 +49,166 @@ fn to_the_cent(figure: &str) -> bool {
     })
 }
 
+/// Parse one numeric price token ("64", "7.80", "7,80", "€15", "$12.50") -> (value, has_decimals).
+fn parse_price_token(token: &str) -> Option<(f64, bool)> {
+    let trimmed = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+        return None;
+    }
+    let has_dot = trimmed.contains('.');
+    let has_comma = trimmed.contains(',');
+    let (normalized, has_dec) = match (has_dot, has_comma) {
+        (false, false) => (trimmed.to_string(), false),
+        (true, false) | (false, true) => {
+            let mark = if has_comma { ',' } else { '.' };
+            let parts: Vec<&str> = trimmed.split(mark).collect();
+            if parts.len() == 2 && !parts[0].is_empty() && (parts[1].len() == 1 || parts[1].len() == 2) {
+                (format!("{}.{}", parts[0], parts[1]), true)
+            } else {
+                // Thousands separator like 1,000 or invalid multiple marks
+                return None;
+            }
+        }
+        (true, true) => return None,
+    };
+    let val: f64 = normalized.parse().ok()?;
+    (val.is_finite() && val >= 0.0).then_some((val, has_dec))
+}
+
+/// Parse a plain item-price list ("oak planks 64, brass hinges 7.80, varnish 18.40") into `(label, amount)` pairs.
+/// Returns empty if multiplication/rate phrasing is present or if any item carries multiple numbers (e.g. "2 planks 32").
+fn parse_plain_price_list(message: &str) -> (Vec<(String, f64)>, bool) {
+    let padded = format!(" {} ", crate::routing::normalize(message));
+    const RATE_OR_MUL: &[&str] = &[
+        " x ", " each ", " per ", " cada ", " por ", " times ", " veces ", " monthly ", " al mes ", " a month ",
+    ];
+    if message.contains('*') || RATE_OR_MUL.iter().any(|w| padded.contains(w)) {
+        return (Vec::new(), false);
+    }
+    let mut items = Vec::new();
+    let mut any_dec = false;
+    for raw_line in message.split(['\n', ';']) {
+        let mut line = raw_line.trim();
+        if let Some((_, after)) = line.split_once(':') {
+            if !after.trim().is_empty() && after.chars().any(|c| c.is_ascii_digit()) {
+                line = after.trim();
+            }
+        }
+        for chunk in line.split(", ") {
+            // Split final conjunction ("paint 12 and brushes 5" / "pintura 12 y brochas 5")
+            let sub_parts: Vec<&str> = chunk
+                .split(" and ")
+                .flat_map(|s| s.split(" y "))
+                .flat_map(|s| s.split(" i "))
+                .collect();
+            for part in sub_parts {
+                let tokens: Vec<&str> = part.split_whitespace().collect();
+                let mut nums = Vec::new();
+                let mut label_words = Vec::new();
+                for tok in tokens {
+                    if tok.chars().any(|c| c.is_ascii_digit()) {
+                        if let Some((v, dec)) = parse_price_token(tok) {
+                            nums.push((v, dec));
+                        } else {
+                            // Unparseable numeric token (e.g. "2x", "100ml") -> skip this chunk cleanly
+                            nums.clear();
+                            label_words.clear();
+                            break;
+                        }
+                    } else {
+                        let clean = tok.trim_matches(|c: char| !c.is_alphabetic());
+                        if clean.chars().count() >= 2 && !crate::currency::names_money(clean) {
+                            label_words.push(clean);
+                        }
+                    }
+                }
+                if nums.len() == 1 && !label_words.is_empty() {
+                    let (v, dec) = nums[0];
+                    any_dec |= dec;
+                    items.push((label_words.join(" "), v));
+                }
+            }
+        }
+    }
+    (items, any_dec)
+}
+
+fn fmt_amount(val: f64, decimals: bool) -> String {
+    if decimals || (val - val.round()).abs() > 0.005 {
+        format!("{val:.2}")
+    } else {
+        format!("{:.0}", val.round())
+    }
+}
+
+/// Exact arithmetic hint for a plain typed item-price list (or a short "without X?" follow-up),
+/// so small local models add items up instead of multiplying or mis-subtracting.
+pub fn price_list_math_note(prompt: &str, prior_user_newest_first: &[&str]) -> Option<String> {
+    let plain = format!(" {} ", crate::routing::normalize(prompt));
+    let (items, any_dec) = parse_plain_price_list(prompt);
+    let asks_sum = gives_prices(prompt)
+        || [
+            " sum ", " add ", " total ", " cost ", " costs ", " suma ", " cuanto ", " quant ",
+            " how much ", " spend ", " gasto ", " budget ", " presupuesto ", " pressupost ",
+            " table ", " tabla ", " taula ",
+        ]
+        .iter()
+        .any(|cue| plain.contains(cue));
+    if items.len() >= 2 && asks_sum {
+        let total: f64 = items.iter().map(|(_, v)| *v).sum();
+        let terms: Vec<String> = items.iter().map(|(_, v)| fmt_amount(*v, any_dec && (v - v.round()).abs() > 0.005)).collect();
+        return Some(format!(
+            "\n- Exact arithmetic for the user's list (use this exact total, add all items, do not multiply): {} = {}.",
+            terms.join(" + "),
+            fmt_amount(total, any_dec)
+        ));
+    }
+
+    // Short exclusion follow-up ("and without the hinges?", "y sin la pintura?") after a recent price list.
+    const EXCLUDE: &[&str] = &[
+        " without ", " sin ", " sense ", " minus ", " menos ", " menys ",
+        " drop ", " remove ", " quita ", " quitando ", " treu ", " except ", " excepto ", " llevat ",
+    ];
+    if prompt.split_whitespace().count() <= 16 && EXCLUDE.iter().any(|cue| plain.contains(cue)) {
+        let prompt_words: Vec<String> = plain
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 3)
+            .map(|w| w.strip_suffix("es").or_else(|| w.strip_suffix('s')).unwrap_or(w).to_string())
+            .collect();
+        for prev in prior_user_newest_first {
+            let (prev_items, prev_dec) = parse_plain_price_list(prev);
+            if prev_items.len() < 2 {
+                continue;
+            }
+            let excluded: Vec<&(String, f64)> = prev_items
+                .iter()
+                .filter(|(label, _)| {
+                    crate::routing::normalize(label)
+                        .split_whitespace()
+                        .filter(|w| w.chars().count() >= 3)
+                        .map(|w| w.strip_suffix("es").or_else(|| w.strip_suffix('s')).unwrap_or(w).to_string())
+                        .any(|stem| prompt_words.contains(&stem))
+                })
+                .collect();
+            if !excluded.is_empty() && excluded.len() < prev_items.len() {
+                let total: f64 = prev_items.iter().map(|(_, v)| *v).sum();
+                let excl_sum: f64 = excluded.iter().map(|(_, v)| *v).sum();
+                let remaining = total - excl_sum;
+                let names: Vec<&str> = excluded.iter().map(|(n, _)| n.as_str()).collect();
+                return Some(format!(
+                    "\n- Exact arithmetic for the user's list without {} ({}): {} - {} = {}. Use this exact figure.",
+                    names.join(", "),
+                    fmt_amount(excl_sum, prev_dec),
+                    fmt_amount(total, prev_dec),
+                    fmt_amount(excl_sum, prev_dec),
+                    fmt_amount(remaining, prev_dec),
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn text(cell: &Value) -> String {
     cell.as_str().map_or_else(|| cell.to_string(), str::to_string)
 }
@@ -152,5 +312,17 @@ mod tests {
         let long = "Oslo 1 2 3 4 5 6 7 8 9, Turin 10 11 12";
         assert_eq!(lost(long, json!(["City", "Why"]), json!([["Oslo", "sea"], ["Turin", "food"]])), None);
         assert_eq!(lost("", json!(["A"]), json!([])), None);
+    }
+
+    #[test]
+    fn plain_price_lists_and_without_followups_are_computed_exactly() {
+        let list = "total cost: boards 64, latches 7.80, varnish 18.40, rollers 8";
+        let note = price_list_math_note(list, &[]).expect("plain list should produce exact sum");
+        assert!(note.contains("= 98.20"), "{note}");
+        let followup = price_list_math_note("and without the latches?", &[list]).expect("exclusion follow-up should subtract");
+        assert!(followup.contains("98.20 - 7.80 = 90.40"), "{followup}");
+        // Multiplication / unit-rate lists must not be wrongly summed.
+        assert!(price_list_math_note("total: 3 x 12 boards, 4 x 5 screws", &[]).is_none());
+        assert!(price_list_math_note("4 packs at 5 each, 2 rolls at 8 each", &[]).is_none());
     }
 }
