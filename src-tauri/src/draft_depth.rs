@@ -250,26 +250,30 @@ impl DraftDepth {
     }
 }
 
-/// Two-state adaptive controller (`OFF` vs `FULL_BLOCK`) for parallel block-diffusion
+/// Adaptive controller (`OFF` vs `HALF_BLOCK` vs `FULL_BLOCK`) for parallel block-diffusion
 /// drafters (`DFlash`, `DFlash2`, `DSpark`, `LiliCorr`).
 ///
 /// Unlike sequential MTP heads, block-diffusion drafters generate their entire block
-/// in one parallel pass, so shallow depths (1 or 2) cost full-block latency without
-/// full-block reward. At the same time, always-on full-block drafting can slow plain
-/// prose on MoE or tiny models by 8% to 21% when average acceptance is ~2.1 tokens.
-/// `BlockDraftGate` measures real net tokens/sec for `OFF` vs `FULL_BLOCK`, rests on
-/// low-acceptance prose, and probes every 24 resting tokens so a mid-answer shift into
-/// code, JSON, or tables snaps back to full-block speed immediately. Where a full block
-/// costs over five plain steps, each probe that does not pay doubles the wait for the next.
+/// in one parallel pass. On dense models verifying 15 draft tokens costs nearly the
+/// same as 7, so `OFF` vs `FULL_BLOCK` is optimal. On wide Mixture-of-Experts models
+/// (e.g. 128–256 experts, top-8 active), verifying 15 draft tokens touches ~2x as many
+/// unique experts as verifying 7 — so `for_moe(deepest)` adds a half-block step-down
+/// (`15 -> 7 -> 0`) before resting, and promotes `7 -> 15` automatically whenever a
+/// code/JSON burst saturates the half-block.
 #[derive(Debug, Clone)]
 pub struct BlockDraftGate {
     deepest: usize,
+    half_depth: usize,
+    using_half: bool,
     off_step_s: f32,
     off_samples: u32,
     on_step_s: f32,
     on_samples: u32,
+    half_step_s: f32,
+    half_samples: u32,
     mean_tokens: f32,
     on_steps_in_answer: u32,
+    half_saturated: u32,
     resting_steps: u32,
     failed_probes: u32,
     resting: bool,
@@ -290,24 +294,39 @@ impl BlockDraftGate {
     /// oscillating on Qwen 3.5 4B chat where DFlash is ~0.98x-1.08x).
     const KEEP_ON_RATIO: f32 = 0.98;
     const INITIAL_MEAN_TOKENS: f32 = 4.0;
+    /// Consecutive saturated half-block steps (`right >= half_depth`) before promoting back to full.
+    const PROMOTE_SATURATED_STEPS: u32 = 2;
+
+    fn probe_step_s(&self) -> (f32, u32) {
+        if self.half_depth > 0 && self.half_samples >= 2 {
+            (self.half_step_s, self.half_samples)
+        } else {
+            (self.on_step_s, self.on_samples)
+        }
+    }
 
     fn is_high_cost_ratio(&self) -> bool {
+        let (step_s, samples) = self.probe_step_s();
         self.off_samples >= Self::BASELINE_SAMPLES
-            && self.on_samples >= 2
-            && self.on_step_s > Self::HIGH_COST_RATIO * self.off_step_s
+            && samples >= 2
+            && step_s > Self::HIGH_COST_RATIO * self.off_step_s
     }
 
     fn probe_interval(&self) -> u32 {
         if self.is_high_cost_ratio() {
-            let very_high = self.on_step_s > Self::VERY_HIGH_COST_RATIO * self.off_step_s;
+            let (step_s, _) = self.probe_step_s();
+            let very_high = step_s > Self::VERY_HIGH_COST_RATIO * self.off_step_s;
             Self::HIGH_RATIO_PROBE_EVERY << if very_high { self.failed_probes.min(Self::MOST_DOUBLINGS) } else { 0 }
         } else {
             Self::PROBE_EVERY
         }
     }
 
-    fn warmup_on_steps(&self) -> u32 {
-        if self.is_high_cost_ratio() {
+    fn warmup_on_steps(&self, step_s: f32, samples: u32) -> u32 {
+        if self.off_samples >= Self::BASELINE_SAMPLES
+            && samples >= 2
+            && step_s > Self::HIGH_COST_RATIO * self.off_step_s
+        {
             Self::HIGH_RATIO_WARMUP_ON_STEPS
         } else {
             Self::WARMUP_ON_STEPS
@@ -315,14 +334,26 @@ impl BlockDraftGate {
     }
 
     pub fn new(deepest: usize) -> Self {
+        Self::with_half_slice(deepest, false)
+    }
+
+    /// Enable the MoE half-block step-down (`deepest / 2`, e.g. `15 -> 7 -> 0`) when
+    /// `enable_half` is true and `deepest >= 8`.
+    pub fn with_half_slice(deepest: usize, enable_half: bool) -> Self {
+        let half_depth = if enable_half && deepest >= 8 { deepest / 2 } else { 0 };
         Self {
             deepest,
+            half_depth,
+            using_half: false,
             off_step_s: 0.0,
             off_samples: 0,
             on_step_s: 0.0,
             on_samples: 0,
+            half_step_s: 0.0,
+            half_samples: 0,
             mean_tokens: Self::INITIAL_MEAN_TOKENS,
             on_steps_in_answer: 0,
+            half_saturated: 0,
             resting_steps: 0,
             failed_probes: 0,
             resting: false,
@@ -337,16 +368,40 @@ impl BlockDraftGate {
         self.resting
     }
 
+    pub const fn active_depth(&self) -> usize {
+        if self.resting {
+            0
+        } else if self.using_half && self.half_depth > 0 {
+            self.half_depth
+        } else {
+            self.deepest
+        }
+    }
+
     /// Reset text-specific acceptance for a new answer while keeping learned PC step timings.
     pub fn begin_answer(&mut self) {
-        self.mean_tokens = Self::INITIAL_MEAN_TOKENS;
         self.on_steps_in_answer = 0;
+        self.half_saturated = 0;
         self.resting_steps = 0;
         self.failed_probes = 0;
         self.resting = false;
+        // On high-cost MoEs where we already timed half-block as meaningfully cheaper than
+        // full-block, start new answers at half-block (and promote to full in 2 steps if code).
+        let start_half = self.half_depth > 0
+            && self.off_samples >= Self::BASELINE_SAMPLES
+            && self.on_samples >= 2
+            && self.half_samples >= 2
+            && self.on_step_s > Self::HIGH_COST_RATIO * self.off_step_s
+            && self.half_step_s < 0.75 * self.on_step_s;
+        self.using_half = start_half;
+        self.mean_tokens = if start_half {
+            Self::INITIAL_MEAN_TOKENS.min((1 + self.half_depth) as f32)
+        } else {
+            Self::INITIAL_MEAN_TOKENS
+        };
     }
 
-    /// Returns `0` (rest / baseline) or `self.deepest` (full parallel block).
+    /// Returns `0` (rest / baseline), `self.half_depth` (MoE half-block), or `self.deepest` (full block).
     pub fn next(&mut self) -> usize {
         if self.deepest == 0 {
             return 0;
@@ -356,17 +411,25 @@ impl BlockDraftGate {
             return 0;
         }
         if !self.resting {
-            return self.deepest;
+            return if self.using_half && self.half_depth > 0 {
+                self.half_depth
+            } else {
+                self.deepest
+            };
         }
         self.resting_steps += 1;
         if self.resting_steps >= self.probe_interval() {
             self.resting_steps = 0;
-            return self.deepest;
+            return if self.half_depth > 0 {
+                self.half_depth
+            } else {
+                self.deepest
+            };
         }
         0
     }
 
-    /// Record a finished step (`guessed == 0` for baseline, `guessed > 0` for full block).
+    /// Record a finished step (`guessed == 0` for baseline, `guessed > 0` for half/full block).
     pub fn learn(&mut self, guessed: usize, right: usize, seconds: Option<f32>) {
         if guessed == 0 {
             if let Some(took) = seconds {
@@ -381,26 +444,44 @@ impl BlockDraftGate {
             return;
         }
 
+        let is_half = self.half_depth > 0 && guessed == self.half_depth;
         let produced = (1 + right) as f32;
         if let Some(took) = seconds {
             let took = took.max(1e-6);
-            self.on_step_s = match self.on_samples {
-                0 => took,
-                1 => self.on_step_s.min(took),
-                _ => self.on_step_s + 0.2 * (took.min(2.0 * self.on_step_s) - self.on_step_s),
-            };
-            self.on_samples = self.on_samples.saturating_add(1);
+            if is_half {
+                self.half_step_s = match self.half_samples {
+                    0 => took,
+                    1 => self.half_step_s.min(took),
+                    _ => self.half_step_s + 0.2 * (took.min(2.0 * self.half_step_s) - self.half_step_s),
+                };
+                self.half_samples = self.half_samples.saturating_add(1);
+            } else {
+                self.on_step_s = match self.on_samples {
+                    0 => took,
+                    1 => self.on_step_s.min(took),
+                    _ => self.on_step_s + 0.2 * (took.min(2.0 * self.on_step_s) - self.on_step_s),
+                };
+                self.on_samples = self.on_samples.saturating_add(1);
+            }
         }
+
+        let (active_step_s, active_samples) = if is_half {
+            (self.half_step_s, self.half_samples)
+        } else {
+            (self.on_step_s, self.on_samples)
+        };
 
         if self.resting {
             // A probe step landed while resting: if net speed beats baseline, snap right back ON.
-            if self.on_samples > 0
+            if active_samples > 0
                 && self.off_samples >= Self::BASELINE_SAMPLES
-                && (produced / self.on_step_s) >= Self::KEEP_ON_RATIO * (1.0 / self.off_step_s)
+                && (produced / active_step_s) >= Self::KEEP_ON_RATIO * (1.0 / self.off_step_s)
             {
                 self.resting = false;
-                self.mean_tokens = produced.max(Self::INITIAL_MEAN_TOKENS);
+                self.using_half = is_half && right < self.half_depth;
+                self.mean_tokens = produced.max(if self.using_half { 3.0 } else { Self::INITIAL_MEAN_TOKENS });
                 self.on_steps_in_answer = 1;
+                self.half_saturated = 0;
                 self.resting_steps = 0;
                 self.failed_probes = 0;
             } else {
@@ -413,23 +494,51 @@ impl BlockDraftGate {
         let alpha = (1.0 / (self.on_steps_in_answer as f32 + 2.0)).max(0.2);
         self.mean_tokens += alpha * (produced - self.mean_tokens);
 
-        if self.on_steps_in_answer >= self.warmup_on_steps()
-            && self.on_samples >= 2
+        if is_half {
+            if right >= self.half_depth {
+                self.half_saturated = self.half_saturated.saturating_add(1);
+                if self.half_saturated >= Self::PROMOTE_SATURATED_STEPS {
+                    self.using_half = false;
+                    self.on_steps_in_answer = 0;
+                    self.half_saturated = 0;
+                    self.mean_tokens = produced.max(Self::INITIAL_MEAN_TOKENS);
+                    return;
+                }
+            } else {
+                self.half_saturated = 0;
+            }
+        }
+
+        if self.on_steps_in_answer >= self.warmup_on_steps(active_step_s, active_samples)
+            && active_samples >= 2
             && self.off_samples >= Self::BASELINE_SAMPLES
         {
-            let speed_on = self.mean_tokens / self.on_step_s;
+            let speed_on = self.mean_tokens / active_step_s;
             let speed_off = 1.0 / self.off_step_s;
             if speed_on < Self::KEEP_ON_RATIO * speed_off {
-                self.resting = true;
-                self.resting_steps = 0;
+                if !is_half && self.half_depth > 0 {
+                    // On MoE models, step down to half-block before giving up completely.
+                    self.using_half = true;
+                    self.on_steps_in_answer = 0;
+                    self.half_saturated = 0;
+                    self.mean_tokens = self.mean_tokens.min((1 + self.half_depth) as f32).max(2.5);
+                } else {
+                    self.resting = true;
+                    self.resting_steps = 0;
+                }
             }
         }
     }
 
     pub fn summary(&self) -> (u32, u32, f32, bool) {
+        let on_ms = if self.using_half && self.half_samples > 0 {
+            self.half_step_s
+        } else {
+            self.on_step_s
+        };
         (
             (self.off_step_s * 1000.0).round() as u32,
-            (self.on_step_s * 1000.0).round() as u32,
+            (on_ms * 1000.0).round() as u32,
             self.mean_tokens,
             self.resting,
         )
@@ -722,5 +831,83 @@ mod tests {
             gate.learn(15, 0, Some(0.115));
         }
         assert_eq!((1..).find(|_| gate.next() > 0), Some(48));
+    }
+
+    #[test]
+    fn block_gate_moe_steps_down_to_half_block_and_wins_chat() {
+        // Measured Qwen 4 35B MoE physics: off=26ms, full(15)=103ms (4x, touches ~70 experts),
+        // half(7)=50ms (1.9x, touches ~35 experts). Chat gives 3.0 tokens/step:
+        // full -> 29.1 tok/s < 38.5 tok/s baseline, so gate steps down to 7 -> 60.0 tok/s > 38.5!
+        let mut gate = BlockDraftGate::with_half_slice(15, true);
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.026));
+        }
+        // Two full-block warmup steps learn that 15 loses on chat -> step down to 7 (not 0!).
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 15);
+            gate.learn(15, 2, Some(0.103));
+        }
+        assert!(!gate.is_resting(), "MoE should step down to half-block instead of resting");
+        assert_eq!(gate.active_depth(), 7);
+        for _ in 0..20 {
+            assert_eq!(gate.next(), 7);
+            gate.learn(7, 2, Some(0.050)); // 3 tokens / 50ms = 60 tok/s >> 38.5 baseline
+        }
+        assert!(!gate.is_resting());
+        assert_eq!(gate.active_depth(), 7);
+
+        // Next answer remembers half-block is much cheaper on this MoE and starts at 7.
+        gate.begin_answer();
+        assert_eq!(gate.next(), 7);
+    }
+
+    #[test]
+    fn block_gate_moe_promotes_half_to_full_on_code_burst() {
+        let mut gate = BlockDraftGate::with_half_slice(15, true);
+        for _ in 0..2 {
+            gate.learn(0, 0, Some(0.026));
+        }
+        for _ in 0..2 {
+            let g = gate.next();
+            gate.learn(g, 1, Some(0.103));
+        }
+        assert_eq!(gate.active_depth(), 7);
+        // Two consecutive saturated half-block steps (7/7 accepted) -> promote back to 15!
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 7);
+            gate.learn(7, 7, Some(0.050));
+        }
+        assert_eq!(gate.active_depth(), 15);
+        assert_eq!(gate.next(), 15);
+    }
+
+    #[test]
+    fn block_gate_moe_rests_when_even_half_block_loses_and_probes_half() {
+        let mut gate = BlockDraftGate::with_half_slice(15, true);
+        for _ in 0..2 {
+            gate.learn(0, 0, Some(0.026));
+        }
+        // Full block fails -> steps down to 7
+        for _ in 0..2 {
+            let g = gate.next();
+            gate.learn(g, 0, Some(0.110));
+        }
+        assert_eq!(gate.active_depth(), 7);
+        // Half block also fails -> rests at 0
+        for _ in 0..4 {
+            let g = gate.next();
+            if g == 0 {
+                break;
+            }
+            gate.learn(g, 0, Some(0.060));
+        }
+        assert!(gate.is_resting());
+        // While resting, probes use the cheaper half-block (7) instead of full (15).
+        let probe = (0..64).find_map(|_| {
+            let g = gate.next();
+            (g > 0).then_some(g)
+        });
+        assert_eq!(probe, Some(7));
     }
 }

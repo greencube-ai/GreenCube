@@ -255,9 +255,13 @@ pub enum FitKvMode {
     Auto = 0,
     /// F16 KV cache (preferred on discrete AMD Vulkan when VRAM fits).
     F16 = 1,
-    /// Quantized Q8_0 KV cache + Flash Attention ON (locked by Rung 2, Rung 3b,
+    /// Quantized Q8_0 KV cache + Flash Attention ON (locked by Rung 2, Rung 3,
     /// or Rung 4 when Q8_0 achieved the winning fit).
     Q8_0 = 2,
+    /// Asymmetric quantized KV cache (K = Q8_0, V = Q4_0) + Flash Attention ON:
+    /// cuts KV VRAM 25% below Q8_0 (62.5% below F16) to keep 100% of layers on
+    /// GPU before ever falling back to slow partial CPU offload.
+    Q8Q4 = 3,
 }
 
 impl FitKvMode {
@@ -265,6 +269,7 @@ impl FitKvMode {
         match v {
             1 => Self::F16,
             2 => Self::Q8_0,
+            3 => Self::Q8Q4,
             _ => Self::Auto,
         }
     }
@@ -274,6 +279,7 @@ impl FitKvMode {
             Self::Auto => "auto",
             Self::F16 => "F16",
             Self::Q8_0 => "Q8_0",
+            Self::Q8Q4 => "Q8_0/Q4_0",
         }
     }
 }
@@ -1055,6 +1061,9 @@ enum FitProbeKv {
     Preferred,
     /// Quantized Q8_0 KV cache (type_k = Q8_0, type_v = Q8_0, flash_attn = ENABLED).
     Q8_0,
+    /// Asymmetric quantized KV cache (type_k = Q8_0, type_v = Q4_0, flash_attn = ENABLED).
+    /// Probed only as a last-resort full-GPU rescue before Rung 4 partial CPU offload.
+    Q8Q4,
 }
 
 /// How long a conversation a single probe asks the card to hold.
@@ -1582,6 +1591,7 @@ where
         gpu_mtp_allowed: false,
         winning_spec: spec,
     };
+    let mut r3_fitted_nothing = false;
     for window in [FitWindow::JustEnough, FitWindow::LastResort] {
         let r3_spec = FitAttemptSpec {
             kv: r3_probe_kv,
@@ -1595,6 +1605,7 @@ where
                 let nothing_fits = outcome.raw_n_gpu_layers == 0;
                 consider_partial(outcome, r3_kv_mode, TIGHT_MARGIN_BYTES, r3_spec);
                 if nothing_fits {
+                    r3_fitted_nothing = true;
                     break;
                 }
             }
@@ -1602,10 +1613,41 @@ where
             // Counted, this means not one layer at this margin, and a shorter
             // window will not bring all of them. Asked quickly, only "not all".
             Err(FitProbeError::NoFit) => {
-                if !quick {
+                if !r3_spec.yes_or_no {
+                    r3_fitted_nothing = true;
                     break;
                 }
             }
+        }
+    }
+
+    // ── Rung 3c (asymmetric K=Q8_0, V=Q4_0 full-GPU rescue) ──
+    // Before ever spilling layers to CPU (5-10x slowdown), try cutting Value KV precision
+    // to Q4_0 while keeping Keys at Q8_0 (-25% KV VRAM vs Q8_0, -62.5% vs F16, near-lossless).
+    if policy.allow_q8_kv && !r3_fitted_nothing {
+        let r3_q8q4_spec = FitAttemptSpec {
+            kv: FitProbeKv::Q8Q4,
+            margin_bytes: TIGHT_MARGIN_BYTES,
+            window: FitWindow::LastResort,
+            yes_or_no: true,
+        };
+        match probe(r3_q8q4_spec) {
+            Ok(outcome) if outcome.every_layer_on_card => {
+                return Some(FitLadderResult {
+                    params: outcome.params,
+                    fitted_layers: fitted_layer_count(outcome.raw_n_gpu_layers),
+                    fit_window: normalize_fit_window(outcome.n_ctx),
+                    experts_in_memory: outcome.experts_in_memory,
+                    buft_override_count: outcome.buft_override_count,
+                    rung: FitRung::Rung3TightMargin,
+                    kv_mode: FitKvMode::Q8Q4,
+                    margin_bytes: TIGHT_MARGIN_BYTES,
+                    gpu_mtp_allowed: false,
+                    winning_spec: r3_q8q4_spec,
+                });
+            }
+            Ok(_) | Err(FitProbeError::NoFit) => {}
+            Err(FitProbeError::HardError) => return None,
         }
     }
 
@@ -1769,6 +1811,11 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                     .with_type_v(type_v)
                     .with_flash_attention_policy(1)
             }
+            FitProbeKv::Q8Q4 => {
+                base.with_type_k(KvCacheType::Q8_0)
+                    .with_type_v(KvCacheType::Q4_0)
+                    .with_flash_attention_policy(1)
+            }
         }
     };
 
@@ -1805,6 +1852,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
             FitProbeKv::Preferred if policy.prefer_f16_amd_vulkan => "F16 (FA off)",
             FitProbeKv::Preferred => "default",
             FitProbeKv::Q8_0 => "Q8_0 (FA on)",
+            FitProbeKv::Q8Q4 => "Q8_0/Q4_0 (FA on)",
         };
         let margin_mib = spec.margin_bytes / (1024 * 1024);
         let check = if spec.yes_or_no { "yes/no" } else { "count" };
@@ -3042,9 +3090,37 @@ mod tests {
                 FitAttemptSpec { kv: FitProbeKv::Preferred, margin_bytes: IDEAL_MARGIN_BYTES, window: FitWindow::Roomy, yes_or_no: false },
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: TIGHT_MARGIN_BYTES, window: FitWindow::JustEnough, yes_or_no: false },
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: TIGHT_MARGIN_BYTES, window: FitWindow::LastResort, yes_or_no: true },
+                FitAttemptSpec { kv: FitProbeKv::Q8Q4, margin_bytes: TIGHT_MARGIN_BYTES, window: FitWindow::LastResort, yes_or_no: true },
             ]
         );
         assert_eq!(win_nofit.fitted_layers, 24);
+
+        // Asymmetric K=Q8_0, V=Q4_0 rescues a tight card where Q8_0 barely spills a layer.
+        let win_q8q4 = run_fit_ladder(
+            FitLadderPolicy {
+                prefer_f16_amd_vulkan: false,
+                allow_q8_kv: true,
+                prefer_q8_kv: false,
+                mtp_companion_bytes: 0,
+                one_card: true,
+            },
+            |spec| match spec.kv {
+                FitProbeKv::Q8Q4 => Ok(FitAttemptOutcome {
+                    params: "q8q4",
+                    every_layer_on_card: true,
+                    raw_n_gpu_layers: 999,
+                    n_ctx: 8_192,
+                    experts_in_memory: false,
+                    buft_override_count: 0,
+                }),
+                _ => Err(FitProbeError::NoFit),
+            },
+        )
+        .expect("Q8_0/Q4_0 should rescue before partial CPU offload");
+        assert_eq!(win_q8q4.rung, FitRung::Rung3TightMargin);
+        assert_eq!(win_q8q4.kv_mode, FitKvMode::Q8Q4);
+        assert_eq!(win_q8q4.fit_window, 8_192);
+        assert!(!win_q8q4.gpu_mtp_allowed);
     }
 
     /// A short window is only worth it when it saves the last layer. Cube 12B
@@ -3127,6 +3203,7 @@ mod tests {
             ask(FitProbeKv::Q8_0, IDEAL_MARGIN_BYTES, FitWindow::Roomy, true),
             ask(FitProbeKv::Q8_0, TIGHT_MARGIN_BYTES, FitWindow::JustEnough, true),
             ask(FitProbeKv::Q8_0, TIGHT_MARGIN_BYTES, FitWindow::LastResort, true),
+            ask(FitProbeKv::Q8Q4, TIGHT_MARGIN_BYTES, FitWindow::LastResort, true),
         ];
         // A "yes" is every layer, with the window the fitter settled on.
         let yes = |n_ctx: u32| -> std::result::Result<FitAttemptOutcome<&'static str>, FitProbeError> {

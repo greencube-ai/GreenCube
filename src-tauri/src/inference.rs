@@ -481,14 +481,19 @@ pub(crate) fn clear_mtp_draft_model() {
     if let Ok(mut gate) = BLOCK_DRAFT_GATE.lock() {
         *gate = None;
     }
+    if let Ok(mut pld) = PURE_PLD_DEPTH.lock() {
+        *pld = None;
+    }
 }
 
 /// What the loaded engine and its helper have taught `DraftDepth` so far, kept
 /// from one answer to the next: for the helper's guesses, and for the words copied
 /// from the text so far.
 static DRAFT_DEPTH: Mutex<Option<(DraftDepth, DraftDepth)>> = Mutex::new(None);
-/// Learned `OFF` vs `FULL_BLOCK` timings for parallel block drafters (DFlash/DFlash2).
+/// Learned `OFF` vs `HALF_BLOCK` vs `FULL_BLOCK` timings for parallel block drafters.
 static BLOCK_DRAFT_GATE: Mutex<Option<BlockDraftGate>> = Mutex::new(None);
+/// Learned Prompt Lookup copy depth when no MTP/DFlash helper is loaded.
+static PURE_PLD_DEPTH: Mutex<Option<DraftDepth>> = Mutex::new(None);
 
 /// Where to place the companion MTP speculative drafter relative to the target model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1199,7 +1204,9 @@ fn kv_cache_mode_tag(quantized_kv: bool) -> &'static str {
     use crate::engine_tuning::Cache;
     match crate::engine_tuning::cache() {
         Some(shrunk @ (Cache::Q4 | Cache::Q8Q4)) => shrunk.name(),
-        _ => Cache::Q8.name(),
+        Some(_) => Cache::Q8.name(),
+        None if crate::runtime::fit_kv_mode() == crate::runtime::FitKvMode::Q8Q4 => Cache::Q8Q4.name(),
+        None => Cache::Q8.name(),
     }
 }
 
@@ -1605,8 +1612,31 @@ fn save_disk_chat(ctx: &LlamaContext, model: &LlamaModel, quantized_kv: bool, to
 
 // --- Zero-RAM Prompt Lookup Decoding (n-gram speculative drafting for ALL models) ---
 
-/// Most words Prompt Lookup guesses in one step.
+/// Most words Prompt Lookup guesses in one step on recurrent/hybrid models (`n_rs_seq` cap).
 const PROMPT_LOOKUP_DRAFT: usize = 6;
+/// Most words Prompt Lookup guesses in one step on pure-KV models (rewinding is free,
+/// so GPUs can verify up to 16 tokens in a single memory-bandwidth-bound forward pass
+/// while `DraftDepth::copied` automatically stops earlier on slower CPUs).
+const PROMPT_LOOKUP_DRAFT_KV: usize = 15;
+
+fn prompt_lookup_max_draft(can_rewind_kv: bool) -> usize {
+    if can_rewind_kv {
+        PROMPT_LOOKUP_DRAFT_KV
+    } else {
+        PROMPT_LOOKUP_DRAFT
+    }
+}
+
+fn model_is_moe(model: &LlamaModel) -> bool {
+    let Ok(arch) = model.meta_val_str("general.architecture") else {
+        return false;
+    };
+    model
+        .meta_val_str(&format!("{arch}.expert_count"))
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|n| n > 1)
+}
 /// Room for the helper model's guesses in one step, not a target: `DraftDepth` goes one
 /// deeper only while that is faster on this computer, so slow ones never get near it.
 const DEEPEST_DRAFT: i32 = 32;
@@ -2683,14 +2713,18 @@ fn effective_speculative_n_max(base_n_max: i32, moe_cache_mib: u32) -> i32 {
     }
 }
 
-/// The two types of a quantized cache: Q8_0 (about half of F16 per token) unless one was
-/// chosen by hand (`engine_tuning::Cache`).
+/// The two types of a quantized cache: explicit tuning (`engine_tuning::Cache`), or
+/// `Q8_0/Q4_0` when the Auto-Fit Ladder rescued a tight card with asymmetric KV, else `Q8_0`.
 pub(crate) fn quantized_cache_types() -> (KvCacheType, KvCacheType) {
     use crate::engine_tuning::Cache;
     match crate::engine_tuning::cache() {
         Some(Cache::Q4) => (KvCacheType::Q4_0, KvCacheType::Q4_0),
         Some(Cache::Q8Q4) => (KvCacheType::Q8_0, KvCacheType::Q4_0),
-        _ => (KvCacheType::Q8_0, KvCacheType::Q8_0),
+        Some(_) => (KvCacheType::Q8_0, KvCacheType::Q8_0),
+        None if crate::runtime::fit_kv_mode() == crate::runtime::FitKvMode::Q8Q4 => {
+            (KvCacheType::Q8_0, KvCacheType::Q4_0)
+        }
+        None => (KvCacheType::Q8_0, KvCacheType::Q8_0),
     }
 }
 
@@ -2893,7 +2927,7 @@ fn decide_quantized_kv(
     // inference never allocates a heavier F16 cache when the ladder fitted Q8_0
     // (or vice versa on AMD Vulkan).
     match fit_kv {
-        crate::runtime::FitKvMode::Q8_0 => return true,
+        crate::runtime::FitKvMode::Q8_0 | crate::runtime::FitKvMode::Q8Q4 => return true,
         crate::runtime::FitKvMode::F16 => return false,
         crate::runtime::FitKvMode::Auto => {}
     }
@@ -5314,21 +5348,23 @@ where
             mtp.target_context().n_rs_seq() as usize
         };
         let deepest = raw_deepest.min(step_back_cap);
-        let mut verify_batch = LlamaBatch::new(raw_deepest.max(PROMPT_LOOKUP_DRAFT) + 1, 1);
-        let mut accepted_batch = LlamaBatch::new(PROMPT_LOOKUP_DRAFT + 1, 1);
+        let pld_max = prompt_lookup_max_draft(can_rewind(model));
+        let mut verify_batch = LlamaBatch::new(raw_deepest.max(pld_max) + 1, 1);
+        let mut accepted_batch = LlamaBatch::new(pld_max + 1, 1);
         let mut drafted_total = 0usize;
         let mut accepted_total = 0usize;
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
         // Parallel block drafters (DFlash/DFlash2/DSpark/LiliCorr) use `BlockDraftGate`
-        // (OFF vs FULL_BLOCK) instead of DraftDepth's sequential 1->2->3 ladder, unless
-        // `GREENCUBE_MTP_N_MAX` forces a fixed depth.
+        // (OFF vs HALF_BLOCK on MoE vs FULL_BLOCK) instead of DraftDepth's sequential 1->2->3
+        // ladder, unless `GREENCUBE_MTP_N_MAX` forces a fixed depth.
         let is_block_drafter = mtp.kind().is_block_drafter();
+        let is_moe = model_is_moe(model);
         let fixed_depth = std::env::var_os("GREENCUBE_MTP_N_MAX").is_some();
         let learned = DRAFT_DEPTH.lock().ok().and_then(|mut learned| learned.take());
         let (mut depth, mut copied) = learned
-            .filter(|(depth, _)| depth.deepest() == deepest)
-            .unwrap_or_else(|| (DraftDepth::new(deepest), DraftDepth::copied(PROMPT_LOOKUP_DRAFT)));
+            .filter(|(depth, copied)| depth.deepest() == deepest && copied.deepest() == pld_max)
+            .unwrap_or_else(|| (DraftDepth::new(deepest), DraftDepth::copied(pld_max)));
         depth.begin_answer();
         copied.begin_answer();
         let mut block_gate = is_block_drafter.then(|| {
@@ -5337,7 +5373,7 @@ where
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .filter(|g| g.deepest() == deepest)
-                .unwrap_or_else(|| BlockDraftGate::new(deepest));
+                .unwrap_or_else(|| BlockDraftGate::with_half_slice(deepest, is_moe));
             g.begin_answer();
             g
         });
@@ -5378,7 +5414,7 @@ where
             // of the two for this text.
             let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
             let mut pld_draft = if pld_on && rem_after > 0 && !block_active {
-                prompt_lookup_draft(&read_tokens, next_token, 5, 6, rem_after.min(PROMPT_LOOKUP_DRAFT))
+                prompt_lookup_draft(&read_tokens, next_token, 5, 6, rem_after.min(pld_max))
             } else {
                 Vec::new()
             };
@@ -5389,6 +5425,7 @@ where
                 pld_draft.truncate(copied.next_copied());
             }
             let mut silent_guess = None;
+            let mut target_guesses = deepest;
             let raw_draft = if using_pld {
                 pld_draft
             } else if rem_after > 0 {
@@ -5399,6 +5436,7 @@ where
                 } else {
                     depth.next()
                 };
+                target_guesses = guesses;
                 if guesses == 0 && !is_block_drafter && depth.wants_silent_guess() {
                     let guess = mtp.draft(n_cur, next_token, &read_tokens, 1).unwrap_or_default();
                     silent_guess = guess.first().copied();
@@ -5425,7 +5463,7 @@ where
                 Vec::new()
             };
             let mtp_draft_pending = !using_pld && (!raw_draft.is_empty() || silent_guess.is_some());
-            let max_step_draft = if using_pld { PROMPT_LOOKUP_DRAFT } else { deepest };
+            let max_step_draft = if using_pld { pld_max } else { target_guesses.min(deepest) };
             let draft_len = raw_draft.len().min(rem_after).min(max_step_draft);
             let draft = &raw_draft[..draft_len];
             if using_pld {
@@ -5585,10 +5623,20 @@ where
         reason
     } else if pld_on {
         // Universal Zero-RAM Prompt Lookup Decoding for every non-MTP model that can take
-        // a wrong guess back (`can_undo_guesses`): 0 ms overhead on
-        // creative replies, 2x-3x faster on PDFs, rewrites, quotes, and code edits.
+        // a wrong guess back (`can_undo_guesses`): 0 ms overhead on creative replies,
+        // up to 16 tokens/pass on pure-KV GPU code edits, PDFs, rewrites, and quotes,
+        // with `DraftDepth::copied` automatically capping depth on slower CPUs.
         let mut next_token = sampler.pick_ith(handle.target_ctx(), -1);
-        let mut verify_batch = LlamaBatch::new(10, 1);
+        let pld_max = prompt_lookup_max_draft(can_rewind(model));
+        let mut verify_batch = LlamaBatch::new(pld_max + 1, 1);
+        let mut copied = PURE_PLD_DEPTH
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|c| c.deepest() == pld_max)
+            .unwrap_or_else(|| DraftDepth::copied(pld_max));
+        copied.begin_answer();
+        let mut first_step = true;
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
 
@@ -5617,10 +5665,12 @@ where
             let rem_after = (n_prompt + max_tokens as i32 - n_cur - 1)
                 .min(ctx_window as i32 - n_cur - 2)
                 .max(0) as usize;
-            let draft = if rem_after > 0 {
+            let step_started = std::time::Instant::now();
+            let draft_cap = rem_after.min(copied.next_copied().max(1).min(pld_max));
+            let draft = if rem_after > 0 && draft_cap > 0 {
                 // 4-gram minimum prevents wasted 3-gram guesses on ordinary prose while
                 // keeping ~80% draft acceptance on code editing & document rewrites.
-                prompt_lookup_draft(&read_tokens, next_token, 4, 6, rem_after.min(PROMPT_LOOKUP_DRAFT))
+                prompt_lookup_draft(&read_tokens, next_token, 4, 6, draft_cap)
             } else {
                 Vec::new()
             };
@@ -5694,11 +5744,18 @@ where
                 Some(tok) => tok,
                 None => sampler.pick_ith(handle.target_ctx(), draft.len() as i32),
             };
+            let seconds = (!first_step).then(|| step_started.elapsed().as_secs_f32());
+            copied.learn(draft.len(), n_accepted, seconds);
+            first_step = false;
         };
 
+        let copy_ms = copied.milliseconds();
+        if let Ok(mut slot) = PURE_PLD_DEPTH.lock() {
+            *slot = Some(copied);
+        }
         if pld_drafted_total > 0 {
             log::info!(
-                "Prompt Lookup stats: accepted {pld_accepted_total}/{pld_drafted_total} drafts ({:.0}%)",
+                "Prompt Lookup stats: accepted {pld_accepted_total}/{pld_drafted_total} drafts ({:.0}%), step ms by words {copy_ms:?}",
                 (pld_accepted_total as f64 / pld_drafted_total as f64) * 100.0
             );
         }
@@ -6590,6 +6647,9 @@ mod forced_artifact_grammar_tests {
         assert_eq!(prompt_lookup_draft(&history, LlamaToken(9), 3, 5, 4), toks(&[30, 31, 6, 7]));
         // No match at all returns empty.
         assert_eq!(prompt_lookup_draft(&history, LlamaToken(999), 3, 5, 4), Vec::<LlamaToken>::new());
+        // Pure-KV models rewind freely up to 15 copied tokens; recurrent models keep 6.
+        assert_eq!(super::prompt_lookup_max_draft(true), 15);
+        assert_eq!(super::prompt_lookup_max_draft(false), 6);
     }
 
     #[test]
