@@ -680,6 +680,45 @@ fn chat(host: &dyn ModelHost, format: Format, count_only: bool, body: &[u8], str
     }
 }
 
+/// Build a lightweight probe template payload containing only the static leading
+/// `system`/`developer` messages + `tools` followed by a sentinel user turn, so
+/// intersecting its rendered tokens with the real prompt gives the exact cross-session
+/// static prefix boundary with zero template-specific heuristics.
+fn build_agent_prefix_probe(for_template_map: &Map<String, Value>) -> Option<String> {
+    let messages = for_template_map.get("messages").and_then(Value::as_array)?;
+    let leading_sys_count = messages
+        .iter()
+        .take_while(|m| {
+            m.get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|r| matches!(r, "system" | "developer"))
+        })
+        .count();
+    if leading_sys_count >= messages.len() {
+        return None;
+    }
+    let has_tools = for_template_map
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    let sys_chars: usize = messages[..leading_sys_count]
+        .iter()
+        .map(|m| m.to_string().len())
+        .sum();
+    if !has_tools && sys_chars < 1024 {
+        return None;
+    }
+    let mut probe_messages: Vec<Value> = messages[..leading_sys_count].to_vec();
+    probe_messages.push(json!({ "role": "user", "content": "__GC_AGENT_PREFIX_SENTINEL__" }));
+    let mut probe = for_template_map.clone();
+    probe.insert("messages".to_string(), Value::Array(probe_messages));
+    Some(Value::Object(probe).to_string())
+}
+
+fn common_token_prefix_len<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
 /// One reply with the lent model.
 fn reply(
     served: &Served,
@@ -698,7 +737,8 @@ fn reply(
     if let Some(level) = thinking_level(request, &path, enable_thinking) {
         for_template_map.insert("reasoning_effort".to_string(), json!(level));
     }
-    let for_template = Value::Object(for_template_map).to_string();
+    let for_template = Value::Object(for_template_map.clone()).to_string();
+    let probe_template = (!count_only).then(|| build_agent_prefix_probe(&for_template_map)).flatten();
     let mut templates = TEMPLATES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if templates.as_ref().map_or(true, |(for_path, _)| *for_path != path) {
         *templates = None;
@@ -712,6 +752,12 @@ fn reply(
         Ok(pair) => pair,
         Err(error) => return send_error(stream, 400, &format!("This model's template could not take the request: {error}")),
     };
+    let probe_prompt = probe_template.and_then(|probe_json| {
+        OaiChat::new(read_templates, model, &probe_json)
+            .ok()
+            .and_then(|(_, raw)| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("prompt").and_then(Value::as_str).map(str::to_string))
+    });
     drop(templates);
     let rendered: Value = serde_json::from_str(&rendered).unwrap_or_default();
     let mut prompt = rendered.get("prompt").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -744,7 +790,8 @@ fn reply(
     let streaming = request.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let with_usage = request.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
     let model_name = request.get("model").and_then(Value::as_str).unwrap_or(MODEL_ID).to_string();
-    let prompt_tokens = model.str_to_token(&prompt, AddBos::Always).map(|tokens| tokens.len()).unwrap_or(0);
+    let prompt_token_vec = model.str_to_token(&prompt, AddBos::Always).ok();
+    let prompt_tokens = prompt_token_vec.as_ref().map_or(0, Vec::len);
     log::info!(
         "Model server: {} messages, {} tools, {prompt_tokens} prompt tokens, format {}",
         request["messages"].as_array().map_or(0, Vec::len),
@@ -754,6 +801,14 @@ fn reply(
 
     if count_only {
         return send_json(stream, 200, &json!({ "input_tokens": prompt_tokens }));
+    }
+    if let (Some(p_toks), Some(probe_str)) = (prompt_token_vec.as_deref(), probe_prompt.as_deref()) {
+        if let Ok(probe_toks) = model.str_to_token(probe_str, AddBos::Always) {
+            let shared = common_token_prefix_len(p_toks, &probe_toks);
+            if shared >= inference::MIN_AGENT_PREFIX_TOKENS && shared < p_toks.len() {
+                inference::remember_static_agent_prefix(&p_toks[..shared]);
+            }
+        }
     }
     let waiting = if streaming { None } else { stream.try_clone().ok() };
     let mut outgoing = Outgoing {
@@ -1072,5 +1127,33 @@ mod tests {
         assert!(!enable_thinking_for_request(&ok_exit, gemma), "exit code 0 is success, not recovery");
         assert!(enable_thinking_for_request(&fail_exit, gemma), "non-zero exit code triggers recovery");
         assert!(!enable_thinking_for_request(&explicit_template_off, gemma), "explicit enable_thinking:false is never overridden");
+    }
+
+    #[test]
+    fn agent_prefix_probe_triggers_for_tools_or_long_system_and_skips_short_chats() {
+        let mut short_chat = Map::new();
+        short_chat.insert("messages".to_string(), json!([
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Hi" }
+        ]));
+        assert!(build_agent_prefix_probe(&short_chat).is_none());
+
+        let mut with_tools = short_chat.clone();
+        with_tools.insert("tools".to_string(), json!([{ "type": "function", "function": { "name": "read" } }]));
+        let probe_json = build_agent_prefix_probe(&with_tools).expect("tools request should produce prefix probe");
+        let parsed: Value = serde_json::from_str(&probe_json).unwrap();
+        let msgs = parsed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["content"], "__GC_AGENT_PREFIX_SENTINEL__");
+
+        let mut long_sys = Map::new();
+        long_sys.insert("messages".to_string(), json!([
+            { "role": "system", "content": "A".repeat(1500) },
+            { "role": "user", "content": "Fix main.rs" },
+            { "role": "assistant", "content": "Done." }
+        ]));
+        assert!(build_agent_prefix_probe(&long_sys).is_some());
+        assert_eq!(common_token_prefix_len(&[1, 2, 3, 4], &[1, 2, 3, 9]), 3);
     }
 }
