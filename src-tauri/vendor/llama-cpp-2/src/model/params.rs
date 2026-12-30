@@ -781,6 +781,19 @@ impl LlamaModelParams {
         self.params.load_mtp
     }
 
+    /// Sets whether extra buffer types (such as CPU_REPACK online weight repacking) are enabled.
+    #[must_use]
+    pub fn with_use_extra_bufts(mut self, use_extra_bufts: bool) -> Self {
+        self.params.use_extra_bufts = use_extra_bufts;
+        self
+    }
+
+    /// Returns whether extra buffer types (weight repacking) are enabled.
+    #[must_use]
+    pub fn use_extra_bufts(&self) -> bool {
+        self.params.use_extra_bufts
+    }
+
     /// Sets a callback invoked during loading with progress in `0.0..=1.0`.
     /// Returning `false` aborts the load (it then fails with `NullResult`).
     #[must_use]

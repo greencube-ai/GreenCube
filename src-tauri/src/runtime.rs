@@ -2572,6 +2572,19 @@ fn cpu_plain_memory(op_offload_enabled: bool, fills_shared: bool) -> bool {
     fills_shared || !op_offload_enabled
 }
 
+/// Whether CPU online weight repacking (`CPU_REPACK` via `use_extra_bufts`) should
+/// stay enabled on a pure-CPU load. Repacking duplicates repackable `Q4_K`/`Q8_0`
+/// tensors out of `mmap` into private RAM — faster when RAM is roomy, but on tight
+/// RAM (`model_bytes * 2 > total_ram_bytes`, e.g. a 10 GB model on a 16 GB laptop)
+/// the extra private copy evicts other weights into the pagefile (`+6%` faster with
+/// repacking disabled on a 16 GB Core Ultra 5 laptop).
+fn should_repack_cpu_weights(model_bytes: u64, total_ram_bytes: u64) -> bool {
+    if model_bytes == 0 || total_ram_bytes == 0 {
+        return true;
+    }
+    model_bytes.saturating_mul(2) <= total_ram_bytes
+}
+
 /// Every layer on the processor, and say so out loud. `resident`: this is the
 /// engine that will answer, so the split is recorded; a measurement copy
 /// records nothing.
@@ -2581,6 +2594,10 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
     // with_no_host(true) skips Vulkan host buffers (CPU_REPACK stays active; historical
     // E4B 88 vs 17 tok/s shared-memory case only applied before op-offload turned off 10 Dec).
     let plain_memory = cpu_plain_memory(cpu_op_offload_enabled(), fills_shared);
+    let model_bytes = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let use_repack = should_repack_cpu_weights(model_bytes, sys.total_memory());
     // Map the file instead of copying it: beside a built-in graphics chip llama.cpp's automatic
     // choice is a full copy, for the chip's sake, even with every layer on the processor. The
     // tables that are not repacked (1.9 GB of Gemma E4B) then stay in memory for nothing.
@@ -2588,10 +2605,11 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
         .with_n_gpu_layers(0)
         .with_no_host(plain_memory)
         .with_use_mmap(true)
+        .with_use_extra_bufts(use_repack)
         .with_load_mtp(resident && crate::inference::mtp_enabled());
     match LlamaModel::load_from_file(&backend, path, &cpu_params) {
         Ok(model) => {
-            log::info!("Loaded model on CPU (no_host={plain_memory})");
+            log::info!("Loaded model on CPU (no_host={plain_memory}, repack={use_repack})");
             if resident {
                 reset_fit_state(false);
                 remember_gpu_layers((0, model.n_layer()));
@@ -2619,6 +2637,7 @@ fn load_on_cpu(backend: &'static LlamaBackend, path: &str, resident: bool, fills
                     .with_n_gpu_layers(0)
                     .with_no_host(plain_memory)
                     .with_use_mmap(false)
+                    .with_use_extra_bufts(use_repack)
                     .with_load_mtp(resident && crate::inference::mtp_enabled()),
             ) {
                 Ok(m) => m,
@@ -3883,5 +3902,10 @@ mod launch_memory_tests {
             super::plan_auto_moe_cache_with_mtp_reserve(5_700, super::MOE_CACHE_BUILTIN_MTP_RESERVE_MIB),
             (3_780, true)
         );
+        // Tight-RAM CPU repack guard: disable repacking when model > 50% of system RAM.
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(super::should_repack_cpu_weights(4 * GIB, 16 * GIB));
+        assert!(!super::should_repack_cpu_weights(10 * GIB, 16 * GIB));
+        assert!(super::should_repack_cpu_weights(10 * GIB, 32 * GIB));
     }
 }
