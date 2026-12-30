@@ -13800,6 +13800,21 @@ fn apply_pending_artifact_update(response: &mut String) -> Option<MergedArtifact
 
     match (artifact, merged) {
         (Some(artifact), Some(content)) => {
+            let unchanged = match (
+                serde_json::from_str::<serde_json::Value>(&artifact.content),
+                serde_json::from_str::<serde_json::Value>(&content),
+            ) {
+                (Ok(before), Ok(after)) => before == after,
+                _ => artifact.content.trim() == content.trim(),
+            };
+            if unchanged {
+                log::warn!(
+                    "An artifact update produced no change to {}; treating as unapplied.",
+                    artifact.kind
+                );
+                response.replace_range(start..end, "");
+                return None;
+            }
             let block = format!("<greencube_artifact>{content}</greencube_artifact>");
             response.replace_range(start..end, &block);
             Some(MergedArtifact {

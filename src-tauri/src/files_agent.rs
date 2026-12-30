@@ -896,6 +896,26 @@ pub fn own_life(home: &Path, message: &str) -> Vec<Found> {
     if NOT.iter().any(|w| plain.contains(w)) {
         return Vec::new();
     }
+    // A self-contained numeric/rate calculation ("if I work 12 hours at 14 euros an hour",
+    // "si cobro 1800 y pago 25% de IRPF") is arithmetic, not a lookup into a lease or budget
+    // file, unless the message explicitly names a document/record of theirs.
+    const EXPLICIT_DOC: &[&str] = &[
+        " contract", " contrato", " contracte", " lease", " bill", " factura", " recibo", " rebut",
+        " budget", " presupuesto", " pressupost", " file", " archivo", " fitxer", " notes", " apuntes",
+        " apunts", " excel", " spreadsheet", " casera", " landlord", " landlady", " horario", " schedule",
+    ];
+    let num_tokens = message
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_ascii_digit()))
+        .count();
+    let has_rate_unit = [" an hour", " per hour", " a la hora", " per hora", "/h", "%", " al mes", " a month", " per month"]
+        .iter()
+        .any(|u| plain.contains(u) || message.contains(u));
+    if !EXPLICIT_DOC.iter().any(|d| plain.contains(d))
+        && (num_tokens >= 2 || (num_tokens >= 1 && has_rate_unit))
+    {
+        return Vec::new();
+    }
     let mut words: Vec<String> = plain.split_whitespace().filter(|w| w.chars().count() >= 4 || !in_other_languages(w).is_empty()).map(str::to_string).collect();
     let others: Vec<String> = words.iter().flat_map(|w| in_other_languages(w).iter().map(|o| o.to_string())).filter(|o| !words.contains(o)).collect();
     words.extend(others);
@@ -1002,6 +1022,11 @@ La Transicion fue el paso a la democracia.
         assert!(week.contains(&"to do.txt".to_string()) && week.contains(&"horario primer cuatrimestre.txt".to_string()), "{week:?}");
         assert!(super::own_life(&home, "explain how photosynthesis works").is_empty());
         assert!(super::own_life(&home, "what's the weather tomorrow").is_empty());
+        // A self-contained pay/tax calculation must never pull in an unrelated lease contract.
+        std::fs::write(home.join("Documents").join("contrato_alquiler.txt"), "El inquilino debe pagar 850 euros al mes de alquiler.").unwrap();
+        assert!(super::own_life(&home, "if I work 12 hours at 15 euros an hour how much do I get paid?").is_empty());
+        assert!(super::own_life(&home, "si cobro 1800 euros al mes y pago 20% de impuestos cuanto me queda?").is_empty());
+        assert!(!super::own_life(&home, "segun mi contrato cuanto pago de alquiler al mes?").is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 }
