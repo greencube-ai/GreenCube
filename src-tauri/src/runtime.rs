@@ -365,13 +365,24 @@ pub(crate) fn step_down_auto_moe_cache() -> u32 {
     next
 }
 
-/// Pure host-RAM gate for automatic `-cmoe` + LRFU MoE expert caching: keeping all
-/// routed experts in host memory is a large win (+32% to +67% decode, 3.4x faster
-/// long-document reading) when the full model fits comfortably in RAM, whereas a
-/// low-RAM machine (e.g. 16 GB RAM running a 22 GB MoE) would page-fault to SSD.
-fn has_enough_host_ram_for_moe_cache(model_bytes: u64, total_ram_bytes: u64) -> bool {
-    const HEADROOM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    model_bytes > 0 && total_ram_bytes >= model_bytes.saturating_add(HEADROOM_BYTES)
+/// Pure host-RAM gate for automatic `-cmoe` + LRFU MoE expert caching: under `-cmoe`,
+/// non-expert layers (embeddings, attention, router, shared experts) live in GPU VRAM,
+/// while routed experts live in host RAM (OS-managed `mmap` unless `choose_moe_cache_load_mode`
+/// upgrades to pinned RAM on roomy machines). Accounting for the GPU's non-expert share
+/// unlocks `-cmoe` + LRFU caching for 12–15 GB MoE models on 16 GB RAM + 8/12 GB VRAM PCs
+/// while still blocking genuinely oversized models that would thrash SSD swap.
+fn has_enough_host_ram_for_moe_cache(
+    model_bytes: u64,
+    total_ram_bytes: u64,
+    gpu_vram_bytes: u64,
+) -> bool {
+    const OS_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+    if model_bytes == 0 {
+        return false;
+    }
+    let gpu_non_expert_share = (gpu_vram_bytes / 4).min(model_bytes / 5);
+    let host_expert_bytes = model_bytes.saturating_sub(gpu_non_expert_share);
+    total_ram_bytes >= host_expert_bytes.saturating_add(OS_HEADROOM_BYTES)
 }
 
 /// Sum the total on-disk bytes for a single or split GGUF (`*-00001-of-0000N.gguf`).
@@ -422,7 +433,12 @@ pub(crate) fn moe_cache_fit_enabled_for(model_path: &str) -> bool {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let total_ram_bytes = sys.total_memory();
-    has_enough_host_ram_for_moe_cache(model_bytes, total_ram_bytes)
+    let gpu_vram_bytes: u64 = llama_cpp_2::list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|d| d.device_type == llama_cpp_2::LlamaBackendDeviceType::Gpu)
+        .map(|d| d.memory_total as u64)
+        .sum();
+    has_enough_host_ram_for_moe_cache(model_bytes, total_ram_bytes, gpu_vram_bytes)
 }
 
 /// Pure VRAM reserve formula for `-cmoe` + LRFU MoE expert caching, scaled to
@@ -3693,11 +3709,17 @@ mod launch_memory_tests {
     fn moe_cache_host_ram_gate_protects_low_ram_pcs() {
         use super::has_enough_host_ram_for_moe_cache;
         let gib = 1024 * 1024 * 1024u64;
-        // 22 GiB MoE on 32 GiB RAM fits comfortably with >= 4 GiB OS headroom -> enabled.
-        assert!(has_enough_host_ram_for_moe_cache(22 * gib, 32 * gib));
-        // 22 GiB MoE on 16 GiB RAM would page-fault to SSD -> stays off.
-        assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib));
-        assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib));
+        // 22 GiB MoE on 32 GiB RAM + 8 GiB VRAM fits comfortably -> enabled.
+        assert!(has_enough_host_ram_for_moe_cache(22 * gib, 32 * gib, 8 * gib));
+        // 22 GiB MoE on 16 GiB RAM + 8 GiB VRAM would page-fault -> stays off.
+        assert!(!has_enough_host_ram_for_moe_cache(22 * gib, 16 * gib, 8 * gib));
+        // 12.6 GiB MoE (Muse Glimmer 30B) on 16 GiB RAM + 8 GiB VRAM: ~2 GiB attention in VRAM -> enabled!
+        assert!(has_enough_host_ram_for_moe_cache(12_600_000_000, 16 * gib, 8 * gib));
+        // 15.4 GiB MoE (Gemma 4 26B) on 16 GiB RAM + 12 GiB VRAM: ~3 GiB attention in VRAM -> enabled!
+        assert!(has_enough_host_ram_for_moe_cache(15_400_000_000, 16 * gib, 12 * gib));
+        // 12.6 GiB MoE on 8 GiB RAM + 8 GiB VRAM -> stays off.
+        assert!(!has_enough_host_ram_for_moe_cache(12_600_000_000, 8 * gib, 8 * gib));
+        assert!(!has_enough_host_ram_for_moe_cache(0, 32 * gib, 8 * gib));
     }
 
     #[test]
