@@ -136,11 +136,14 @@ pub fn machine_class(total_ram_gb: u64, gpu_vram_gb: u64, cpu_threads: u64) -> &
 
 fn effective_gpu_vram_gb(gpu_vram_gb: u64) -> u64 {
     if cfg!(feature = "vulkan") || cfg!(target_os = "macos") {
-        // Reserve 1 GB for driver/WDDM overhead on smaller (< 12 GB) cards where
-        // 1 GB is a big share of total VRAM. Cards with 12 GB+ already have
-        // headroom baked into each catalog entry's `min_vram_gb`, so subtracting
-        // 1 GB there falsely locked 16 GB and 20 GB cards out of their tiers.
-        if gpu_vram_gb >= 12 {
+        // Reserve 1 GB for driver/WDDM overhead only on tiny (< 6 GB) cards.
+        // Catalog entries from 6 GB upward already bake 1.7–2.1+ GB of WDDM and
+        // KV headroom into `min_vram_gb` (e.g. Cube 12B Compact is 4.3 GB with
+        // `min_vram_gb = 6`; Cube 12B IQ4_XS is 5.9 GB with `min_vram_gb = 8`).
+        // Subtracting 1 GB on 6 GB and 8 GB cards previously downgraded every
+        // 8 GB GPU (RX 6600, RTX 4060/5060) to 3-bit Compact and every 6 GB GPU
+        // to Cube 4B.
+        if gpu_vram_gb >= 6 {
             gpu_vram_gb
         } else {
             gpu_vram_gb.saturating_sub(1)
@@ -1460,13 +1463,18 @@ mod tests {
     }
 
     #[test]
-    fn effective_gpu_vram_preserves_12gb_plus_tiers_and_8gb_safety() {
+    fn effective_gpu_vram_preserves_6gb_plus_tiers_and_4gb_safety() {
         if cfg!(feature = "vulkan") || cfg!(target_os = "macos") {
-            assert_eq!(effective_gpu_vram_gb(8), 7);
+            assert_eq!(effective_gpu_vram_gb(4), 3);
+            assert_eq!(effective_gpu_vram_gb(6), 6);
+            assert_eq!(effective_gpu_vram_gb(8), 8);
             assert_eq!(effective_gpu_vram_gb(12), 12);
             assert_eq!(effective_gpu_vram_gb(16), 16);
             assert_eq!(effective_gpu_vram_gb(20), 20);
             assert_eq!(effective_gpu_vram_gb(24), 24);
+            assert_eq!(select_model_for_hardware(16, 4, 12, false, false).id, "gemma4-e4b");
+            assert_eq!(select_model_for_hardware(16, 6, 12, false, false).id, "gemma4-12b-compact");
+            assert_eq!(select_model_for_hardware(16, 8, 12, false, false).id, "gemma4-12b");
             assert_eq!(select_model_for_hardware(32, 16, 16, false, false).id, "qwen4-35b-a3b");
             assert_eq!(select_model_for_hardware(48, 20, 16, false, false).id, "gemma4-26b-moe");
         }
