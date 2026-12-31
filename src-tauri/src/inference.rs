@@ -1125,7 +1125,7 @@ const MIN_PREFIX_REUSE: usize = 256;
 // --- Disk Prompt Cache (instant startup & chat switching across restarts) ---
 
 const DISK_CACHE_VERSION: u32 = 1;
-const DISK_CACHE_MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024; // 512 MB cap across all snapshots
+const DISK_CACHE_MAX_TOTAL_BYTES: u64 = 1_024 * 1024 * 1024; // 1 GiB cap across all snapshots
 const DISK_CACHE_MAX_CHAT_BYTES: u64 = 256 * 1024 * 1024;
 const DISK_CACHE_MIN_CHAT_TOKENS: usize = 512;
 /// Minimum static coding-agent prefix (`system + tools`) worth persisting across sessions.
@@ -1292,15 +1292,116 @@ fn try_load_disk_agent_prefix(
             log::warn!("Disk agent prefix token mismatch; rebuilding {}", path.display());
             ctx.clear_kv_cache();
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("tok"));
             false
         }
         Err(err) => {
             log::warn!("Disk agent prefix load failed ({err}); removing stale {}", path.display());
             ctx.clear_kv_cache();
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("tok"));
             false
         }
     }
+}
+
+/// Find the cached coding-agent `.bin` + `.tok` pair on disk for this model with
+/// the longest reusable prefix (`>= MIN_AGENT_PREFIX_TOKENS`) against `tokens`.
+/// Only valid for rewindable KV models (`can_rewind == true`) so dynamic tails
+/// (timestamps, `git status`, active file) still reuse 95-99% of tool schemas.
+fn find_best_disk_agent_prefix_lcp(
+    model: &LlamaModel,
+    quantized_kv: bool,
+    ctx_window: u32,
+    tokens: &[LlamaToken],
+) -> Option<(usize, std::path::PathBuf, std::path::PathBuf)> {
+    if !disk_prompt_cache_enabled() || !can_rewind(model) || tokens.len() <= MIN_AGENT_PREFIX_TOKENS {
+        return None;
+    }
+    let dir = disk_prompt_cache_dir()?;
+    let msig = disk_cache_model_sig(model, quantized_kv);
+    let prefix = format!("agent_{msig:016x}_");
+    let rd = std::fs::read_dir(&dir).ok()?;
+    let mut best: Option<(usize, std::path::PathBuf, std::path::PathBuf)> = None;
+    for entry in rd.flatten() {
+        let tok_path = entry.path();
+        if tok_path.extension().and_then(|s| s.to_str()) != Some("tok") {
+            continue;
+        }
+        let Some(fname) = tok_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with(&prefix) {
+            continue;
+        }
+        let bin_path = tok_path.with_extension("bin");
+        if !bin_path.exists() {
+            continue;
+        }
+        let Some(sidecar_tokens) = read_token_sidecar(&tok_path) else {
+            continue;
+        };
+        if sidecar_tokens.len() >= ctx_window as usize {
+            continue;
+        }
+        let reusable = reusable_prefix_len(&sidecar_tokens, tokens, true);
+        if reusable >= MIN_AGENT_PREFIX_TOKENS && reusable > best.as_ref().map_or(0, |b| b.0) {
+            best = Some((reusable, bin_path, tok_path));
+        }
+    }
+    best
+}
+
+fn try_load_disk_agent_prefix_lcp(
+    ctx: &mut LlamaContext,
+    model: &LlamaModel,
+    ctx_window: u32,
+    tokens: &[LlamaToken],
+    bin_path: &std::path::Path,
+    tok_path: &std::path::Path,
+) -> usize {
+    let t0 = std::time::Instant::now();
+    let (loaded_tokens, bytes) = match ctx.state_seq_load_file(bin_path, 0, ctx_window as usize) {
+        Ok(res) => res,
+        Err(err) => {
+            log::warn!("Disk agent LCP prefix load failed ({err}); removing stale {}", bin_path.display());
+            ctx.clear_kv_cache();
+            let _ = std::fs::remove_file(bin_path);
+            let _ = std::fs::remove_file(tok_path);
+            return 0;
+        }
+    };
+    if loaded_tokens.len() >= ctx_window as usize {
+        ctx.clear_kv_cache();
+        return 0;
+    }
+    let reusable = reusable_prefix_len(&loaded_tokens, tokens, true);
+    if reusable < MIN_AGENT_PREFIX_TOKENS {
+        ctx.clear_kv_cache();
+        return 0;
+    }
+    if ctx.clear_kv_cache_seq(Some(0), Some(reusable as u32), None).is_err() {
+        ctx.clear_kv_cache();
+        return 0;
+    }
+    let pos_min = ctx.kv_cache_seq_pos_min(0);
+    let pos_max = ctx.kv_cache_seq_pos_max(0);
+    if !prefix_intact(pos_min, pos_max, reusable, sliding_window(model), true) {
+        ctx.clear_kv_cache();
+        return 0;
+    }
+    log::info!(
+        "Disk prompt cache HIT (agent prefix LCP): reused {reusable}/{} tokens ({:.1} MB) in {} ms",
+        tokens.len(),
+        bytes as f64 / 1_048_576.0,
+        t0.elapsed().as_millis()
+    );
+    note_instructions_in_use(bin_path);
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(bin_path)
+        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+    reusable
 }
 
 fn save_disk_agent_prefix(ctx: &LlamaContext, model: &LlamaModel, quantized_kv: bool, tokens: &[LlamaToken]) {
@@ -1308,11 +1409,18 @@ fn save_disk_agent_prefix(ctx: &LlamaContext, model: &LlamaModel, quantized_kv: 
         return;
     }
     if let Some(path) = disk_agent_prefix_path(model, quantized_kv, tokens) {
+        let tok_path = path.with_extension("tok");
         if path.exists() {
+            if !tok_path.exists() {
+                write_token_sidecar(&tok_path, tokens);
+            }
             return;
         }
         note_instructions_in_use(&path);
         atomic_save_seq_file(ctx, &path, tokens, DISK_CACHE_MAX_CHAT_BYTES);
+        if path.exists() {
+            write_token_sidecar(&tok_path, tokens);
+        }
     }
 }
 
@@ -1397,7 +1505,8 @@ fn prune_disk_cache(dir: &std::path::Path) {
         .collect();
     let in_use = INSTRUCTIONS_IN_USE.lock().map(|kept| kept.clone()).unwrap_or_default();
     for path in states_to_drop(saved, &in_use, DISK_CACHE_MAX_TOTAL_BYTES) {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("tok"));
     }
 }
 
@@ -1970,6 +2079,18 @@ fn block_drafter_step_back_is_cheap(extra: u64, engine: u64) -> bool {
     extra <= engine / BLOCK_DRAFTER_STEP_BACK_SHARE
 }
 
+fn should_request_step_back_room(
+    copies: bool,
+    has_builtin_mtp: bool,
+    has_block_drafter: bool,
+    auto_pays: bool,
+    cpu_block_enabled: bool,
+    can_rewind: bool,
+) -> bool {
+    let allow_block_room = has_block_drafter && (auto_pays || cpu_block_enabled);
+    (copies || has_builtin_mtp || allow_block_room) && !can_rewind
+}
+
 /// Decide whether this engine's conversations keep room to take back wrong guesses.
 /// Only models with a running state (Qwen3.5, LFM2, LFM3, Nemotron-H...) need it asked for.
 /// Some keep a few numbers per word, others a whole copy of the state (Nemotron 3 Nano
@@ -1995,7 +2116,14 @@ pub(crate) fn decide_step_back_room(backend: &LlamaBackend, model: &LlamaModel, 
         crate::runtime::experts_run_from_memory(),
     );
     let copies = crate::engine_tuning::copying().unwrap_or(auto_pays);
-    let needs_room = (copies || has_builtin_mtp || (has_block_drafter && auto_pays)) && !can_rewind(model);
+    let needs_room = should_request_step_back_room(
+        copies,
+        has_builtin_mtp,
+        has_block_drafter,
+        auto_pays,
+        cpu_block_drafters_enabled_here(),
+        can_rewind(model),
+    );
     let room = if !needs_room {
         0
     } else if let Some(without) = bytes(0) {
@@ -2780,6 +2908,24 @@ pub(crate) fn quantized_cache_types() -> (KvCacheType, KvCacheType) {
     }
 }
 
+/// Optimal `(n_batch, n_ubatch)` for prompt prefill across every hardware tier:
+/// - Laptops, integrated GPUs, and 4-10 GB discrete GPUs keep the proven lean
+///   `(2048, 512)` work buffer so VRAM stays reserved for weights and KV cache.
+/// - 12-16 GB discrete GPUs double the physical micro-batch to `(2048, 1024)`.
+/// - 20-48 GB discrete GPUs scale to `(4096, 2048)` to saturate Tensor Cores on
+///   long coding-agent and PDF prefills.
+/// Shared by `context_params_at` and `runtime::fitted_gpu_params` so the Auto-Fit
+/// Ladder measures the exact work buffer size inference allocates.
+pub(crate) fn preferred_batch_sizes(window: u32, dedicated_vram_gb: u64, on_cpu: bool) -> (u32, u32) {
+    if on_cpu || dedicated_vram_gb < 12 {
+        (window.min(2048), window.min(512))
+    } else if dedicated_vram_gb >= 20 {
+        (window.min(4096), window.min(2048))
+    } else {
+        (window.min(2048), window.min(1024))
+    }
+}
+
 /// The answer's own context settings for a window of `window` tokens: threads, batch,
 /// cache type and attention, exactly as the engine will answer with them. Also what
 /// `runtime` measures a window's memory with, so the measurement matches the answer.
@@ -2788,17 +2934,23 @@ pub(crate) fn context_params_at(window: u32, quantized_kv: bool) -> LlamaContext
     let n_threads = decode_threads(topology);
     let n_threads_batch = batch_threads(topology);
     let safe_ctx = window;
+    let dedicated_vram_gb = if graphics_is_integrated() {
+        0
+    } else {
+        crate::hardware::detect().gpu_vram_gb
+    };
+    let (n_batch, default_ubatch) =
+        preferred_batch_sizes(safe_ctx, dedicated_vram_gb, is_processor_only_context());
+    let n_ubatch = crate::engine_tuning::read_step()
+        .map_or(default_ubatch, |u| u.min(n_batch));
     let mut params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(safe_ctx))
         .with_n_threads(n_threads)
         .with_n_threads_batch(n_threads_batch)
-        .with_n_batch(safe_ctx.min(2048))
+        .with_n_batch(n_batch)
+        .with_n_ubatch(n_ubatch)
         .with_n_rs_seq(step_back_room())
         .with_swa_full(!use_compact_swa());
-    // Smaller takes less of the card for work buffers.
-    if let Some(ubatch) = crate::engine_tuning::read_step() {
-        params = params.with_n_ubatch(ubatch);
-    }
 
     if quantized_kv {
         // Quantized V requires flash attention.
@@ -5271,6 +5423,34 @@ where
             }
         }
     }
+    // Dynamic-tail fallback for rewindable KV models: when a coding agent changes
+    // a timestamp, `git status` line, or active filename near the end of its system
+    // prompt, exact-hash lookup misses — scan `.tok` sidecars in <0.2 ms and restore
+    // the longest common prefix (>= 512 tokens) from SSD whenever it beats `reused`.
+    if use_resident && can_rewind(model) {
+        if let Some((candidate_len, bin_path, tok_path)) =
+            find_best_disk_agent_prefix_lcp(model, actual_qkv, ctx_window, &tokens)
+        {
+            if candidate_len > reused {
+                if reused > 0 {
+                    handle.target_ctx_mut().clear_kv_cache();
+                    reused = 0;
+                    reused_from_live = false;
+                }
+                let loaded = try_load_disk_agent_prefix_lcp(
+                    handle.target_ctx_mut(),
+                    model,
+                    ctx_window,
+                    &tokens,
+                    &bin_path,
+                    &tok_path,
+                );
+                if loaded > 0 {
+                    reused = loaded;
+                }
+            }
+        }
+    }
     let save_agent_prefix_at = static_agent_prefix_at.filter(|&at| {
         at > reused && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
     });
@@ -7045,5 +7225,50 @@ mod forced_artifact_grammar_tests {
         assert_eq!(take_static_agent_prefix(&full_prompt), Some(600));
         // Consumed once.
         assert_eq!(take_static_agent_prefix(&full_prompt), None);
+    }
+
+    #[test]
+    fn step_back_room_unlocks_cpu_dflash_on_hybrid_models() {
+        use super::should_request_step_back_room;
+        // Pure-KV models already rewind natively -> never need extra n_rs_seq slots.
+        assert!(!should_request_step_back_room(true, true, true, true, true, true));
+        // Hybrid model on CPU with compact DFlash enabled (e.g. Qwen3.5 4B on 16 GB laptop)
+        // MUST allocate step-back room even though `auto_pays` (GPU-only PLD) is false.
+        assert!(should_request_step_back_room(false, false, true, false, true, false));
+        // Hybrid model on CPU with CPU DFlash disabled stays at 0.
+        assert!(!should_request_step_back_room(false, false, true, false, false, false));
+        // Hybrid model with built-in NextN MTP (e.g. Qwen4 35B) always requests room.
+        assert!(should_request_step_back_room(false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn preferred_batch_sizes_scale_from_laptops_and_4gb_to_48gb_gpus() {
+        use super::preferred_batch_sizes;
+        // CPU, integrated GPUs, and 4-8 GB cards stay lean at (2048, 512).
+        assert_eq!(preferred_batch_sizes(16_384, 0, true), (2048, 512));
+        assert_eq!(preferred_batch_sizes(16_384, 24, true), (2048, 512));
+        assert_eq!(preferred_batch_sizes(16_384, 4, false), (2048, 512));
+        assert_eq!(preferred_batch_sizes(16_384, 6, false), (2048, 512));
+        assert_eq!(preferred_batch_sizes(16_384, 8, false), (2048, 512));
+        // 12-16 GB discrete GPUs double micro-batch to (2048, 1024).
+        assert_eq!(preferred_batch_sizes(16_384, 12, false), (2048, 1024));
+        assert_eq!(preferred_batch_sizes(16_384, 16, false), (2048, 1024));
+        // 20-48 GB discrete GPUs scale to (4096, 2048) for Tensor Core prefill throughput.
+        assert_eq!(preferred_batch_sizes(32_768, 24, false), (4096, 2048));
+        assert_eq!(preferred_batch_sizes(32_768, 32, false), (4096, 2048));
+        assert_eq!(preferred_batch_sizes(32_768, 48, false), (4096, 2048));
+        // Small context windows clamp safely.
+        assert_eq!(preferred_batch_sizes(1024, 48, false), (1024, 1024));
+    }
+
+    #[test]
+    fn token_sidecar_roundtrip_for_agent_lcp() {
+        use llama_cpp_2::token::LlamaToken;
+        use super::{read_token_sidecar, write_token_sidecar};
+        let path = std::env::temp_dir().join(format!("greencube-agent-lcp-{}.tok", std::process::id()));
+        let tokens: Vec<LlamaToken> = (100..700).map(LlamaToken).collect();
+        write_token_sidecar(&path, &tokens);
+        assert_eq!(read_token_sidecar(&path), Some(tokens));
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -414,7 +414,7 @@ pub static MODELS: &[ModelEntry] = &[
         size_bytes: 18_323_731_456,
         min_ram_gb: 44,
         min_vram_gb: 28,
-        context_size: 32_768,
+        context_size: 131_072,
         reasoning_pair_id: None,
         coding_specialist: false,
         agent_coding_over: None,
@@ -803,16 +803,18 @@ pub struct SpeculativeCompanionAsset {
     pub requires_discrete_gpu: bool,
 }
 
-/// Companion speculative decoding helper for a catalog model.
+/// Companion speculative decoding helper for a catalog model, sized to the
+/// machine's dedicated GPU VRAM (0 on CPU-only or integrated-GPU laptops).
 ///
-/// Gemma 4 MTP companions (`requires_discrete_gpu: false`) run on both CPU and GPU.
-/// Qwen 3.5 4B DFlash (`requires_discrete_gpu: true`) was measured on NVIDIA T4 at
-/// 4.25x faster than Ollama on code edits and 4.91x on JSON with byte-for-byte identical
-/// outputs, and is auto-downloaded only when `has_discrete_gpu` is true.
-pub fn speculative_companion_asset(
+/// - Gemma 4 MTP companions (`requires_discrete_gpu: false`) run on CPU and GPU.
+/// - Qwen 3.5 4B DFlash uses the compact 381 MB `Q4_K_M` drafter on laptops and
+///   4 GB discrete GPUs (saving 304 MB VRAM) and `Q8_0` (685 MB) on 6 GB+ cards.
+/// - Larger 9B–35B DFlash companions require a discrete GPU (`>= 4 GB` VRAM).
+pub fn speculative_companion_asset_for_vram(
     model_id: &str,
-    has_discrete_gpu: bool,
+    gpu_vram_gb: u64,
 ) -> Option<SpeculativeCompanionAsset> {
+    let has_discrete_gpu = gpu_vram_gb >= 4;
     let asset = match model_id {
         "gemma4-e2b" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-E2B-it-Q8_0.gguf",
@@ -849,16 +851,16 @@ pub fn speculative_companion_asset(
             sha256: None,
             requires_discrete_gpu: false,
         },
-        "qwen3.5-4b" if has_discrete_gpu => SpeculativeCompanionAsset {
+        "qwen3.5-4b" if gpu_vram_gb >= 6 => SpeculativeCompanionAsset {
             filename: "qwen35-4b-dflash-Q8_0.gguf",
             hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q8_0.gguf",
             size_bytes: 685_133_504,
             sha256: Some("9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02"),
             requires_discrete_gpu: true,
         },
-        // Compact 364 MiB Q4_K_M DFlash helper verified on both desktop Ryzen 5 5600X
-        // (2.92x code edit, 4.34x JSON) and 16 GB laptop Core Ultra 5 125U (+35% code edit,
-        // +57% JSON, byte-for-byte identical, BlockDraftGate guards plain chat).
+        // Compact 364 MiB Q4_K_M DFlash helper verified on 4 GB GPUs, desktop CPUs
+        // (2.92x code edit, 4.34x JSON), and 16 GB laptops (byte-for-byte identical,
+        // BlockDraftGate guards plain chat).
         "qwen3.5-4b" => SpeculativeCompanionAsset {
             filename: "qwen35-4b-dflash-Q4_K_M.gguf",
             hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q4_K_M.gguf",
@@ -902,6 +904,14 @@ pub fn speculative_companion_asset(
         return None;
     }
     Some(asset)
+}
+
+/// Companion speculative decoding helper for a catalog model (boolean discrete-GPU wrapper).
+pub fn speculative_companion_asset(
+    model_id: &str,
+    has_discrete_gpu: bool,
+) -> Option<SpeculativeCompanionAsset> {
+    speculative_companion_asset_for_vram(model_id, if has_discrete_gpu { 8 } else { 0 })
 }
 
 /// Companion MTP speculative decoding helper (local filename, public ungated HF URL, exact bytes).
@@ -2752,6 +2762,20 @@ mod tests {
         assert_eq!(
             speculative_companion_asset("gemma4-26b-moe", false).unwrap().filename,
             "mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+        );
+        // 4 GB discrete GPUs get compact 381 MB Q4_K_M Qwen 3.5 4B DFlash (saving 304 MB VRAM),
+        // while 6 GB–48 GB GPUs get full 685 MB Q8_0.
+        assert_eq!(
+            speculative_companion_asset_for_vram("qwen3.5-4b", 4).unwrap().filename,
+            "qwen35-4b-dflash-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            speculative_companion_asset_for_vram("qwen3.5-4b", 6).unwrap().filename,
+            "qwen35-4b-dflash-Q8_0.gguf"
+        );
+        assert_eq!(
+            speculative_companion_asset_for_vram("qwen3.5-4b", 48).unwrap().filename,
+            "qwen35-4b-dflash-Q8_0.gguf"
         );
     }
 

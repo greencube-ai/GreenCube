@@ -15505,7 +15505,14 @@ pub fn prime_chat_instructions(backend: &LlamaBackend, model: &LlamaModel, model
 /// for a message reads only this before answering it; the card rules would hold
 /// up a message that carries none of them.
 fn prime_everyday_instructions(backend: &LlamaBackend, model: &LlamaModel, model_path: &str, context_size: u32) -> usize {
-    prime_instructions_for(backend, model, model_path, context_size, PromptFlavor::General, false)
+    prime_instructions_for_with_yield(backend, model, model_path, context_size, PromptFlavor::General, false, false)
+}
+
+/// Yield-friendly variant for background startup preload: stops within 128 tokens
+/// the moment a real chat message, coding agent, or model switch waits for the engine
+/// instead of blocking it for 5-26 seconds.
+fn prime_everyday_instructions_giving_way(backend: &LlamaBackend, model: &LlamaModel, model_path: &str, context_size: u32) -> usize {
+    prime_instructions_for_with_yield(backend, model, model_path, context_size, PromptFlavor::General, false, true)
 }
 
 /// Where cards come without being asked for (Bloom and Thrive, unless the person chose otherwise), a longer first
@@ -15548,15 +15555,32 @@ fn prime_instructions_for(
     model_path: &str,
     context_size: u32,
     flavor: PromptFlavor,
+    allow_thinking: bool,
+) -> usize {
+    prime_instructions_for_with_yield(backend, model, model_path, context_size, flavor, allow_thinking, false)
+}
+
+fn prime_instructions_for_with_yield(
+    backend: &LlamaBackend,
+    model: &LlamaModel,
+    model_path: &str,
+    context_size: u32,
+    flavor: PromptFlavor,
     // A message that may think leaves `/no_think` out of the fixed instructions,
     // so it parts from the everyday snapshot there and needs its own: without
     // it every maths or step-by-step question read all ~1,100 instruction
     // tokens again (probe_snapshot_match, 2026-10-18).
     allow_thinking: bool,
+    give_way: bool,
 ) -> usize {
     let prompts = instruction_samples(model, model_path, context_size, flavor, allow_thinking);
     let started = std::time::Instant::now();
-    match crate::inference::prime_instructions(backend, model, &prompts, context_size) {
+    let res = if give_way {
+        crate::inference::prime_instructions_giving_way(backend, model, &prompts, context_size)
+    } else {
+        crate::inference::prime_instructions(backend, model, &prompts, context_size)
+    };
+    match res {
         Ok(tokens) => {
             let ms = started.elapsed().as_millis();
             // Silent when they were already kept: that is every message after
@@ -42982,10 +43006,11 @@ pub(crate) fn preload_model_on_startup(
                 // Read the fixed chat instructions now, while the person is
                 // still opening a chat: the first message of every new chat
                 // then reads only its own part (30 s -> 4 s on E2B,
-                // 2026-09-30). Still inside the preload, so a message sent at
-                // once simply waits for it, as it waited for the load.
+                // 2026-09-30). Uses `give_way = true` so a coding agent or
+                // immediate message sent right at launch takes priority within
+                // 128 tokens instead of waiting 5-26 s behind background prefill.
                 if let Some(ls) = guard.as_ref() {
-                    prime_everyday_instructions(&ls.inner.backend, &ls.inner.model, &ls.path, ls.context_size);
+                    prime_everyday_instructions_giving_way(&ls.inner.backend, &ls.inner.model, &ls.path, ls.context_size);
                     prime_card_rules(&ls.inner.backend, &ls.inner.model, &ls.path, ls.context_size);
                     crate::inference::prepare_step_sizes(&ls.inner.backend, &ls.inner.model);
                 }
@@ -59786,13 +59811,15 @@ pub fn download_model(model_id: String, app: AppHandle) -> Result<(), String> {
             )
         });
 
-    // Auto-download the model's speculative turbo companion (Gemma 4 MTP on any PC,
-    // Qwen 3.5 4B DFlash only when a discrete GPU with >= 4 GB VRAM is present;
-    // R2 CDN first, silent public ungated HF fallback — zero user account needed).
-    let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    // Auto-download the model's speculative turbo companion sized to the machine's
+    // dedicated VRAM (Gemma 4 MTP on any PC, Qwen 3.5 4B compact 381 MB Q4_K_M DFlash
+    // on laptops & 4 GB GPUs, 685 MB Q8_0 on 6 GB–48 GB GPUs; R2 CDN first, silent
+    // public ungated HF fallback — zero user account needed).
+    let gpu_vram_gb = crate::hardware::detect_gpu_vram_gb();
+    let has_discrete_gpu = gpu_vram_gb >= 4;
     let allow_cpu_dflash = crate::inference::cpu_block_drafters_enabled_here();
     let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
-        models::speculative_companion_asset(model.id, has_discrete_gpu)
+        models::speculative_companion_asset_for_vram(model.id, gpu_vram_gb)
             .filter(|asset| {
                 has_discrete_gpu
                     || allow_cpu_dflash
@@ -60199,17 +60226,29 @@ struct SpeculativeBackfillPlan {
 }
 
 /// Decide whether an already-installed catalog model should silently backfill its
-/// SHA-256-verified discrete-GPU DFlash companion in the background (for users
-/// updating from earlier GreenCube versions without re-downloading the base model).
-fn plan_speculative_backfill_inner(
+/// SHA-256-verified DFlash companion in the background (for users updating from
+/// earlier GreenCube versions without re-downloading the base model).
+/// - Discrete GPUs >= 4 GB get the VRAM-sized companion (`Q4_K_M` on 4 GB, `Q8_0` on 6 GB+).
+/// - Laptops / CPU PCs with `allow_cpu_dflash` (12+ GB RAM) backfill compact CPU-verified
+///   companions (`requires_discrete_gpu == false`, e.g. 381 MB `qwen35-4b-dflash-Q4_K_M.gguf`).
+fn plan_speculative_backfill_with_cpu(
     model_path: &std::path::Path,
     use_gpu: bool,
     gpu_is_integrated: bool,
     gpu_vram_gb: u64,
     mtp_enabled: bool,
+    allow_cpu_dflash: bool,
     existing_dest_bytes: Option<u64>,
 ) -> Option<SpeculativeBackfillPlan> {
-    if !use_gpu || gpu_is_integrated || gpu_vram_gb < 4 || !mtp_enabled {
+    if !mtp_enabled {
+        return None;
+    }
+    let discrete_vram = if use_gpu && !gpu_is_integrated && gpu_vram_gb >= 4 {
+        gpu_vram_gb
+    } else {
+        0
+    };
+    if discrete_vram == 0 && !allow_cpu_dflash {
         return None;
     }
     let fname = model_path.file_name()?.to_string_lossy().to_ascii_lowercase();
@@ -60219,8 +60258,8 @@ fn plan_speculative_backfill_inner(
                 .iter()
                 .any(|leg| leg.eq_ignore_ascii_case(&fname))
     })?;
-    let asset = models::speculative_companion_asset(model.id, true)?;
-    if !asset.requires_discrete_gpu {
+    let asset = models::speculative_companion_asset_for_vram(model.id, discrete_vram)?;
+    if discrete_vram == 0 && asset.requires_discrete_gpu {
         return None;
     }
     let sha256 = asset.sha256?;
@@ -60236,6 +60275,26 @@ fn plan_speculative_backfill_inner(
         size_bytes: asset.size_bytes,
         sha256,
     })
+}
+
+#[cfg(test)]
+fn plan_speculative_backfill_inner(
+    model_path: &std::path::Path,
+    use_gpu: bool,
+    gpu_is_integrated: bool,
+    gpu_vram_gb: u64,
+    mtp_enabled: bool,
+    existing_dest_bytes: Option<u64>,
+) -> Option<SpeculativeBackfillPlan> {
+    plan_speculative_backfill_with_cpu(
+        model_path,
+        use_gpu,
+        gpu_is_integrated,
+        gpu_vram_gb,
+        mtp_enabled,
+        false,
+        existing_dest_bytes,
+    )
 }
 
 fn download_silent_url_to_tmp(
@@ -60298,25 +60357,28 @@ fn maybe_backfill_speculative_companion(model_path: &str, use_gpu: bool) {
     let gpu_is_integrated = crate::inference::graphics_is_integrated();
     let gpu_vram_gb = crate::hardware::detect_gpu_vram_gb();
     let mtp_enabled = crate::inference::mtp_enabled();
+    let allow_cpu_dflash = crate::inference::cpu_block_drafters_enabled_here();
 
     // Fast pre-check before touching the filesystem for the companion file.
-    let Some(preview) = plan_speculative_backfill_inner(
+    let Some(preview) = plan_speculative_backfill_with_cpu(
         path,
         use_gpu,
         gpu_is_integrated,
         gpu_vram_gb,
         mtp_enabled,
+        allow_cpu_dflash,
         None,
     ) else {
         return;
     };
     let existing_bytes = std::fs::metadata(&preview.dest).ok().map(|m| m.len());
-    let Some(plan) = plan_speculative_backfill_inner(
+    let Some(plan) = plan_speculative_backfill_with_cpu(
         path,
         use_gpu,
         gpu_is_integrated,
         gpu_vram_gb,
         mtp_enabled,
+        allow_cpu_dflash,
         existing_bytes,
     ) else {
         return;
@@ -60434,11 +60496,24 @@ mod speculative_backfill_tests {
             .expect("Gemma 4 26B on 24 GB GPU should plan DFlash backfill");
         assert_eq!(g26_plan.dest, std::path::PathBuf::from("/models/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf"));
 
-        // MTP-only models (no discrete-GPU DFlash) and unknown custom models do not trigger DFlash backfill.
+        // MTP-only models (no SHA-256 DFlash) and unknown custom models do not trigger DFlash backfill.
         let e4b = std::path::Path::new("/models/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf");
         assert_eq!(plan_speculative_backfill_inner(e4b, true, false, 12, true, None), None);
         let custom = std::path::Path::new("/models/Custom-7B-Q4_K_M.gguf");
         assert_eq!(plan_speculative_backfill_inner(custom, true, false, 12, true, None), None);
+
+        // 4 GB discrete GPUs get compact 381 MB Q4_K_M DFlash instead of 685 MB Q8_0.
+        let plan_4gb = plan_speculative_backfill_with_cpu(qwen_path, true, false, 4, true, true, None)
+            .expect("4 GB GPU should backfill compact Q4_K_M DFlash");
+        assert_eq!(plan_4gb.dest, std::path::PathBuf::from("/models/qwen35-4b-dflash-Q4_K_M.gguf"));
+        assert_eq!(plan_4gb.size_bytes, 381_456_064);
+
+        // 12+ GB RAM CPU-only / iGPU laptops also backfill compact 381 MB Qwen3.5 4B DFlash,
+        // while keeping GPU-only 26B DFlash gated off CPU.
+        let plan_cpu = plan_speculative_backfill_with_cpu(qwen_path, false, true, 0, true, true, None)
+            .expect("12+ GB CPU laptop should backfill compact Q4_K_M Qwen3.5 4B DFlash");
+        assert_eq!(plan_cpu.dest, std::path::PathBuf::from("/models/qwen35-4b-dflash-Q4_K_M.gguf"));
+        assert_eq!(plan_speculative_backfill_with_cpu(g26, false, true, 0, true, true, None), None);
     }
 }
 
@@ -60602,8 +60677,8 @@ pub fn delete_model(model_id: String, state: State<AppState>) -> Result<(), Stri
         }
     }
 
-    for discrete in [false, true] {
-        if let Some(asset) = crate::models::speculative_companion_asset(model.id, discrete) {
+    for vram_gb in [0u64, 4, 8] {
+        if let Some(asset) = crate::models::speculative_companion_asset_for_vram(model.id, vram_gb) {
             let comp_path = path
                 .parent()
                 .map(|p| p.join(asset.filename))
@@ -60767,10 +60842,11 @@ pub fn replace_model(
             )
         });
 
-    let has_discrete_gpu = crate::hardware::detect_gpu_vram_gb() >= 4;
+    let gpu_vram_gb = crate::hardware::detect_gpu_vram_gb();
+    let has_discrete_gpu = gpu_vram_gb >= 4;
     let allow_cpu_dflash = crate::inference::cpu_block_drafters_enabled_here();
     let mtp_info: Option<(String, String, std::path::PathBuf, u64, Option<&'static str>)> =
-        models::speculative_companion_asset(new_model.id, has_discrete_gpu)
+        models::speculative_companion_asset_for_vram(new_model.id, gpu_vram_gb)
             .filter(|asset| {
                 has_discrete_gpu
                     || allow_cpu_dflash

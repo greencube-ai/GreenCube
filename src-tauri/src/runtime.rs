@@ -453,7 +453,11 @@ pub(crate) fn moe_cache_fit_enabled_for(model_path: &str) -> bool {
 /// KV + compute + CUDA overhead is ~1,000 MiB (total 6,945 MiB at 4,096 MiB cache
 /// with 89.3% hit rate; 11,121 MiB at 8,192 MiB cache with 99.3% hit rate).
 fn compute_auto_moe_cache_reserve_mib(free_vram_mib: u64) -> u64 {
-    if free_vram_mib <= 7_168 {
+    if free_vram_mib <= 4_096 {
+        // 4-6 GB discrete GPUs: leaner 1 GiB reserve leaves +512 MiB more hot
+        // MoE experts resident in VRAM after attention + shared layers load.
+        1_024
+    } else if free_vram_mib <= 7_168 {
         1_536
     } else if free_vram_mib <= 11_264 {
         1_792
@@ -506,7 +510,9 @@ fn choose_moe_cache_load_mode(
 /// experts are pinned to host RAM (`-cmoe`) on a discrete GPU.
 fn compute_auto_moe_cache_mib(free_vram_mib: u64, reserve_mib: u64) -> u32 {
     const MIN_CACHE_MIB: u64 = 256;
-    const MAX_CACHE_MIB: u64 = 12_288;
+    // Allow 24 GB / 32 GB / 48 GB GPUs to cache up to 43 GiB of hot experts in VRAM
+    // instead of capping at 12 GiB and thrashing PCIe on 70B-120B MoE models.
+    const MAX_CACHE_MIB: u64 = 44_032;
     if free_vram_mib < reserve_mib.saturating_add(MIN_CACHE_MIB) {
         return 0;
     }
@@ -1204,6 +1210,8 @@ struct CachedFitHint {
     rung: FitRung,
     kv_mode: FitKvMode,
     spec: FitAttemptSpec,
+    #[serde(default)]
+    gpu_mtp_allowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1216,6 +1224,8 @@ struct FitCacheKey {
     compact_swa: bool,
     kv_env: String,
     one_card: bool,
+    #[serde(default)]
+    mtp_companion_bytes: u64,
 }
 
 /// Re-probe the full ladder weekly even on unchanged hardware so a temporary
@@ -1270,7 +1280,7 @@ fn fit_cache_path() -> std::path::PathBuf {
     }
 }
 
-fn build_fit_cache_key(path: &str, one_card: bool) -> Option<FitCacheKey> {
+fn build_fit_cache_key(path: &str, one_card: bool, mtp_companion_bytes: u64) -> Option<FitCacheKey> {
     let filename = std::path::Path::new(path).file_name()?.to_str()?.to_string();
     let file_size_bytes = std::fs::metadata(path).ok()?.len();
     let hw = crate::hardware::detect();
@@ -1286,6 +1296,7 @@ fn build_fit_cache_key(path: &str, one_card: bool) -> Option<FitCacheKey> {
         compact_swa: crate::inference::use_compact_swa(),
         kv_env,
         one_card,
+        mtp_companion_bytes,
     })
 }
 
@@ -1395,6 +1406,23 @@ fn roomy_drafter_margin_bytes(mtp_companion_bytes: u64) -> Option<usize> {
     }
     let total = (TIGHT_MARGIN_BYTES as u64).saturating_add(needed);
     (total <= MAX_DRAFTER_MARGIN_BYTES).then_some(total as usize)
+}
+
+/// Required VRAM margin on Rung 3 (tight 4 GB / 6 GB cards) to safely prove a
+/// compact companion drafter (<= 450 MiB, e.g. Gemma 4 E2B/E4B ~95 MiB MTP or
+/// Qwen 3.5 4B Q4_K_M 364 MiB DFlash) still leaves `TIGHT_MARGIN_BYTES` (768 MiB)
+/// of OS headroom plus 192 MiB draft compute scratch. Returns `None` when no
+/// compact drafter is present or its margin would reach `IDEAL_MARGIN_BYTES`.
+fn compact_drafter_margin_bytes(mtp_companion_bytes: u64) -> Option<usize> {
+    const COMPACT_DRAFTER_MAX_BYTES: u64 = 450 * 1024 * 1024;
+    const COMPACT_DRAFTER_OVERHEAD_BYTES: u64 = 192 * 1024 * 1024;
+    if mtp_companion_bytes == 0 || mtp_companion_bytes > COMPACT_DRAFTER_MAX_BYTES {
+        return None;
+    }
+    let total = (TIGHT_MARGIN_BYTES as u64)
+        .saturating_add(mtp_companion_bytes)
+        .saturating_add(COMPACT_DRAFTER_OVERHEAD_BYTES);
+    (total < IDEAL_MARGIN_BYTES as u64).then_some(total as usize)
 }
 
 /// Pure 4-rung Auto-Fit Ladder priority engine (all layers on GPU beats every
@@ -1578,6 +1606,43 @@ where
                         outcome.experts_in_memory,
                         policy.mtp_companion_bytes,
                     );
+                    // Mirror Rung 1's large-drafter probe on Rung 2 so Q8_0 KV cards
+                    // (e.g. 8-12 GB cards with Qwen3.5 9B 730 MiB DFlash or 24 GB cards
+                    // with Muse Glimmer 1.8 GiB DFlash) unlock GPU speculation whenever
+                    // the extra drafter + scratch + 768 MiB OS margin genuinely fits.
+                    if !mtp_ok
+                        && !outcome.experts_in_memory
+                        && fit_window >= RUNG2_GPU_MTP_MIN_CTX
+                    {
+                        if let Some(drafter_margin) = roomy_drafter_margin_bytes(policy.mtp_companion_bytes) {
+                            let drafter_spec = FitAttemptSpec {
+                                kv: FitProbeKv::Q8_0,
+                                margin_bytes: drafter_margin,
+                                window: FitWindow::Roomy,
+                                yes_or_no: quick,
+                            };
+                            if let Ok(d_out) = probe(drafter_spec) {
+                                let d_window = normalize_fit_window(d_out.n_ctx);
+                                if d_out.every_layer_on_card
+                                    && !d_out.experts_in_memory
+                                    && d_window >= RUNG2_GPU_MTP_MIN_CTX
+                                {
+                                    return Some(FitLadderResult {
+                                        params: d_out.params,
+                                        fitted_layers: fitted_layer_count(d_out.raw_n_gpu_layers),
+                                        fit_window: d_window,
+                                        experts_in_memory: d_out.experts_in_memory,
+                                        buft_override_count: d_out.buft_override_count,
+                                        rung: FitRung::Rung2QuantizedKv,
+                                        kv_mode: FitKvMode::Q8_0,
+                                        margin_bytes: drafter_margin,
+                                        gpu_mtp_allowed: true,
+                                        winning_spec: drafter_spec,
+                                    });
+                                }
+                            }
+                        }
+                    }
                     return Some(FitLadderResult {
                         params: outcome.params,
                         fitted_layers: fitted_layer_count(outcome.raw_n_gpu_layers),
@@ -1625,7 +1690,49 @@ where
             yes_or_no: quick || window == FitWindow::LastResort,
         };
         match probe(r3_spec) {
-            Ok(outcome) if outcome.every_layer_on_card => return Some(rung3(outcome, r3_spec)),
+            Ok(outcome) if outcome.every_layer_on_card => {
+                // On 4-6 GB GPUs that landed on Rung 3 because 1536 MiB margin was too
+                // wide, verify in one quick probe whether a compact drafter (<= 450 MiB,
+                // e.g. Gemma 4 E2B/E4B ~95 MiB MTP or Qwen3.5 4B Q4_K_M 364 MiB DFlash)
+                // still fits alongside the full 768 MiB OS margin at >= 8192 context.
+                let fit_window = normalize_fit_window(outcome.n_ctx);
+                if window == FitWindow::JustEnough
+                    && !outcome.experts_in_memory
+                    && fit_window >= RUNG2_GPU_MTP_MIN_CTX
+                {
+                    if let Some(compact_margin) =
+                        compact_drafter_margin_bytes(policy.mtp_companion_bytes)
+                    {
+                        let drafter_spec = FitAttemptSpec {
+                            kv: r3_probe_kv,
+                            margin_bytes: compact_margin,
+                            window: FitWindow::JustEnough,
+                            yes_or_no: quick,
+                        };
+                        if let Ok(d_out) = probe(drafter_spec) {
+                            let d_window = normalize_fit_window(d_out.n_ctx);
+                            if d_out.every_layer_on_card
+                                && !d_out.experts_in_memory
+                                && d_window >= RUNG2_GPU_MTP_MIN_CTX
+                            {
+                                return Some(FitLadderResult {
+                                    params: d_out.params,
+                                    fitted_layers: fitted_layer_count(d_out.raw_n_gpu_layers),
+                                    fit_window: d_window,
+                                    experts_in_memory: d_out.experts_in_memory,
+                                    buft_override_count: d_out.buft_override_count,
+                                    rung: FitRung::Rung3TightMargin,
+                                    kv_mode: r3_kv_mode,
+                                    margin_bytes: compact_margin,
+                                    gpu_mtp_allowed: true,
+                                    winning_spec: drafter_spec,
+                                });
+                            }
+                        }
+                    }
+                }
+                return Some(rung3(outcome, r3_spec));
+            }
             Ok(outcome) => {
                 let nothing_fits = outcome.raw_n_gpu_layers == 0;
                 consider_partial(outcome, r3_kv_mode, TIGHT_MARGIN_BYTES, r3_spec);
@@ -1720,12 +1827,16 @@ where
                     if matches!(hint.rung, FitRung::Rung2QuantizedKv | FitRung::Rung3TightMargin)
                         && full_fit
                     {
-                        let mtp_ok = hint.rung == FitRung::Rung2QuantizedKv
-                            && gpu_mtp_fits_headroom(
-                                fit_window,
-                                outcome.experts_in_memory,
-                                policy.mtp_companion_bytes,
-                            );
+                        let mtp_ok = if hint.gpu_mtp_allowed {
+                            !outcome.experts_in_memory && fit_window >= RUNG2_GPU_MTP_MIN_CTX
+                        } else {
+                            hint.rung == FitRung::Rung2QuantizedKv
+                                && gpu_mtp_fits_headroom(
+                                    fit_window,
+                                    outcome.experts_in_memory,
+                                    policy.mtp_companion_bytes,
+                                )
+                        };
                         log::info!(
                             "Auto-Fit cache hit: verified {} in 1 probe (skipped earlier rungs)",
                             hint.rung.label()
@@ -1812,11 +1923,21 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
     let build_cparams = |kv: FitProbeKv| -> LlamaContextParams {
         // The window left open (0): llama.cpp keeps every layer it can and
         // shrinks the window down to the minimum it is given before spilling any.
-        // Match inference's compact SWA policy so the ladder sees the real
-        // sliding-window KV footprint on SWA models.
+        // Match inference's compact SWA and discrete-GPU batch/ubatch sizing so
+        // the ladder measures the exact compute + KV footprint inference uses.
         let mut base = LlamaContextParams::default()
             .with_n_ctx(None)
             .with_swa_full(!crate::inference::use_compact_swa());
+        if !crate::inference::graphics_is_integrated() {
+            let vram_gb = crate::hardware::detect().gpu_vram_gb;
+            let (n_batch, default_ubatch) =
+                crate::inference::preferred_batch_sizes(u32::MAX, vram_gb, false);
+            let n_ubatch = crate::engine_tuning::read_step()
+                .map_or(default_ubatch, |u| u.min(n_batch));
+            base = base.with_n_batch(n_batch).with_n_ubatch(n_ubatch);
+        } else if let Some(ubatch) = crate::engine_tuning::read_step() {
+            base = base.with_n_ubatch(ubatch);
+        }
         if crate::engine_tuning::cache_in_memory() {
             base = base.with_offload_kqv(false);
         }
@@ -1844,7 +1965,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
         }
     };
 
-    let cache_key = build_fit_cache_key(path, policy.one_card);
+    let cache_key = build_fit_cache_key(path, policy.one_card, policy.mtp_companion_bytes);
     let cached_hint = cache_key.as_ref().and_then(load_cached_fit_hint);
     let winner = run_fit_ladder_with_hint(policy, cached_hint, |spec| {
         // Asked for every layer up front, the fitter only answers yes (it fits,
@@ -1959,6 +2080,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                         rung: win.rung,
                         kv_mode: win.kv_mode,
                         spec: win.winning_spec,
+                        gpu_mtp_allowed: win.gpu_mtp_allowed,
                     },
                 );
             }
@@ -2175,9 +2297,9 @@ fn load_model_inner(path: &str, allow_gpu: bool) -> Result<LoadedLlama> {
                     return load_on_cpu(backend, path, true, true);
                 }
                 None if crate::inference::graphics_is_integrated()
-                    && gguf_header(path).is_some_and(|h| h.expert_count.unwrap_or(0) > 0) =>
+                    && gguf_header(path).is_some_and(|h| igpu_prefers_cpu_for_header(&h)) =>
                 {
-                    log::info!("Skipping Vulkan: sparse MoE runs faster on CPU than integrated graphics");
+                    log::info!("Skipping Vulkan: sparse MoE / GatedDeltaNet runs faster on CPU than integrated graphics");
                     return load_on_cpu(backend, path, true, false);
                 }
                 None => fitted_gpu_params(path),
@@ -2587,15 +2709,28 @@ fn cpu_plain_memory(op_offload_enabled: bool, fills_shared: bool) -> bool {
     fills_shared || !op_offload_enabled
 }
 
+/// Architectures where CPU beats shared-memory integrated graphics from first
+/// principles:
+/// 1. Sparse MoEs (`expert_count > 0`, e.g. LFM2.5-8B-A1B, Mellum2-12B, Qwen4-35B):
+///    CPU skips cold experts via mmap and runs +85-134% faster with 7x faster loads.
+/// 2. GatedDeltaNet hybrids (`qwen35`, `qwen35moe`): per-layer sequential recurrent
+///    kernels stall on Vulkan iGPU barriers (measured live on Intel Core Ultra 5 125U:
+///    Qwen3.5-4B 9.95 tok/s CPU vs 4.79 tok/s Vulkan iGPU, +108%, plus CPU DFlash).
+#[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+fn igpu_prefers_cpu_for_header(header: &GgufHeader) -> bool {
+    header.expert_count.unwrap_or(0) > 0
+        || matches!(header.architecture.as_str(), "qwen35" | "qwen35moe")
+}
+
 /// Whether CPU online weight repacking (`CPU_REPACK` via `use_extra_bufts`) should
 /// stay enabled on a pure-CPU load. Repacking duplicates repackable `Q4_K`/`Q8_0`
 /// tensors out of `mmap` into private RAM — faster when RAM has ample headroom,
-/// but when `2 * model_bytes` exceeds total RAM or `2 * model_bytes + 2 GiB`
+/// but when `2 * model_bytes` exceeds total RAM or `1.75 * model_bytes + 1.5 GiB`
 /// exceeds available RAM, the duplicate buffers evict weights into the pagefile
 /// (measured on a 16 GB Core Ultra 5 laptop: LFM2.5-8B 13.1 -> 21.4 tok/s,
 /// Mellum2-12B 11.5 -> 12.8 tok/s, Qwen4-35B +6%).
 fn should_repack_cpu_weights(model_bytes: u64, available_ram_bytes: u64, total_ram_bytes: u64) -> bool {
-    const REPACK_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    const REPACK_HEADROOM_BYTES: u64 = 1_536 * 1024 * 1024;
     if model_bytes == 0 || total_ram_bytes == 0 {
         return true;
     }
@@ -2603,7 +2738,10 @@ fn should_repack_cpu_weights(model_bytes: u64, available_ram_bytes: u64, total_r
     if doubled > total_ram_bytes {
         return false;
     }
-    if available_ram_bytes > 0 && doubled.saturating_add(REPACK_HEADROOM_BYTES) > available_ram_bytes {
+    let needed_avail = model_bytes
+        .saturating_add(model_bytes / 4 * 3)
+        .saturating_add(REPACK_HEADROOM_BYTES);
+    if available_ram_bytes > 0 && needed_avail > available_ram_bytes {
         return false;
     }
     true
@@ -2931,26 +3069,41 @@ mod tests {
         assert_eq!(win_tight_ctx.kv_mode, FitKvMode::Q8_0);
         assert!(!win_tight_ctx.gpu_mtp_allowed, "ctx < 8192 must keep MTP off GPU");
 
-        // Oversized MTP drafter (> 512 MiB so +256 MiB runtime overhead > 768 MiB)
-        // on Rung 2 keeps MTP off GPU even with large ctx.
+        // Oversized MTP/DFlash drafter (> 512 MiB so +256 MiB runtime overhead > 768 MiB)
+        // on Rung 2: if a follow-up probe at `roomy_drafter_margin_bytes` fails (tight card),
+        // Rung 2 keeps GPU MTP OFF; if it fits (e.g. 12-24 GB card with Qwen3.5 9B / Glimmer),
+        // Rung 2 unlocks GPU MTP cleanly.
         let bulky_mtp_policy = FitLadderPolicy {
             mtp_companion_bytes: 600 * 1024 * 1024,
             ..policy
         };
-        let win_bulky = run_fit_ladder(bulky_mtp_policy, |spec| match spec.kv {
+        let win_bulky_tight = run_fit_ladder(bulky_mtp_policy, |spec| match (spec.kv, spec.margin_bytes) {
+            (FitProbeKv::Preferred, _) => Ok(outcome(44, 4_096)),
+            (FitProbeKv::Q8_0, IDEAL_MARGIN_BYTES) => Ok(outcome(-1, 16_384)),
+            (FitProbeKv::Q8_0, _) => Err(FitProbeError::NoFit),
+            (FitProbeKv::Q8Q4, _) => Err(FitProbeError::NoFit),
+        })
+        .expect("Rung 2 tight bulky win");
+        assert!(!win_bulky_tight.gpu_mtp_allowed, "bulky drafter failing margin probe must stay off GPU");
+
+        let win_bulky_roomy = run_fit_ladder(bulky_mtp_policy, |spec| match spec.kv {
             FitProbeKv::Preferred => Ok(outcome(44, 4_096)),
             FitProbeKv::Q8_0 => Ok(outcome(-1, 16_384)),
             FitProbeKv::Q8Q4 => Err(FitProbeError::NoFit),
         })
-        .expect("Rung 2 win");
-        assert!(!win_bulky.gpu_mtp_allowed, "bulky MTP + runtime overhead eroding 1536 MiB margin must stay off GPU");
+        .expect("Rung 2 roomy bulky win");
+        assert_eq!(win_bulky_roomy.rung, FitRung::Rung2QuantizedKv);
+        assert!(win_bulky_roomy.gpu_mtp_allowed, "bulky drafter passing margin probe must unlock GPU DFlash on Rung 2");
+        assert!(win_bulky_roomy.margin_bytes > IDEAL_MARGIN_BYTES);
     }
 
     /// Rung 3 uses Q8_0 directly at 768 MiB for Q8-safe architectures (avoiding
-    /// Windows WDDM VRAM eviction measured with F16 @ 768 MiB) and always forces
-    /// GPU MTP off.
+    /// Windows WDDM VRAM eviction measured with F16 @ 768 MiB). When a compact
+    /// drafter (<= 450 MiB, e.g. Gemma E4B 95 MiB MTP or Qwen3.5 4B Q4_K_M 364 MiB)
+    /// is present, Rung 3 proves headroom with one quick probe at
+    /// `TIGHT_MARGIN + drafter + 192 MiB`; if tight it stays OFF, if it fits it unlocks GPU MTP.
     #[test]
-    fn auto_fit_ladder_rung3_uses_q8_at_tight_margin_with_mtp_off() {
+    fn auto_fit_ladder_rung3_uses_q8_at_tight_margin_and_probes_compact_drafter() {
         let policy = FitLadderPolicy {
             prefer_f16_amd_vulkan: true,
             allow_q8_kv: true,
@@ -2958,7 +3111,10 @@ mod tests {
             mtp_companion_bytes: 200 * 1024 * 1024,
             one_card: false,
         };
+        let compact_margin = super::compact_drafter_margin_bytes(policy.mtp_companion_bytes)
+            .expect("200 MiB drafter should produce a compact Rung 3 margin");
 
+        // Tight card: 768 MiB fits, compact_margin does not -> Rung 3 wins with GPU MTP OFF.
         let mut attempts = Vec::new();
         let win = run_fit_ladder(policy, |spec| {
             attempts.push(spec);
@@ -2966,6 +3122,7 @@ mod tests {
                 FitAttemptSpec { kv: FitProbeKv::Preferred, margin_bytes: IDEAL_MARGIN_BYTES, .. } => Ok(outcome(40, 8_192)),
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: IDEAL_MARGIN_BYTES, .. } => Ok(outcome(44, 8_192)),
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: TIGHT_MARGIN_BYTES, .. } => Ok(outcome(-1, 8_192)),
+                FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes, .. } if margin_bytes == compact_margin => Err(FitProbeError::NoFit),
                 other => panic!("unexpected probe on Q8-safe Rung 3: {other:?}"),
             }
         })
@@ -2976,18 +3133,33 @@ mod tests {
                 FitAttemptSpec { kv: FitProbeKv::Preferred, margin_bytes: IDEAL_MARGIN_BYTES, window: FitWindow::Roomy, yes_or_no: false },
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: IDEAL_MARGIN_BYTES, window: FitWindow::Roomy, yes_or_no: false },
                 FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: TIGHT_MARGIN_BYTES, window: FitWindow::JustEnough, yes_or_no: false },
+                FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: compact_margin, window: FitWindow::JustEnough, yes_or_no: false },
             ]
         );
         assert_eq!(win.rung, FitRung::Rung3TightMargin);
         assert_eq!(win.kv_mode, FitKvMode::Q8_0);
         assert_eq!(win.margin_bytes, TIGHT_MARGIN_BYTES);
         assert_eq!(win.fit_window, GOOD_FIT_CONTEXT);
-        assert!(!win.gpu_mtp_allowed, "Rung 3 must ALWAYS force MTP off GPU");
+        assert!(!win.gpu_mtp_allowed, "tight Rung 3 failing compact-drafter probe must keep MTP off GPU");
+
+        // 4-6 GB card where compact_margin ALSO fits at >= 8192 ctx -> unlocks GPU MTP/DFlash!
+        let win_compact = run_fit_ladder(policy, |spec| match spec {
+            FitAttemptSpec { kv: FitProbeKv::Preferred, margin_bytes: IDEAL_MARGIN_BYTES, .. } => Ok(outcome(40, 8_192)),
+            FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: IDEAL_MARGIN_BYTES, .. } => Ok(outcome(44, 8_192)),
+            FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes: TIGHT_MARGIN_BYTES, .. } => Ok(outcome(-1, 8_192)),
+            FitAttemptSpec { kv: FitProbeKv::Q8_0, margin_bytes, .. } if margin_bytes == compact_margin => Ok(outcome(-1, 8_192)),
+            other => panic!("unexpected probe on compact Rung 3: {other:?}"),
+        })
+        .expect("Rung 3 compact drafter should win");
+        assert_eq!(win_compact.rung, FitRung::Rung3TightMargin);
+        assert_eq!(win_compact.margin_bytes, compact_margin);
+        assert!(win_compact.gpu_mtp_allowed, "4-6 GB card passing compact-drafter probe unlocks GPU MTP");
 
         // When Rung 1 already used Q8_0 (iGPU / GREENCUBE_KV=q8), Rung 2 is skipped
         // cleanly and Rung 3 jumps directly to Q8_0 @ 768 MiB.
         let igpu_policy = FitLadderPolicy {
             prefer_q8_kv: true,
+            mtp_companion_bytes: 0,
             ..policy
         };
         let mut igpu_attempts = Vec::new();
@@ -3285,7 +3457,10 @@ mod tests {
         assert_eq!(roomy.rung, FitRung::Rung1Ideal);
         assert!(roomy.gpu_mtp_allowed);
 
-        // Every layer fits once the margin is tight: three quick answers.
+        // Every layer fits once the margin is tight: three quick answers plus one
+        // quick compact-drafter headroom probe when a <= 450 MiB companion exists.
+        let compact_margin = super::compact_drafter_margin_bytes(policy.mtp_companion_bytes)
+            .expect("444 MiB drafter should probe compact margin on Rung 3");
         let mut attempts = Vec::new();
         let tight = run_fit_ladder(policy, |spec| {
             attempts.push(spec);
@@ -3295,9 +3470,12 @@ mod tests {
             }
         })
         .expect("every layer fits at the tight margin");
-        assert_eq!(attempts, quick_rungs[..3].to_vec());
+        let mut expected_tight = quick_rungs[..3].to_vec();
+        expected_tight.push(ask(FitProbeKv::Q8_0, compact_margin, FitWindow::JustEnough, true));
+        assert_eq!(attempts, expected_tight);
         assert_eq!(tight.rung, FitRung::Rung3TightMargin);
         assert_eq!(tight.fit_window, GOOD_FIT_CONTEXT);
+        assert!(tight.gpu_mtp_allowed);
         assert_eq!(layers_on_card(tight.fitted_layers, 35, 0), 35);
 
         // A split engine: four "no"s, then the one count, at Rung 3's settings.
@@ -3711,6 +3889,7 @@ mod launch_memory_tests {
                 window: FitWindow::JustEnough,
                 yes_or_no: true,
             },
+            gpu_mtp_allowed: false,
         };
 
         // 1. Cache hit: verifies Rung 3 in exactly 1 probe (skips Rung 1 & Rung 2).
@@ -3744,6 +3923,7 @@ mod launch_memory_tests {
                 window: FitWindow::Roomy,
                 yes_or_no: true,
             },
+            gpu_mtp_allowed: true,
         };
         let mut fallback_probes = 0usize;
         let win2 = run_fit_ladder_with_hint(policy, Some(r2_hint), |spec| {
@@ -3775,6 +3955,7 @@ mod launch_memory_tests {
             compact_swa: false,
             kv_env: String::new(),
             one_card: true,
+            mtp_companion_bytes: 0,
         };
         let now = 2_000_000_000u64;
         let fresh = vec![super::CachedFitEntry {
@@ -3856,8 +4037,10 @@ mod launch_memory_tests {
         assert_eq!(compute_auto_moe_cache_mib(8_700, 2_560), 6_140);
         // 8 GB card after -cmoe -> ~5.5 GB free -> ~2.9 GB LRFU cache.
         assert_eq!(compute_auto_moe_cache_mib(5_500, 2_560), 2_940);
-        // Large card clamps at 12 GiB ceiling.
-        assert_eq!(compute_auto_moe_cache_mib(20_000, 2_560), 12_288);
+        // 24 GB / 32 GB / 48 GB cards scale smoothly up to the 43 GiB ceiling.
+        assert_eq!(compute_auto_moe_cache_mib(20_000, 2_560), 17_440);
+        assert_eq!(compute_auto_moe_cache_mib(46_080, 2_048), 44_032);
+        assert_eq!(compute_auto_moe_cache_mib(60_000, 2_048), 44_032);
     }
 
     #[test]
@@ -3918,6 +4101,11 @@ mod launch_memory_tests {
     fn auto_moe_cache_reserve_and_mtp_plan_maximize_8gb_and_12gb_vram() {
         use super::{compute_auto_moe_cache_reserve_mib, plan_auto_moe_cache_and_mtp};
 
+        // 4-6 GB discrete GPU (~3,600 MiB free after attention/shared weights):
+        // leaner 1,024 MiB reserve leaves 2,576 MiB for hot MoE experts (+512 MiB).
+        assert_eq!(compute_auto_moe_cache_reserve_mib(3_600), 1_024);
+        assert_eq!(plan_auto_moe_cache_and_mtp(3_600, false), (2_576, false));
+
         // 8 GB card (~5,700 MiB free after attention/shared weights): 1,536 MiB reserve -> 4,164 MiB cache.
         assert_eq!(compute_auto_moe_cache_reserve_mib(5_700), 1_536);
         assert_eq!(plan_auto_moe_cache_and_mtp(5_700, false), (4_164, false));
@@ -3943,11 +4131,33 @@ mod launch_memory_tests {
             (3_780, true)
         );
         // Tight-RAM CPU repack guard: disable repacking when 2*model > total RAM
-        // or 2*model + 2 GiB > available RAM (avoids Windows/Linux pagefile thrashing).
+        // or 1.75*model + 1.5 GiB > available RAM (avoids Windows/Linux pagefile thrashing
+        // while keeping small 2.7-3 GiB models repacked on 16 GB laptops).
         const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(super::should_repack_cpu_weights(3 * GIB, 7 * GIB, 16 * GIB));
         assert!(super::should_repack_cpu_weights(3 * GIB, 10 * GIB, 16 * GIB));
         assert!(!super::should_repack_cpu_weights(5 * GIB, 10 * GIB, 16 * GIB));
         assert!(!super::should_repack_cpu_weights(10 * GIB, 12 * GIB, 16 * GIB));
         assert!(super::should_repack_cpu_weights(10 * GIB, 24 * GIB, 32 * GIB));
+        // iGPU CPU-preference predicate: sparse MoEs and GatedDeltaNet hybrids (qwen35)
+        // run faster on CPU than integrated graphics, while dense attention (gemma4) stays on iGPU.
+        assert!(super::igpu_prefers_cpu_for_header(&super::GgufHeader {
+            architecture: "qwen35".into(),
+            block_count: Some(32),
+            context_length: Some(262_144),
+            expert_count: None,
+        }));
+        assert!(super::igpu_prefers_cpu_for_header(&super::GgufHeader {
+            architecture: "lfm2moe".into(),
+            block_count: Some(24),
+            context_length: Some(128_000),
+            expert_count: Some(32),
+        }));
+        assert!(!super::igpu_prefers_cpu_for_header(&super::GgufHeader {
+            architecture: "gemma4".into(),
+            block_count: Some(42),
+            context_length: Some(131_072),
+            expert_count: None,
+        }));
     }
 }
