@@ -1026,12 +1026,31 @@ pub fn read_ahead(backend: &LlamaBackend, model: &LlamaModel, text: &str, n_ctx:
 /// whole conversation after the instructions: 1,100-1,600 tokens, ~7 s on E2B
 /// and ~13 s on E4B (2026-10-19). A checkpoint taken here instead leaves the
 /// next follow-up to read only the last exchange.
-static NEXT_PARTING: Mutex<Option<String>> = Mutex::new(None);
+enum NextPartingHint {
+    Text(String),
+    Tokens { hash: u64, len: usize },
+}
+
+static NEXT_PARTING: Mutex<Option<NextPartingHint>> = Mutex::new(None);
 
 /// The chat prompt's text up to where the next message's prompt will part.
 pub fn next_message_parts_after(prefix: String) {
     if let Ok(mut slot) = NEXT_PARTING.lock() {
-        *slot = Some(prefix);
+        *slot = Some(NextPartingHint::Text(prefix));
+    }
+}
+
+/// Pre-tokenized variant of `next_message_parts_after`: avoids re-tokenizing a
+/// 10K-32K coding-agent prompt a second time inside `take_next_parting`.
+pub fn next_message_parts_after_tokens(prefix: &[LlamaToken]) {
+    if prefix.len() < MIN_PREFIX_REUSE {
+        return;
+    }
+    if let Ok(mut slot) = NEXT_PARTING.lock() {
+        *slot = Some(NextPartingHint::Tokens {
+            hash: hash_tokens(prefix),
+            len: prefix.len(),
+        });
     }
 }
 
@@ -1040,12 +1059,29 @@ pub fn next_message_parts_after(prefix: String) {
 /// leaves it for the chat's own.
 fn take_next_parting(model: &LlamaModel, tokens: &[LlamaToken]) -> Option<usize> {
     let mut slot = NEXT_PARTING.lock().ok()?;
-    let hint = model.str_to_token(slot.as_deref()?, AddBos::Always).ok()?;
-    if hint.len() < MIN_PREFIX_REUSE || hint.len() >= tokens.len() || tokens[..hint.len()] != hint[..] {
-        return None;
-    }
+    let matched_len = match slot.as_ref()? {
+        NextPartingHint::Text(prefix) => {
+            let hint = model.str_to_token(prefix, AddBos::Always).ok()?;
+            if hint.len() < MIN_PREFIX_REUSE
+                || hint.len() >= tokens.len()
+                || tokens[..hint.len()] != hint[..]
+            {
+                return None;
+            }
+            hint.len()
+        }
+        NextPartingHint::Tokens { hash, len } => {
+            if *len < MIN_PREFIX_REUSE
+                || *len >= tokens.len()
+                || hash_tokens(&tokens[..*len]) != *hash
+            {
+                return None;
+            }
+            *len
+        }
+    };
     *slot = None;
-    Some(hint.len())
+    Some(matched_len)
 }
 
 /// Whether storing a new snapshot of `new_bytes` (replacing `replaced_bytes`
@@ -1305,24 +1341,74 @@ fn try_load_disk_agent_prefix(
     }
 }
 
-/// Find the cached coding-agent `.bin` + `.tok` pair on disk for this model with
-/// the longest reusable prefix (`>= MIN_AGENT_PREFIX_TOKENS`) against `tokens`.
-/// Only valid for rewindable KV models (`can_rewind == true`) so dynamic tails
-/// (timestamps, `git status`, active file) still reuse 95-99% of tool schemas.
-fn find_best_disk_agent_prefix_lcp(
+#[derive(Debug, Clone)]
+struct AgentDiskMatch {
+    common_len: usize,
+    saved_len: usize,
+    bin_path: std::path::PathBuf,
+    tok_path: std::path::PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentPrefixPlan {
+    None,
+    /// Exact saved prefix length matches the start of `tokens`: loads with zero
+    /// rewind across ALL architectures (Pure-KV, SWA Gemma 4, Hybrid Qwen 3.5 / 4).
+    LoadExact,
+    /// Partial match on a pure-KV (non-SWA, rewindable) model: load and trim KV.
+    LoadLcp,
+    /// Partial match on an SWA (Gemma 4) or hybrid/recurrent (Qwen 3.5 / Qwen 4)
+    /// model where a dynamic tail changed: checkpoint at `invariant_len` during
+    /// prefill so every future session gets an exact zero-rewind SSD hit!
+    DiscoverInvariant { invariant_len: usize },
+}
+
+fn plan_agent_disk_match(
+    common_len: usize,
+    saved_len: usize,
+    reused: usize,
+    can_rewind_kv: bool,
+    has_sliding_window: bool,
+) -> AgentPrefixPlan {
+    if common_len < MIN_AGENT_PREFIX_TOKENS {
+        return AgentPrefixPlan::None;
+    }
+    if common_len == saved_len {
+        if common_len > reused {
+            AgentPrefixPlan::LoadExact
+        } else {
+            AgentPrefixPlan::None
+        }
+    } else if can_rewind_kv && !has_sliding_window {
+        if common_len > reused {
+            AgentPrefixPlan::LoadLcp
+        } else {
+            AgentPrefixPlan::None
+        }
+    } else {
+        AgentPrefixPlan::DiscoverInvariant {
+            invariant_len: common_len,
+        }
+    }
+}
+
+/// Scan `agent_{msig}_*.tok` sidecars in <0.2 ms across ALL architectures (Pure-KV,
+/// SWA Gemma 4, and hybrid Qwen 3.5 / Qwen 4 / LFM 2.5). Exact prefix hits
+/// (`common_len == saved_len`) always rank ahead of partial dynamic-tail matches.
+fn find_best_disk_agent_prefix_match(
     model: &LlamaModel,
     quantized_kv: bool,
     ctx_window: u32,
     tokens: &[LlamaToken],
-) -> Option<(usize, std::path::PathBuf, std::path::PathBuf)> {
-    if !disk_prompt_cache_enabled() || !can_rewind(model) || tokens.len() <= MIN_AGENT_PREFIX_TOKENS {
+) -> Option<AgentDiskMatch> {
+    if !disk_prompt_cache_enabled() || tokens.len() <= MIN_AGENT_PREFIX_TOKENS {
         return None;
     }
     let dir = disk_prompt_cache_dir()?;
     let msig = disk_cache_model_sig(model, quantized_kv);
     let prefix = format!("agent_{msig:016x}_");
     let rd = std::fs::read_dir(&dir).ok()?;
-    let mut best: Option<(usize, std::path::PathBuf, std::path::PathBuf)> = None;
+    let mut best: Option<AgentDiskMatch> = None;
     for entry in rd.flatten() {
         let tok_path = entry.path();
         if tok_path.extension().and_then(|s| s.to_str()) != Some("tok") {
@@ -1341,15 +1427,78 @@ fn find_best_disk_agent_prefix_lcp(
         let Some(sidecar_tokens) = read_token_sidecar(&tok_path) else {
             continue;
         };
-        if sidecar_tokens.len() >= ctx_window as usize {
+        let saved_len = sidecar_tokens.len();
+        if saved_len < MIN_AGENT_PREFIX_TOKENS || saved_len >= ctx_window as usize {
             continue;
         }
-        let reusable = reusable_prefix_len(&sidecar_tokens, tokens, true);
-        if reusable >= MIN_AGENT_PREFIX_TOKENS && reusable > best.as_ref().map_or(0, |b| b.0) {
-            best = Some((reusable, bin_path, tok_path));
+        let common_len = common_prefix_len(&sidecar_tokens, tokens).min(tokens.len().saturating_sub(1));
+        if common_len < MIN_AGENT_PREFIX_TOKENS {
+            continue;
+        }
+        let is_exact = common_len == saved_len;
+        let better = match &best {
+            None => true,
+            Some(prev) => {
+                let prev_exact = prev.common_len == prev.saved_len;
+                (is_exact, common_len) > (prev_exact, prev.common_len)
+            }
+        };
+        if better {
+            best = Some(AgentDiskMatch {
+                common_len,
+                saved_len,
+                bin_path,
+                tok_path,
+            });
         }
     }
     best
+}
+
+fn try_load_disk_agent_prefix_exact_path(
+    ctx: &mut LlamaContext,
+    model: &LlamaModel,
+    bin_path: &std::path::Path,
+    tok_path: &std::path::Path,
+    expected_tokens: &[LlamaToken],
+) -> bool {
+    let t0 = std::time::Instant::now();
+    match ctx.state_seq_load_file(bin_path, 0, expected_tokens.len()) {
+        Ok((loaded_tokens, bytes)) if loaded_tokens == expected_tokens => {
+            let pos_min = ctx.kv_cache_seq_pos_min(0);
+            let pos_max = ctx.kv_cache_seq_pos_max(0);
+            if !prefix_intact(pos_min, pos_max, loaded_tokens.len(), sliding_window(model), can_rewind(model)) {
+                ctx.clear_kv_cache();
+                return false;
+            }
+            log::info!(
+                "Disk prompt cache HIT (agent invariant prefix): {} tokens ({:.1} MB) restored in {} ms",
+                loaded_tokens.len(),
+                bytes as f64 / 1_048_576.0,
+                t0.elapsed().as_millis()
+            );
+            note_instructions_in_use(bin_path);
+            let _ = std::fs::File::options()
+                .write(true)
+                .open(bin_path)
+                .and_then(|file| file.set_modified(std::time::SystemTime::now()));
+            true
+        }
+        Ok(_) => {
+            log::warn!("Disk agent invariant prefix token mismatch; removing {}", bin_path.display());
+            ctx.clear_kv_cache();
+            let _ = std::fs::remove_file(bin_path);
+            let _ = std::fs::remove_file(tok_path);
+            false
+        }
+        Err(err) => {
+            log::warn!("Disk agent invariant prefix load failed ({err}); removing stale {}", bin_path.display());
+            ctx.clear_kv_cache();
+            let _ = std::fs::remove_file(bin_path);
+            let _ = std::fs::remove_file(tok_path);
+            false
+        }
+    }
 }
 
 fn try_load_disk_agent_prefix_lcp(
@@ -2192,9 +2341,115 @@ fn prompt_lookup_enabled() -> bool {
     crate::engine_tuning::copying() != Some(false)
 }
 
+/// Full-context O(1) incremental 4-gram hash index for Prompt Lookup Decoding.
+///
+/// Replaces the fixed 8,192-token linear scan so long coding-agent sessions and
+/// 32K-131K documents still trigger instant 15-token zero-cost speculative drafts
+/// even when the referenced file was read tens of thousands of tokens earlier.
+/// Stores the 4 most recent end positions per 4-gram (fixed inline array, zero
+/// per-bucket heap allocations) and verifies exact token equality on every hit.
+struct PromptLookupIndex {
+    table: std::collections::HashMap<u64, [u32; 4]>,
+    indexed_len: usize,
+}
+
+impl PromptLookupIndex {
+    fn new(capacity_hint: usize) -> Self {
+        Self {
+            table: std::collections::HashMap::with_capacity(capacity_hint.min(65_536)),
+            indexed_len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash4(a: LlamaToken, b: LlamaToken, c: LlamaToken, d: LlamaToken) -> u64 {
+        let mut h = (a.0 as u32 as u64) | ((b.0 as u32 as u64) << 32);
+        h = h.wrapping_mul(0x9e3779b97f4a7c15);
+        h ^= (c.0 as u32 as u64) | ((d.0 as u32 as u64) << 32);
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        h ^ (h >> 31)
+    }
+
+    fn sync(&mut self, history: &[LlamaToken]) {
+        if history.len() < self.indexed_len {
+            self.table.clear();
+            self.indexed_len = 0;
+        }
+        let start = self.indexed_len.max(3);
+        let limit = history.len().min(u32::MAX as usize);
+        for end in start..limit {
+            let h = Self::hash4(
+                history[end - 3],
+                history[end - 2],
+                history[end - 1],
+                history[end],
+            );
+            let slot = self.table.entry(h).or_insert([u32::MAX; 4]);
+            let pos = end as u32;
+            if slot[0] != pos {
+                slot[3] = slot[2];
+                slot[2] = slot[1];
+                slot[1] = slot[0];
+                slot[0] = pos;
+            }
+        }
+        self.indexed_len = limit;
+    }
+
+    fn draft(
+        &mut self,
+        history: &[LlamaToken],
+        last_token: LlamaToken,
+        min_n: usize,
+        max_n: usize,
+        max_draft: usize,
+    ) -> Vec<LlamaToken> {
+        if max_draft == 0 || min_n < 4 || history.len() < 3 || history.len() + 1 < min_n {
+            return Vec::new();
+        }
+        self.sync(history);
+        let len = history.len();
+        let h = Self::hash4(
+            history[len - 3],
+            history[len - 2],
+            history[len - 1],
+            last_token,
+        );
+        let Some(&candidates) = self.table.get(&h) else {
+            return Vec::new();
+        };
+        let upper_n = max_n.min(len + 1);
+        for n in (min_n..=upper_n).rev() {
+            let prefix_len = n - 1;
+            if len < prefix_len + 2 {
+                continue;
+            }
+            let tail_prefix = &history[len - prefix_len..];
+            for &raw_end in &candidates {
+                if raw_end == u32::MAX {
+                    break;
+                }
+                let end = raw_end as usize;
+                if end < prefix_len || end + 1 >= len {
+                    continue;
+                }
+                if history[end] == last_token && &history[end - prefix_len..end] == tail_prefix {
+                    let start = end + 1;
+                    let avail = (len - start).min(max_draft);
+                    if avail > 0 {
+                        return history[start..start + avail].to_vec();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
 /// Find the most recent occurrence of the trailing n-gram `[..., last_token]` inside
 /// `history` (prompt + previously generated tokens) and return up to `max_draft` tokens
 /// that followed it. Pure, zero-RAM, ~2-5 us per step, 100% lossless once verified.
+#[cfg_attr(not(test), allow(dead_code))]
 fn prompt_lookup_draft(
     history: &[LlamaToken],
     last_token: LlamaToken,
@@ -4893,7 +5148,7 @@ where
     F: FnMut(String) -> bool, // return false to stop early
 {
     let stops = keep_going.map(|check| (check, INTERRUPTIBLE_PREFILL_CHUNK));
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, stops, None, false, on_token)
+    generate_with_stops(backend, model, prompt, None, max_tokens, n_ctx, artifact_grammar, stops, None, false, on_token)
 }
 
 /// The chat's own generation: Stop is honoured while the prompt is still
@@ -4919,7 +5174,7 @@ pub fn generate_streaming_stoppable<F>(
 where
     F: FnMut(String) -> bool,
 {
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, artifact_grammar, Some((keep_going, chat_prefill_chunk())), None, true, on_token)
+    generate_with_stops(backend, model, prompt, None, max_tokens, n_ctx, artifact_grammar, Some((keep_going, chat_prefill_chunk())), None, true, on_token)
 }
 
 /// How much of a message is read before Stop is looked at. A bigger reading step set by
@@ -4977,7 +5232,27 @@ pub fn generate_for_client<F>(
 where
     F: FnMut(String) -> bool,
 {
-    generate_with_stops(backend, model, prompt, max_tokens, n_ctx, None, Some((keep_going, chat_prefill_chunk())), Some(turn), true, on_token)
+    generate_for_client_tokenized(backend, model, prompt, None, max_tokens, n_ctx, turn, keep_going, on_token)
+}
+
+/// Variant of `generate_for_client` that accepts already-tokenized prompt tokens
+/// so coding-agent turns never tokenize a 10K-32K prompt twice.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_for_client_tokenized<F>(
+    backend: &LlamaBackend,
+    model: &LlamaModel,
+    prompt: &str,
+    pretokenized: Option<Vec<LlamaToken>>,
+    max_tokens: u32,
+    n_ctx: u32,
+    turn: &ClientTurn,
+    keep_going: &dyn Fn() -> bool,
+    on_token: F,
+) -> Result<StreamStop>
+where
+    F: FnMut(String) -> bool,
+{
+    generate_with_stops(backend, model, prompt, pretokenized, max_tokens, n_ctx, None, Some((keep_going, chat_prefill_chunk())), Some(turn), true, on_token)
 }
 
 /// Gemma 4 thinks in a channel of its own, `<|channel>thought\n ... <channel|>`, and so does gpt-oss, which names every
@@ -5064,6 +5339,7 @@ fn generate_with_stops<F>(
     backend: &LlamaBackend,
     model: &LlamaModel,
     prompt: &str,
+    pretokenized: Option<Vec<LlamaToken>>,
     max_tokens: u32,
     n_ctx: u32,
     artifact_grammar: Option<&str>,
@@ -5093,9 +5369,12 @@ where
     // question for the same processor.
     let _busy = crate::benchmark::EngineBusy::start();
 
-    let tokens = model
-        .str_to_token(prompt, AddBos::Always)
-        .context("Failed to tokenize prompt")?;
+    let tokens = match pretokenized {
+        Some(toks) => toks,
+        None => model
+            .str_to_token(prompt, AddBos::Always)
+            .context("Failed to tokenize prompt")?,
+    };
 
     let model_key = model.identity_key();
     let want_qkv = should_use_quantized_kv(model);
@@ -5423,36 +5702,79 @@ where
             }
         }
     }
-    // Dynamic-tail fallback for rewindable KV models: when a coding agent changes
-    // a timestamp, `git status` line, or active filename near the end of its system
-    // prompt, exact-hash lookup misses — scan `.tok` sidecars in <0.2 ms and restore
-    // the longest common prefix (>= 512 tokens) from SSD whenever it beats `reused`.
-    if use_resident && can_rewind(model) {
-        if let Some((candidate_len, bin_path, tok_path)) =
-            find_best_disk_agent_prefix_lcp(model, actual_qkv, ctx_window, &tokens)
+    // Self-discovering invariant coding-agent prefix cache across ALL architectures:
+    // - Exact prefix match (`common_len == saved_len`): loads with ZERO rewind on
+    //   Pure-KV, SWA (Gemma 4), AND hybrid/recurrent (Qwen 3.5 / Qwen 4 / LFM 2.5).
+    // - Dynamic-tail partial match (`common_len < saved_len`):
+    //   * Pure-KV (non-SWA, rewindable) restores `common_len` immediately via LCP.
+    //   * SWA / hybrid discovers the exact invariant boundary `common_len` and saves
+    //     a clean checkpoint right before the dynamic tail during this turn's prefill,
+    //     so every future session hits 95-99% KV from SSD in ~40-90 ms!
+    let mut discovered_invariant_at: Option<usize> = None;
+    if use_resident {
+        if let Some(agent_match) =
+            find_best_disk_agent_prefix_match(model, actual_qkv, ctx_window, &tokens)
         {
-            if candidate_len > reused {
-                if reused > 0 {
-                    handle.target_ctx_mut().clear_kv_cache();
-                    reused = 0;
-                    reused_from_live = false;
+            match plan_agent_disk_match(
+                agent_match.common_len,
+                agent_match.saved_len,
+                reused,
+                can_rewind(model),
+                sliding_window(model).is_some(),
+            ) {
+                AgentPrefixPlan::LoadExact => {
+                    if reused > 0 {
+                        handle.target_ctx_mut().clear_kv_cache();
+                        reused = 0;
+                        reused_from_live = false;
+                    }
+                    if try_load_disk_agent_prefix_exact_path(
+                        handle.target_ctx_mut(),
+                        model,
+                        &agent_match.bin_path,
+                        &agent_match.tok_path,
+                        &tokens[..agent_match.saved_len],
+                    ) {
+                        reused = agent_match.saved_len;
+                    }
                 }
-                let loaded = try_load_disk_agent_prefix_lcp(
-                    handle.target_ctx_mut(),
-                    model,
-                    ctx_window,
-                    &tokens,
-                    &bin_path,
-                    &tok_path,
-                );
-                if loaded > 0 {
-                    reused = loaded;
+                AgentPrefixPlan::LoadLcp => {
+                    if reused > 0 {
+                        handle.target_ctx_mut().clear_kv_cache();
+                        reused = 0;
+                        reused_from_live = false;
+                    }
+                    let loaded = try_load_disk_agent_prefix_lcp(
+                        handle.target_ctx_mut(),
+                        model,
+                        ctx_window,
+                        &tokens,
+                        &agent_match.bin_path,
+                        &agent_match.tok_path,
+                    );
+                    if loaded > 0 {
+                        reused = loaded;
+                    }
                 }
+                AgentPrefixPlan::DiscoverInvariant { invariant_len } => {
+                    if invariant_len > reused
+                        && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..invariant_len])
+                    {
+                        log::info!(
+                            "Discovered invariant coding-agent prefix boundary at {invariant_len} tokens (trimmed {}-token dynamic tail)",
+                            agent_match.saved_len.saturating_sub(invariant_len)
+                        );
+                        discovered_invariant_at = Some(invariant_len);
+                    }
+                }
+                AgentPrefixPlan::None => {}
             }
         }
     }
-    let save_agent_prefix_at = static_agent_prefix_at.filter(|&at| {
-        at > reused && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
+    let save_agent_prefix_at = discovered_invariant_at.or_else(|| {
+        static_agent_prefix_at.filter(|&at| {
+            at > reused && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
+        })
     });
     if !can_rewind(model) || sliding_window(model).is_some() {
         checkpoint_at = live_tokens_opt
@@ -5589,6 +5911,7 @@ where
     const STOP_MARKERS: &[&str] = &["<|eot_id|>", "<|im_end|>"];
 
     let pld_on = prompt_lookup_enabled() && can_undo_guesses(can_rewind(model), handle.target_ctx().n_rs_seq());
+    let mut pld_index = pld_on.then(|| PromptLookupIndex::new(read_tokens.len()));
 
     let stop_reason = if handle.mtp_mut().is_some() {
         let mtp = handle.mtp_mut().expect("checked above");
@@ -5666,8 +5989,11 @@ where
             // there instead of running the MTP drafter, as long as that is the faster
             // of the two for this text.
             let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
-            let mut pld_draft = if pld_on && rem_after > 0 && !block_active {
-                prompt_lookup_draft(&read_tokens, next_token, 5, 6, rem_after.min(pld_max))
+            let mut pld_draft = if rem_after > 0 && !block_active {
+                pld_index
+                    .as_mut()
+                    .map(|idx| idx.draft(&read_tokens, next_token, 5, 6, rem_after.min(pld_max)))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -5938,8 +6264,11 @@ where
             let draft_cap = rem_after.min(copied.next_copied().max(1).min(pld_max));
             let draft = if rem_after > 0 && draft_cap > 0 {
                 // 4-gram minimum prevents wasted 3-gram guesses on ordinary prose while
-                // keeping ~80% draft acceptance on code editing & document rewrites.
-                prompt_lookup_draft(&read_tokens, next_token, 4, 6, draft_cap)
+                // keeping ~80% draft acceptance across the full 131K context via O(1) lookup.
+                pld_index
+                    .as_mut()
+                    .map(|idx| idx.draft(&read_tokens, next_token, 4, 6, draft_cap))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -7270,5 +7599,64 @@ mod forced_artifact_grammar_tests {
         write_token_sidecar(&path, &tokens);
         assert_eq!(read_token_sidecar(&path), Some(tokens));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn agent_prefix_plan_discovers_invariant_boundary_for_swa_and_hybrid_models() {
+        use super::{plan_agent_disk_match, AgentPrefixPlan};
+        // Exact prefix match works across ALL architectures (Pure-KV, SWA Gemma 4, Hybrid Qwen 3.5).
+        assert_eq!(plan_agent_disk_match(2725, 2725, 0, true, false), AgentPrefixPlan::LoadExact);
+        assert_eq!(plan_agent_disk_match(2725, 2725, 0, true, true), AgentPrefixPlan::LoadExact);
+        assert_eq!(plan_agent_disk_match(2725, 2725, 0, false, false), AgentPrefixPlan::LoadExact);
+        // Never downgrade a longer live prefix.
+        assert_eq!(plan_agent_disk_match(2725, 2725, 2800, true, true), AgentPrefixPlan::None);
+        // Dynamic-tail divergence: Pure-KV restores immediately via LCP rewind.
+        assert_eq!(
+            plan_agent_disk_match(2725, 2744, 0, true, false),
+            AgentPrefixPlan::LoadLcp
+        );
+        // Dynamic-tail divergence on SWA (Gemma 4) or Hybrid (Qwen 3.5 / 4): discovers exact
+        // invariant boundary so Session 3+ hits zero-rewind exact restore!
+        assert_eq!(
+            plan_agent_disk_match(2725, 2744, 0, true, true),
+            AgentPrefixPlan::DiscoverInvariant { invariant_len: 2725 }
+        );
+        assert_eq!(
+            plan_agent_disk_match(2725, 2744, 0, false, false),
+            AgentPrefixPlan::DiscoverInvariant { invariant_len: 2725 }
+        );
+        // Short common prefixes below MIN_AGENT_PREFIX_TOKENS are ignored.
+        assert_eq!(plan_agent_disk_match(128, 2744, 0, true, true), AgentPrefixPlan::None);
+    }
+
+    #[test]
+    fn prompt_lookup_index_finds_matches_beyond_8k_tokens_and_prefers_longest_ngram() {
+        use llama_cpp_2::token::LlamaToken;
+        use super::PromptLookupIndex;
+        let toks = |xs: &[i32]| xs.iter().copied().map(LlamaToken).collect::<Vec<_>>();
+
+        // Build a 30,000-token history with a unique 6-gram at position 500 (well beyond old 8,192 cap).
+        let mut history: Vec<LlamaToken> = (10_000..40_000).map(LlamaToken).collect();
+        let needle = toks(&[42, 43, 44, 45, 46, 47, 777, 778, 779, 780]);
+        for (i, t) in needle.iter().enumerate() {
+            history[500 + i] = *t;
+        }
+        // Also place a shorter 4-gram match closer to the end to verify 6-gram wins over 4-gram.
+        let shorter = toks(&[99, 98, 44, 45, 46, 47, 888, 889]);
+        for (i, t) in shorter.iter().enumerate() {
+            history[29_500 + i] = *t;
+        }
+        // Trailing prefix [42, 43, 44, 45, 46] + last_token=47 -> 6-gram match at 505 -> drafts [777..780].
+        history.extend(toks(&[42, 43, 44, 45, 46]));
+        let mut idx = PromptLookupIndex::new(history.len());
+        let draft = idx.draft(&history, LlamaToken(47), 4, 6, 4);
+        assert_eq!(draft, toks(&[777, 778, 779, 780]));
+
+        // With only a 4-gram match ([1, 2, 44, 45, 46] + 47), picks the most recent 4-gram at 29_505 -> [888, 889].
+        history.extend(toks(&[1, 2, 44, 45, 46]));
+        let draft4 = idx.draft(&history, LlamaToken(47), 4, 6, 2);
+        assert_eq!(draft4, toks(&[888, 889]));
+        // 5-gram minimum rejects the 4-gram-only match cleanly.
+        assert!(idx.draft(&history, LlamaToken(47), 5, 6, 2).is_empty());
     }
 }

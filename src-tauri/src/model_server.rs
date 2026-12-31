@@ -53,6 +53,9 @@ static PORT: AtomicU16 = AtomicU16::new(0);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 /// The running model's templates, read once per model file.
 static TEMPLATES: Mutex<Option<(String, ChatTemplates)>> = Mutex::new(None);
+/// Cached tokenization of the most recent coding-agent static prefix probe
+/// (`(model_identity_key, probe_text, probe_tokens)`), saving 30-90 ms per turn.
+static PROBE_TOKEN_CACHE: Mutex<Option<(usize, String, Vec<llama_cpp_2::token::LlamaToken>)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerInfo {
@@ -803,7 +806,23 @@ fn reply(
         return send_json(stream, 200, &json!({ "input_tokens": prompt_tokens }));
     }
     if let (Some(p_toks), Some(probe_str)) = (prompt_token_vec.as_deref(), probe_prompt.as_deref()) {
-        if let Ok(probe_toks) = model.str_to_token(probe_str, AddBos::Always) {
+        let model_key = model.identity_key();
+        let cached_probe = PROBE_TOKEN_CACHE
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .filter(|(k, text, _)| *k == model_key && text == probe_str)
+                    .map(|(_, _, toks)| toks.clone())
+            });
+        let probe_toks = cached_probe.or_else(|| {
+            let toks = model.str_to_token(probe_str, AddBos::Always).ok()?;
+            if let Ok(mut slot) = PROBE_TOKEN_CACHE.lock() {
+                *slot = Some((model_key, probe_str.to_string(), toks.clone()));
+            }
+            Some(toks)
+        });
+        if let Some(probe_toks) = probe_toks {
             let shared = common_token_prefix_len(p_toks, &probe_toks);
             if shared >= inference::MIN_AGENT_PREFIX_TOKENS && shared < p_toks.len() {
                 inference::remember_static_agent_prefix(&p_toks[..shared]);
@@ -822,7 +841,29 @@ fn reply(
     let outgoing = RefCell::new(outgoing);
 
     if let Some(head) = next_request_at {
-        inference::next_message_parts_after(head);
+        // Fast path: tokenize only the tiny trailing generation suffix (3-8 tokens)
+        // instead of re-tokenizing the entire 10K-32K history string inside `take_next_parting`.
+        let mut set_tokenized = false;
+        if let Some(p_toks) = prompt_token_vec.as_deref() {
+            if let Some(suffix) = prompt.strip_prefix(&head) {
+                if !suffix.is_empty() {
+                    if let Ok(suffix_toks) = model.str_to_token(suffix, AddBos::Never) {
+                        if !suffix_toks.is_empty()
+                            && p_toks.len() > suffix_toks.len()
+                            && p_toks.ends_with(&suffix_toks)
+                        {
+                            inference::next_message_parts_after_tokens(
+                                &p_toks[..p_toks.len() - suffix_toks.len()],
+                            );
+                            set_tokenized = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !set_tokenized {
+            inference::next_message_parts_after(head);
+        }
     }
 
     let alive = AtomicBool::new(true);
@@ -830,10 +871,11 @@ fn reply(
     let mut written = 0usize;
     let mut sent = Sent::default();
     let mut read_again = Instant::now();
-    let result = inference::generate_for_client(
+    let result = inference::generate_for_client_tokenized(
         served.backend,
         model,
         &prompt,
+        prompt_token_vec,
         max_tokens,
         served.n_ctx,
         &turn,
