@@ -17,9 +17,11 @@ const RAREST_LOOK: u32 = 48;
 /// notices a computer that has become faster.
 const LOOK_FROM_REST: u32 = 96;
 /// While not guessing: silent guesses in a row when an answer starts, then one step in
-/// this many.
+/// `SILENT_EVERY`, backing off exponentially up to `RAREST_SILENT` on consecutive misses
+/// so plain chat pays ~3% instead of ~12.5% probe overhead while resting.
 const FIRST_SILENT: u32 = 6;
 const SILENT_EVERY: u32 = 8;
+const RAREST_SILENT: u32 = 32;
 /// Timed before anything is preferred. Deeper ones only when they promise more.
 const FIRST_DEPTHS: usize = 2;
 /// Before any guess was timed: what one costs, as a share of a step without.
@@ -54,6 +56,9 @@ pub struct DraftDepth {
     look_deeper: bool,
     /// Steps without guesses in this answer.
     resting: u32,
+    /// Steps since the last silent guess while resting, and how many to wait for the next.
+    since_silent: u32,
+    silent_wait: u32,
     /// Times in a row the other way of guessing was faster.
     passed_over: u32,
     /// The last look past the best depth went well: look once more right away.
@@ -82,6 +87,8 @@ impl DraftDepth {
             looking: false,
             look_deeper: false,
             resting: 0,
+            since_silent: 0,
+            silent_wait: SILENT_EVERY,
             passed_over: 0,
             promising: false,
         }
@@ -98,6 +105,8 @@ impl DraftDepth {
         self.since_look = 0;
         self.wait = LOOK_AGAIN;
         self.resting = 0;
+        self.since_silent = 0;
+        self.silent_wait = SILENT_EVERY;
         self.looking = false;
         self.promising = false;
     }
@@ -139,11 +148,26 @@ impl DraftDepth {
     /// for a small part of what a checked guess costs.
     pub fn wants_silent_guess(&mut self) -> bool {
         self.resting += 1;
-        self.resting <= FIRST_SILENT || self.resting % SILENT_EVERY == 0
+        if self.resting <= FIRST_SILENT {
+            return true;
+        }
+        self.since_silent += 1;
+        if self.since_silent >= self.silent_wait {
+            self.since_silent = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn learn_silent(&mut self, right: bool) {
         self.count(right);
+        if right {
+            self.silent_wait = SILENT_EVERY;
+            self.since_silent = 0;
+        } else if self.resting > FIRST_SILENT {
+            self.silent_wait = (self.silent_wait * 2).min(RAREST_SILENT);
+        }
     }
 
     fn count(&mut self, right: bool) {
@@ -708,6 +732,31 @@ mod tests {
         for _ in 0..30 { depth.learn_silent(true); }
         assert!(depth.best() > 0);
         assert_eq!(settle(&mut depth, 60, 0.95, processor).0, 3);
+    }
+
+    #[test]
+    fn silent_guesses_back_off_on_plain_chat_misses_and_snap_back_on_hit() {
+        let mut depth = DraftDepth::new(32);
+        settle(&mut depth, 200, 0.1, processor);
+        depth.begin_answer();
+        while depth.best() != 0 {
+            depth.learn(1, 0, None);
+        }
+        // 300 resting plain-chat tokens with every silent guess missing:
+        // backs off 8 -> 16 -> 32, cutting total silent draft calls well below 43 (old fixed 1/8).
+        let mut probes = 0;
+        for _ in 0..300 {
+            if depth.wants_silent_guess() {
+                probes += 1;
+                depth.learn_silent(false);
+            }
+        }
+        assert!(probes <= 20, "expected <= 20 backed-off probes in 300 steps, got {probes}");
+
+        // A single silent hit resets the probe cadence back to SILENT_EVERY (8) immediately.
+        depth.learn_silent(true);
+        let until_next = (1..=32).find(|_| depth.wants_silent_guess());
+        assert_eq!(until_next, Some(8));
     }
 
     #[test]

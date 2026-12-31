@@ -5161,6 +5161,60 @@ where
 /// processor 222 tok/s in 2,048-token batches and 225 in 512s; card 375 and
 /// 376. Smaller costs real speed (128: 165 and 258), so 512 it is: Stop lands
 /// within 2.3 s on the processor and 1.4 s on the card, from 9.2 and 5.5.
+/// Optimal stop-checkable prefill chunk for foreground chat and coding agents:
+/// matches the context's physical micro-batch (`n_ubatch`) so 12-48 GB discrete
+/// GPUs and `-cmoe` MoE models never get chopped down to 512-token batches
+/// (which would leave Tensor Cores under-filled and multiply PCIe expert sweeps
+/// by up to 4x), while laptops / CPUs / 4-10 GB GPUs stay at 512 tokens so Stop
+/// remains responsive.
+fn foreground_prefill_chunk(
+    window: u32,
+    dedicated_vram_gb: u64,
+    on_cpu: bool,
+    moe_cache_active: bool,
+    read_step_override: Option<u32>,
+) -> usize {
+    const MIN_CHAT_PREFILL_CHUNK: usize = 512;
+    let (n_batch, default_ubatch) = if moe_cache_active {
+        (window.min(4096), window.min(2048))
+    } else {
+        preferred_batch_sizes(window, dedicated_vram_gb, on_cpu)
+    };
+    let ubatch = read_step_override
+        .map_or(default_ubatch, |u| u.min(n_batch))
+        .min(window) as usize;
+    ubatch.max(MIN_CHAT_PREFILL_CHUNK).min(window as usize)
+}
+
+/// Whether `static_agent_prefix_at` still adds enough uncached tokens over an
+/// already-reused prefix to justify writing another `agent_*.bin` file to SSD.
+/// Once an invariant coding-agent prefix already covers >= 90% (or leaves fewer
+/// than `MIN_AGENT_PREFIX_TOKENS` new tokens, e.g. a 30-60 token dynamic git /
+/// timestamp tail), writing a new per-tail snapshot on every session wastes
+/// 150-400 ms of synchronous SSD I/O and churns the 1 GiB disk cache.
+fn should_save_static_agent_prefix(static_at: usize, reused: usize) -> bool {
+    if static_at <= reused {
+        return false;
+    }
+    if reused < MIN_AGENT_PREFIX_TOKENS {
+        return true;
+    }
+    let extra = static_at - reused;
+    extra >= MIN_AGENT_PREFIX_TOKENS && reused.saturating_mul(10) < static_at.saturating_mul(9)
+}
+
+/// Skip writing `chat_s*.bin` immediately after `save_disk_agent_prefix` when the
+/// turn only added a short tail (`< MIN_PREFIX_REUSE` tokens) beyond the agent
+/// prefix we just persisted — avoids a redundant 33-150 MB synchronous SSD write
+/// on Turn 1 of a coding-agent session.
+fn should_skip_redundant_disk_chat(
+    saved_agent_prefix_len: Option<usize>,
+    total_read_tokens: usize,
+) -> bool {
+    saved_agent_prefix_len
+        .is_some_and(|saved| total_read_tokens.saturating_sub(saved) < MIN_PREFIX_REUSE)
+}
+
 pub fn generate_streaming_stoppable<F>(
     backend: &LlamaBackend,
     model: &LlamaModel,
@@ -5174,14 +5228,36 @@ pub fn generate_streaming_stoppable<F>(
 where
     F: FnMut(String) -> bool,
 {
-    generate_with_stops(backend, model, prompt, None, max_tokens, n_ctx, artifact_grammar, Some((keep_going, chat_prefill_chunk())), None, true, on_token)
+    generate_with_stops(backend, model, prompt, None, max_tokens, n_ctx, artifact_grammar, Some((keep_going, chat_prefill_chunk(n_ctx))), None, true, on_token)
 }
 
-/// How much of a message is read before Stop is looked at. A bigger reading step set by
-/// hand only pays when it is given that much at once.
-fn chat_prefill_chunk() -> usize {
-    const CHAT_PREFILL_CHUNK: usize = 512;
-    crate::engine_tuning::read_step().map_or(CHAT_PREFILL_CHUNK, |step| CHAT_PREFILL_CHUNK.max(step as usize))
+/// How much of a message is read before Stop is looked at: tracks the active
+/// context's `n_ubatch` (512 on laptops/4-10 GB dense, 1024 on 12-16 GB,
+/// 2048 on 20-48 GB GPUs and `-cmoe` MoEs) so large GPUs saturate Tensor Cores
+/// and MoE caches avoid 4x redundant PCIe sweeps.
+fn chat_prefill_chunk(window: u32) -> usize {
+    let on_cpu = is_processor_only_context();
+    let integrated = graphics_is_integrated();
+    let dedicated_vram_gb = if integrated {
+        0
+    } else {
+        crate::hardware::detect().gpu_vram_gb
+    };
+    let moe_cache_active = moe_cache_bytes_for(
+        std::env::var("GREENCUBE_MOE_CACHE_MIB").ok().as_deref(),
+        crate::runtime::auto_moe_cache_mib(),
+        crate::runtime::experts_run_from_memory(),
+        on_cpu,
+        integrated,
+        crate::runtime::fit_margin_mib(),
+    ) > 0;
+    foreground_prefill_chunk(
+        window,
+        dedicated_vram_gb,
+        on_cpu,
+        moe_cache_active,
+        crate::engine_tuning::read_step(),
+    )
 }
 
 /// Sampling a client asked for; what it leaves out comes from the engine's own profile.
@@ -5252,7 +5328,7 @@ pub fn generate_for_client_tokenized<F>(
 where
     F: FnMut(String) -> bool,
 {
-    generate_with_stops(backend, model, prompt, pretokenized, max_tokens, n_ctx, None, Some((keep_going, chat_prefill_chunk())), Some(turn), true, on_token)
+    generate_with_stops(backend, model, prompt, pretokenized, max_tokens, n_ctx, None, Some((keep_going, chat_prefill_chunk(n_ctx))), Some(turn), true, on_token)
 }
 
 /// Gemma 4 thinks in a channel of its own, `<|channel>thought\n ... <channel|>`, and so does gpt-oss, which names every
@@ -5773,9 +5849,11 @@ where
     }
     let save_agent_prefix_at = discovered_invariant_at.or_else(|| {
         static_agent_prefix_at.filter(|&at| {
-            at > reused && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
+            should_save_static_agent_prefix(at, reused)
+                && !disk_agent_prefix_exists(model, actual_qkv, &tokens[..at])
         })
     });
+    let mut saved_agent_prefix_len: Option<usize> = None;
     if !can_rewind(model) || sliding_window(model).is_some() {
         checkpoint_at = live_tokens_opt
             .as_deref()
@@ -5889,6 +5967,7 @@ where
         }
         if save_agent_prefix_at == Some(end) {
             save_disk_agent_prefix(handle.target_ctx(), model, actual_qkv, &tokens[..end]);
+            saved_agent_prefix_len = Some(end);
         }
         if checkpoint_at == Some(end) {
             remember_checkpoint(handle.target_ctx(), model_key, ctx_window, tokens[..end].to_vec());
@@ -6412,7 +6491,7 @@ where
     // Persist the active conversation's warmed KV state to SSD so reopening the app
     // resumes this chat without re-reading thousands of tokens. Short side calls
     // leave the main conversation's disk chat and PREFIX_CACHE untouched.
-    if !is_side_call {
+    if !is_side_call && !should_skip_redundant_disk_chat(saved_agent_prefix_len, read_tokens.len()) {
         save_disk_chat(handle.target_ctx(), model, actual_qkv, &read_tokens);
     }
 
@@ -7658,5 +7737,43 @@ mod forced_artifact_grammar_tests {
         assert_eq!(draft4, toks(&[888, 889]));
         // 5-gram minimum rejects the 4-gram-only match cleanly.
         assert!(idx.draft(&history, LlamaToken(47), 5, 6, 2).is_empty());
+    }
+
+    #[test]
+    fn foreground_prefill_chunk_matches_gpu_tier_and_moe_cache_ubatch() {
+        use super::foreground_prefill_chunk;
+        // Laptops, iGPUs, and 4-10 GB dense GPUs stay at 512 for responsive Stop.
+        assert_eq!(foreground_prefill_chunk(16_384, 0, true, false, None), 512);
+        assert_eq!(foreground_prefill_chunk(16_384, 0, false, false, None), 512);
+        assert_eq!(foreground_prefill_chunk(16_384, 4, false, false, None), 512);
+        assert_eq!(foreground_prefill_chunk(16_384, 8, false, false, None), 512);
+        // 12-16 GB dense GPUs unlock 1024-token chunks matching their n_ubatch.
+        assert_eq!(foreground_prefill_chunk(16_384, 12, false, false, None), 1024);
+        assert_eq!(foreground_prefill_chunk(16_384, 16, false, false, None), 1024);
+        // 20-48 GB dense GPUs unlock 2048-token chunks.
+        assert_eq!(foreground_prefill_chunk(32_768, 24, false, false, None), 2048);
+        assert_eq!(foreground_prefill_chunk(32_768, 48, false, false, None), 2048);
+        // `-cmoe` MoEs on ANY 8-48 GB GPU unlock 2048-token chunks (4x fewer PCIe expert sweeps).
+        assert_eq!(foreground_prefill_chunk(16_384, 8, false, true, None), 2048);
+        assert_eq!(foreground_prefill_chunk(16_384, 12, false, true, None), 2048);
+        // Explicit tuning override is honored cleanly.
+        assert_eq!(foreground_prefill_chunk(16_384, 8, false, false, Some(1024)), 1024);
+    }
+
+    #[test]
+    fn redundant_agent_and_chat_disk_writes_are_skipped_cleanly() {
+        use super::{should_save_static_agent_prefix, should_skip_redundant_disk_chat};
+        // Session 1 cold (reused = 0) saves the baseline static agent prefix.
+        assert!(should_save_static_agent_prefix(2753, 0));
+        // Session 3+ after invariant prefix hit (2720/2760 = 98.6% covered) skips redundant per-tail SSD write.
+        assert!(!should_save_static_agent_prefix(2760, 2720));
+        // Large new toolset expansion (+2,800 new static tokens) still persists.
+        assert!(should_save_static_agent_prefix(5520, 2720));
+
+        // Turn 1 short reply right after saving agent prefix skips duplicate 130 MB chat_s0 write.
+        assert!(should_skip_redundant_disk_chat(Some(2753), 2840));
+        // Long reply (+400 tokens) or ordinary chat (None) still persists chat_s0.
+        assert!(!should_skip_redundant_disk_chat(Some(2753), 3200));
+        assert!(!should_skip_redundant_disk_chat(None, 2840));
     }
 }
