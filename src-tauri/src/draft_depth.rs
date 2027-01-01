@@ -317,6 +317,11 @@ impl BlockDraftGate {
     /// Keep drafting enabled as long as net speed is within 2% of baseline (avoids
     /// oscillating on Qwen 3.5 4B chat where DFlash is ~0.98x-1.08x).
     const KEEP_ON_RATIO: f32 = 0.98;
+    /// Schmitt-trigger wake-up margin while resting: require a clear +12% net speed
+    /// win on a probe before snapping back ON so noisy plain-chat probes hovering near
+    /// 1.0x breakeven never chatter back ON for multi-step losing bursts (measured 62
+    /// wasted steps on T4 Qwen 3.5 4B chat and 28 on L4 Gemma 4 26B without hysteresis).
+    const WAKE_UP_RATIO: f32 = 1.12;
     const INITIAL_MEAN_TOKENS: f32 = 4.0;
     /// Consecutive saturated half-block steps (`right >= half_depth`) before promoting back to full.
     const PROMOTE_SATURATED_STEPS: u32 = 2;
@@ -503,15 +508,18 @@ impl BlockDraftGate {
         };
 
         if self.resting {
-            // A probe step landed while resting: if net speed beats baseline, snap right back ON.
+            // A probe step landed while resting: require a clear +12% Schmitt-trigger
+            // speedup to snap back ON, and seed `mean_tokens = produced` (never inflating
+            // to 4.0) with `on_steps_in_answer = 2` so any lucky one-off probe rests right
+            // back down if the next step reverts to plain prose.
             if active_samples > 0
                 && self.off_samples >= Self::BASELINE_SAMPLES
-                && (produced / active_step_s) >= Self::KEEP_ON_RATIO * (1.0 / self.off_step_s)
+                && (produced / active_step_s) >= Self::WAKE_UP_RATIO * (1.0 / self.off_step_s)
             {
                 self.resting = false;
                 self.using_half = is_half && right < self.half_depth;
-                self.mean_tokens = produced.max(if self.using_half { 3.0 } else { Self::INITIAL_MEAN_TOKENS });
-                self.on_steps_in_answer = 1;
+                self.mean_tokens = produced;
+                self.on_steps_in_answer = 2;
                 self.half_saturated = 0;
                 self.resting_steps = 0;
                 self.failed_probes = 0;
@@ -1042,5 +1050,34 @@ mod tests {
         assert_eq!(gate.next(), 15);
         gate.learn(15, 1, Some(0.350));
         assert!(gate.is_resting(), "high-ratio laptop must rest in 2 steps even when step 1 is untimed");
+    }
+
+    #[test]
+    fn block_gate_schmitt_trigger_prevents_chatter_on_borderline_chat_probes() {
+        // Measured L4 Gemma 4 26B: off=17ms (58.8 tok/s), on=48ms (breakeven=2.82 tok).
+        // A borderline probe producing 3 tokens (62.5 tok/s = 1.06x < 1.12x WAKE_UP_RATIO)
+        // must NOT snap DFlash back ON, while real code (6+ tokens = 2.1x) wakes immediately.
+        let mut gate = BlockDraftGate::new(15);
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.017));
+        }
+        for _ in 0..4 {
+            assert_eq!(gate.next(), 15);
+            gate.learn(15, 1, Some(0.048));
+        }
+        assert!(gate.is_resting());
+        while gate.next() == 0 {
+            gate.learn(0, 0, Some(0.017));
+        }
+        // Borderline probe (2 accepted -> 3 tokens = 1.06x): stays resting!
+        gate.learn(15, 2, Some(0.048));
+        assert!(gate.is_resting(), "1.06x borderline probe must not wake gate and chatter");
+        while gate.next() == 0 {
+            gate.learn(0, 0, Some(0.017));
+        }
+        // Real code burst (5 accepted -> 6 tokens = 2.12x): wakes immediately!
+        gate.learn(15, 5, Some(0.048));
+        assert!(!gate.is_resting(), "real code burst must wake gate immediately");
     }
 }

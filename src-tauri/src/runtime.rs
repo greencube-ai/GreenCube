@@ -1064,44 +1064,30 @@ pub(crate) fn is_discrete_amd_vulkan() -> bool {
         && !crate::hardware::nvidia_adapter_present()
 }
 
-/// Architectures whose KV cache is already 4-8x smaller than standard full-attention
-/// transformers (Gemma 4 5:1 SWA + shared KV, Qwen 3.5 3:1 DeltaNet hybrid, LFM 2.5
-/// ShortConv hybrid). On integrated Vulkan GPUs (b13604+), F16 KV + Flash Attention ON
-/// measured +63% prefill (`280.6` vs `172.1 tok/s`) and +4.3% decode (`8.34` vs `8.00 tok/s`)
-/// on Gemma 4 E4B, and +3.8% prefill on Qwen 3.5 4B — while tight RAM still falls back
-/// safely to Rung 2 Q8_0 KV in the Auto-Fit Ladder.
-pub(crate) fn arch_prefers_f16_kv_on_igpu(arch: &str) -> bool {
-    matches!(
-        arch.to_ascii_lowercase().as_str(),
-        "gemma4" | "qwen35" | "qwen35moe" | "lfm2" | "lfm2moe"
-    )
-}
-
 /// Whether Rung 1 itself should probe with quantized KV (Q8_0/Q4_0 + FA ON):
+/// - Integrated GPUs sharing system RAM prefer Q8_0 (+13% Gemma 4 E4B chat,
+///   2x faster Qwen 3.5 4B code TTFT, +26% JSON, 3.4x context window, half disk cache).
 /// - Explicit `GREENCUBE_KV=q8|q8_q4|q4` asks for quantized KV from the start
 ///   so `fit_params` sizes the window for the KV type inference will actually use.
-/// - Integrated GPUs sharing system RAM prefer Q8_0 for full-attention models
-///   (+48–57% faster, 2x ctx), while compact-KV SWA/hybrid architectures probe
-///   F16 + FA ON first on Rung 1 and fall back to Q8_0 on Rung 2 if tight.
 #[allow(dead_code)]
-fn prefers_quantized_kv_for_path(allow_q8_kv: bool, header: Option<&GgufHeader>) -> bool {
+fn prefers_quantized_kv_for_path(allow_q8_kv: bool) -> bool {
     if !allow_q8_kv {
         return false;
     }
     let chosen = crate::engine_tuning::cache().is_some_and(|cache| cache != crate::engine_tuning::Cache::F16);
-    if chosen {
-        return true;
-    }
-    if !crate::inference::graphics_is_integrated() {
-        return false;
-    }
-    !header.is_some_and(|h| arch_prefers_f16_kv_on_igpu(&h.architecture))
+    chosen || crate::inference::graphics_is_integrated()
 }
 
 #[allow(dead_code)]
-fn mtp_companion_size_bytes(model_path: &str) -> u64 {
-    crate::inference::mtp_companion_path(model_path)
-        .and_then(|p| std::fs::metadata(p).ok())
+fn mtp_companion_size_bytes(model_path: &str, header: Option<&GgufHeader>) -> u64 {
+    let is_moe = header.is_some_and(|h| h.expert_count.unwrap_or(0) > 0);
+    let path = if is_moe {
+        crate::inference::speculative_companion_path(model_path, false)
+            .or_else(|| crate::inference::speculative_companion_path(model_path, true))
+    } else {
+        crate::inference::mtp_companion_path(model_path)
+    };
+    path.and_then(|p| std::fs::metadata(p).ok())
         .map_or(0, |m| m.len())
 }
 
@@ -1936,8 +1922,8 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
     let policy = FitLadderPolicy {
         prefer_f16_amd_vulkan: is_discrete_amd_vulkan(),
         allow_q8_kv,
-        prefer_q8_kv: prefers_quantized_kv_for_path(allow_q8_kv, header.as_ref()),
-        mtp_companion_bytes: mtp_companion_size_bytes(path),
+        prefer_q8_kv: prefers_quantized_kv_for_path(allow_q8_kv),
+        mtp_companion_bytes: mtp_companion_size_bytes(path, header.as_ref()),
         one_card: graphics_devices_in_use(&llama_cpp_2::list_llama_ggml_backend_devices()) == 1,
     };
 
@@ -4187,12 +4173,5 @@ mod launch_memory_tests {
             context_length: Some(131_072),
             expert_count: None,
         }));
-        // Compact-KV SWA/hybrid architectures prefer F16 + FA ON on iGPU (Rung 1);
-        // standard full-attention architectures keep Q8_0 on iGPU.
-        assert!(super::arch_prefers_f16_kv_on_igpu("gemma4"));
-        assert!(super::arch_prefers_f16_kv_on_igpu("qwen35"));
-        assert!(super::arch_prefers_f16_kv_on_igpu("lfm2"));
-        assert!(!super::arch_prefers_f16_kv_on_igpu("llama"));
-        assert!(!super::arch_prefers_f16_kv_on_igpu("qwen3"));
     }
 }

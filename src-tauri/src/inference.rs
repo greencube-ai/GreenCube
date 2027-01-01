@@ -532,6 +532,38 @@ fn decide_mtp_placement(
     }
 }
 
+/// Whether parallel block drafters (DFlash/DFlash2/DSpark) should be preferred over
+/// sequential MTP for this target model:
+/// - Under `-cmoe` + LRFU MoE caching, wide block drafters thrash host experts -> false.
+/// - On sparse MoEs (e.g. Gemma 4 26B-A4B, Qwen 4 35B-A3B), verifying 8-16 tokens in one
+///   pass activates 4-5x unique experts (17ms -> 50-80ms), whereas sequential MTP keeps
+///   depth at 2-3 (~1.4x cost) and beats DFlash by +60-90% on plain chat while PLD handles
+///   code bursts -> prefer sequential MTP (built-in NextN or external MTP) when present.
+/// - On dense models (Qwen 3.5 4B/9B, Gemma 4 E4B/12B), 16-token verify reads weights once
+///   -> DFlash stays #1 unless explicitly disabled.
+fn prefer_block_drafter_for_model(
+    is_moe: bool,
+    moe_cache_active: bool,
+    use_gpu: bool,
+    cpu_block_enabled: bool,
+    env_prefer_block: Option<&str>,
+) -> bool {
+    if moe_cache_active {
+        return false;
+    }
+    if let Some(raw) = env_prefer_block {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" => return use_gpu || cpu_block_enabled,
+            "0" | "off" | "false" => return false,
+            _ => {}
+        }
+    }
+    if is_moe {
+        return false;
+    }
+    use_gpu || cpu_block_enabled
+}
+
 /// Auto-discover and load a companion MTP speculative draft model for `target_model`.
 pub fn load_mtp_companion(
     backend: &'static LlamaBackend,
@@ -544,15 +576,39 @@ pub fn load_mtp_companion(
         return;
     }
     let moe_cache_active = crate::runtime::auto_moe_cache_fit_active();
-    // Under `-cmoe` + LRFU MoE caching, parallel block drafters (DFlash/DFlash2)
-    // thrash host experts and slow down decode; only sequential MTP is eligible.
-    let allow_block = !moe_cache_active && (use_gpu || cpu_block_drafters_enabled_here());
-    let Some(draft_path) = speculative_companion_path(model_path, allow_block) else {
+    let is_moe = model_is_moe(target_model);
+    let cpu_block = cpu_block_drafters_enabled_here();
+    let env_prefer_block = std::env::var("GREENCUBE_MTP_PREFER_BLOCK").ok();
+    let allow_block = prefer_block_drafter_for_model(
+        is_moe,
+        moe_cache_active,
+        use_gpu,
+        cpu_block,
+        env_prefer_block.as_deref(),
+    );
+    // On sparse MoEs with built-in NextN MTP (e.g. Qwen 4 35B-A3B), prefer the zero-VRAM
+    // built-in NextN MTP over external wide DFlash unless explicitly overridden.
+    if is_moe && target_model.n_layer_nextn() > 0 && !allow_block {
+        log::info!(
+            "Using built-in NextN MTP ({} layer(s)) on sparse MoE instead of external block drafter",
+            target_model.n_layer_nextn()
+        );
+        return;
+    }
+    // Prefer sequential MTP on sparse MoEs; if no sequential MTP companion exists on disk
+    // and we are not under `-cmoe`, fall back to a block drafter (guarded by BlockDraftGate).
+    let Some(draft_path) = speculative_companion_path(model_path, allow_block)
+        .or_else(|| {
+            (!allow_block && !moe_cache_active && (use_gpu || cpu_block))
+                .then(|| speculative_companion_path(model_path, true))
+                .flatten()
+        })
+    else {
         return;
     };
     let draft_kind = llama_cpp_2::speculative::SpeculativeKind::infer_from_gguf(&draft_path);
     let allowed = draft_kind.needs_mtp_context()
-        || (!moe_cache_active && (use_gpu || (allow_block && draft_kind.is_block_drafter())));
+        || (!moe_cache_active && (use_gpu || (cpu_block && draft_kind.is_block_drafter())));
     if !allowed {
         log::info!(
             "Skipping speculative drafter {} ({}) (use_gpu={use_gpu}, moe_cache={moe_cache_active})",
@@ -3431,7 +3487,6 @@ fn decide_quantized_kv(
     processor_only: bool,
     fit_kv: crate::runtime::FitKvMode,
     is_integrated: bool,
-    compact_kv_arch: bool,
     is_discrete_amd_vulkan: bool,
     card_window: Option<u32>,
     avail_gb: u64,
@@ -3458,13 +3513,10 @@ fn decide_quantized_kv(
         crate::runtime::FitKvMode::F16 => return false,
         crate::runtime::FitKvMode::Auto => {}
     }
-    // Integrated laptop GPUs (shared system memory):
-    // - Compact-KV SWA/hybrid architectures (Gemma 4, Qwen 3.5, LFM 2.5) already use
-    //   4-8x smaller KV caches; F16 + FA ON wins +63% prefill and +4% decode on Intel
-    //   Vulkan iGPU when Rung 1 fits (tight RAM still falls back to Rung 2 Q8_0 lock).
-    // - Full-attention architectures use Q8_0 + FA ON to cut bandwidth and double context.
+    // Integrated laptop GPUs (shared system memory): Q8_0 + FA ON cuts memory bandwidth in half,
+    // wins +13% on Gemma 4 E4B MTP chat and 2x faster Qwen 3.5 4B code TTFT, and gives 3x context.
     if is_integrated {
-        return !compact_kv_arch;
+        return true;
     }
     // Discrete non-NVIDIA Vulkan (AMD RX cards): F16 + FA OFF wins when dedicated VRAM fits.
     if is_discrete_amd_vulkan {
@@ -3486,9 +3538,6 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
     let is_cuda =
         crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
     let is_integrated = !processor_only && !is_cuda && graphics_is_integrated();
-    let compact_kv_arch = model
-        .meta_val_str("general.architecture")
-        .is_ok_and(|arch| crate::runtime::arch_prefers_f16_kv_on_igpu(&arch));
     let is_discrete_amd_vulkan = !processor_only && crate::runtime::is_discrete_amd_vulkan();
     let card_window = crate::runtime::window_on_card();
 
@@ -3519,7 +3568,6 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
         processor_only,
         fit_kv,
         is_integrated,
-        compact_kv_arch,
         is_discrete_amd_vulkan,
         card_window,
         avail_gb,
@@ -7249,7 +7297,6 @@ mod tests {
             false,
             FitKvMode::Q8_0,
             false,
-            false,
             true,
             Some(16_384),
             40,
@@ -7261,43 +7308,16 @@ mod tests {
             false,
             FitKvMode::F16,
             false,
-            false,
             true,
             Some(4_096),
             2,
         ));
-        // FitKvMode::Auto preserves hardware-aware defaults:
-        // - full-attention iGPU -> Q8_0
-        // - compact-KV SWA/hybrid iGPU (Gemma 4 / Qwen 3.5) -> F16 (+63% prefill), unless Rung 2 locked Q8_0
-        // - roomy AMD -> F16
+        // FitKvMode::Auto preserves hardware-aware defaults: iGPU -> Q8_0, roomy AMD -> F16.
         assert!(decide_quantized_kv(
             None,
             true,
             false,
             FitKvMode::Auto,
-            true,
-            false,
-            false,
-            None,
-            10,
-        ));
-        assert!(!decide_quantized_kv(
-            None,
-            true,
-            false,
-            FitKvMode::Auto,
-            true,
-            true,
-            false,
-            None,
-            10,
-        ));
-        assert!(decide_quantized_kv(
-            None,
-            true,
-            false,
-            FitKvMode::Q8_0,
-            true,
             true,
             false,
             None,
@@ -7308,7 +7328,6 @@ mod tests {
             true,
             false,
             FitKvMode::Auto,
-            false,
             false,
             true,
             Some(32_768),
@@ -7322,7 +7341,6 @@ mod tests {
             FitKvMode::Q8_0,
             true,
             false,
-            false,
             Some(8_192),
             4,
         ));
@@ -7332,7 +7350,6 @@ mod tests {
             true,
             false,
             FitKvMode::Q8_0,
-            false,
             false,
             true,
             Some(16_384),
@@ -7345,13 +7362,18 @@ mod tests {
             true,
             FitKvMode::Q8_0,
             false,
-            false,
             true,
             Some(16_384),
             40,
         ));
         // An NVIDIA card keeps the long window, whichever engine it runs on.
-        assert!(decide_quantized_kv(None, true, false, FitKvMode::Auto, false, false, false, Some(131_072), 40));
+        assert!(decide_quantized_kv(None, true, false, FitKvMode::Auto, false, false, Some(131_072), 40));
+        // Sparse MoE drafter policy: prefer sequential MTP over wide DFlash on sparse MoEs,
+        // keep DFlash #1 on dense models, and respect GREENCUBE_MTP_PREFER_BLOCK overrides.
+        assert!(prefer_block_drafter_for_model(false, false, true, false, None));
+        assert!(!prefer_block_drafter_for_model(true, false, true, false, None));
+        assert!(prefer_block_drafter_for_model(true, false, true, false, Some("1")));
+        assert!(!prefer_block_drafter_for_model(true, true, true, false, Some("1")));
         // MTP placement gate honours the ladder's gpu_mtp_allowed decision,
         // skips cross-device CPU MTP when target is on GPU, and keeps the helper
         // beside an engine that runs on the processor.
