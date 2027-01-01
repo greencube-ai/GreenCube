@@ -1,6 +1,7 @@
 #include "wrapper_common.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -397,7 +398,8 @@ extern "C" struct llama_rs_mtp_speculative * llama_rs_speculative_init_ex(
         wrapper->params.draft.p_min = p_min;
         wrapper->batch = common_batch(ctx_tgt);
 
-        wrapper->spec = common_speculative_init(wrapper->params, 1);
+        const uint32_t n_seq = std::max<uint32_t>(1, llama_n_seq_max(ctx_dft));
+        wrapper->spec = common_speculative_init(wrapper->params, n_seq);
         if (!wrapper->spec) {
             return nullptr;
         }
@@ -536,6 +538,227 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_accept(
 
     try {
         common_speculative_accept(spec->spec, LLAMA_RS_MTP_SEQ_ID, n_accepted);
+        spec->last_draft_len = 0;
+        spec->draft_pending = false;
+        return LLAMA_RS_STATUS_OK;
+    } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+namespace {
+
+struct tree_cand {
+    llama_token id = -1;
+    float logit = -1e30f;
+    float prob = 0.0f;
+};
+
+// Fast exact top-3 softmax over logits without allocating or calling expf() on the 99.9% tail.
+static void top3_softmax_from_logits(const float * logits, int32_t n_vocab, tree_cand out[3], int & n_out) {
+    n_out = 0;
+    if (!logits || n_vocab <= 0) {
+        return;
+    }
+    tree_cand top[3];
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float x = logits[v];
+        if (x > top[2].logit) {
+            if (x > top[0].logit) {
+                top[2] = top[1];
+                top[1] = top[0];
+                top[0] = { v, x, 0.0f };
+            } else if (x > top[1].logit) {
+                top[2] = top[1];
+                top[1] = { v, x, 0.0f };
+            } else {
+                top[2] = { v, x, 0.0f };
+            }
+        }
+    }
+    const float max_l = top[0].logit;
+    const float cutoff = max_l - 18.0f;
+    double sum = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float x = logits[v];
+        if (x > cutoff) {
+            sum += std::exp((double) (x - max_l));
+        }
+    }
+    const double inv_sum = sum > 0.0 ? (1.0 / sum) : 0.0;
+    for (int k = 0; k < 3; ++k) {
+        if (top[k].id >= 0) {
+            top[k].prob = (float) (std::exp((double) (top[k].logit - max_l)) * inv_sum);
+            out[n_out++] = top[k];
+        }
+    }
+}
+
+} // namespace
+
+extern "C" llama_rs_status llama_rs_mtp_speculative_draft_tree(
+    struct llama_rs_mtp_speculative * spec,
+    llama_pos n_past,
+    llama_token id_last,
+    int32_t max_depth,
+    int32_t max_nodes,
+    int32_t max_leaves,
+    float branch_p_thresh,
+    float min_branch_p,
+    struct llama_rs_tree_node * out_nodes,
+    size_t out_nodes_capacity,
+    size_t * out_nodes_count) {
+    if (!spec || !spec->spec || !out_nodes || !out_nodes_count || n_past < 0 ||
+        max_depth <= 0 || max_nodes <= 0 || max_leaves <= 0) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    *out_nodes_count = 0;
+
+    try {
+        struct llama_context * ctx_tgt = spec->params.draft.ctx_tgt;
+        struct llama_context * ctx_dft = spec->params.draft.ctx_dft;
+        if (!ctx_tgt || !ctx_dft) {
+            return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+        }
+        const struct llama_model * model_tgt = llama_get_model(ctx_tgt);
+        const struct llama_model * model_dft = llama_get_model(ctx_dft);
+        const int32_t n_embd = llama_model_n_embd_nextn(model_tgt);
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
+        const int32_t seq_cap = (int32_t) llama_n_seq_max(ctx_dft);
+        if (n_embd <= 0 || n_vocab <= 0 || seq_cap <= 0) {
+            return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+        }
+        const int32_t leaf_cap = std::min(max_leaves, seq_cap);
+        const int32_t node_cap = std::min<int32_t>(max_nodes, (int32_t) out_nodes_capacity);
+
+        std::vector<uint8_t> state_bytes;
+        if (!common_speculative_get_state(spec->spec, LLAMA_RS_MTP_SEQ_ID, state_bytes) ||
+            state_bytes.size() != (size_t) n_embd * sizeof(float)) {
+            return LLAMA_RS_STATUS_EXCEPTION;
+        }
+
+        struct frontier_item {
+            int32_t node_idx; // -1 for root
+            llama_token token;
+            float cum_p;
+            std::vector<float> h;
+        };
+
+        std::vector<frontier_item> frontier;
+        frontier.reserve((size_t) leaf_cap);
+        {
+            frontier_item root;
+            root.node_idx = -1;
+            root.token = id_last;
+            root.cum_p = 1.0f;
+            root.h.resize((size_t) n_embd);
+            std::memcpy(root.h.data(), state_bytes.data(), state_bytes.size());
+            frontier.push_back(std::move(root));
+        }
+
+        common_batch dft_batch(ctx_dft);
+        int32_t n_nodes = 0;
+        int32_t n_leaves = 1; // root starts as 1 active branch
+
+        for (int32_t d = 0; d < max_depth && !frontier.empty() && n_nodes < node_cap; ++d) {
+            const int32_t f_count = std::min<int32_t>((int32_t) frontier.size(), leaf_cap);
+            dft_batch.clear();
+            std::vector<int32_t> batch_rows((size_t) f_count, -1);
+            for (int32_t k = 0; k < f_count; ++k) {
+                // Distinct seq_id = k isolates sibling frontier nodes while all read the shared prefix at n_past.
+                const int32_t row = dft_batch.add(frontier[k].token, n_past, (llama_seq_id) k, true);
+                dft_batch.set_embd_state(row, { frontier[k].h.data(), 1, (size_t) n_embd });
+                batch_rows[k] = row;
+            }
+            if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, dft_batch.get()) != 0) {
+                break;
+            }
+
+            std::vector<frontier_item> next_frontier;
+            next_frontier.reserve((size_t) leaf_cap);
+
+            // Depth-dependent entropy threshold: branch freely at depth 0, more conservatively at depth 1,
+            // and stay purely linear at depth >= 2 so leaf count stays compact.
+            const float p_thresh = (d == 0) ? branch_p_thresh : (d == 1 ? std::min(branch_p_thresh, 0.65f) : 0.0f);
+            const float min_p = (d == 0) ? min_branch_p : std::max(min_branch_p, 0.12f);
+
+            for (int32_t k = 0; k < f_count && n_nodes < node_cap; ++k) {
+                const float * logits = llama_get_logits_ith(ctx_dft, batch_rows[k]);
+                const float * h_out = llama_get_embeddings_nextn_ith(ctx_dft, batch_rows[k]);
+                if (!logits || !h_out) {
+                    continue;
+                }
+                tree_cand cands[3];
+                int n_cands = 0;
+                top3_softmax_from_logits(logits, n_vocab, cands, n_cands);
+                if (n_cands <= 0) {
+                    continue;
+                }
+
+                // Always emit child #0 (greedy continuation — keeps leaf 0 as exact greedy path).
+                const int32_t idx0 = n_nodes++;
+                out_nodes[idx0] = { cands[0].id, frontier[k].node_idx, d + 1, cands[0].prob };
+                if (d + 1 < max_depth) {
+                    frontier_item child0;
+                    child0.node_idx = idx0;
+                    child0.token = cands[0].id;
+                    child0.cum_p = frontier[k].cum_p * cands[0].prob;
+                    child0.h.assign(h_out, h_out + n_embd);
+                    next_frontier.push_back(std::move(child0));
+                }
+
+                // Entropy-gated sibling branch #1 (top-2 candidate when top-1 is uncertain).
+                if (d <= 1 && n_cands >= 2 && n_nodes < node_cap && n_leaves < leaf_cap &&
+                    cands[0].prob < p_thresh && cands[1].prob >= min_p) {
+                    const int32_t idx1 = n_nodes++;
+                    n_leaves++;
+                    out_nodes[idx1] = { cands[1].id, frontier[k].node_idx, d + 1, cands[1].prob };
+                    if (d + 1 < max_depth) {
+                        frontier_item child1;
+                        child1.node_idx = idx1;
+                        child1.token = cands[1].id;
+                        child1.cum_p = frontier[k].cum_p * cands[1].prob;
+                        child1.h.assign(h_out, h_out + n_embd);
+                        next_frontier.push_back(std::move(child1));
+                    }
+                }
+            }
+
+            frontier = std::move(next_frontier);
+        }
+
+        *out_nodes_count = (size_t) n_nodes;
+        return LLAMA_RS_STATUS_OK;
+    } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+extern "C" llama_rs_status llama_rs_mtp_speculative_sync_row(
+    struct llama_rs_mtp_speculative * spec,
+    int32_t winning_batch_row) {
+    if (!spec || !spec->spec || winning_batch_row < 0) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    try {
+        struct llama_context * ctx_tgt = spec->params.draft.ctx_tgt;
+        if (!ctx_tgt) {
+            return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+        }
+        const int32_t n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_tgt));
+        if (n_embd <= 0) {
+            return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+        }
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        std::vector<uint8_t> state_bytes(row_bytes);
+        if (!llama_get_embeddings_nextn_rows(ctx_tgt, winning_batch_row, 1, reinterpret_cast<float *>(state_bytes.data()))) {
+            const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, winning_batch_row);
+            if (!h) {
+                return LLAMA_RS_STATUS_EXCEPTION;
+            }
+            std::memcpy(state_bytes.data(), h, row_bytes);
+        }
+        common_speculative_set_state(spec->spec, LLAMA_RS_MTP_SEQ_ID, state_bytes);
         spec->last_draft_len = 0;
         spec->draft_pending = false;
         return LLAMA_RS_STATUS_OK;

@@ -349,6 +349,83 @@ impl<'model> MtpSpeculative<'model> {
         };
         status_to_result(status)
     }
+
+    /// Draft an entropy-gated branching tree for shared-KV MTP models (e.g. Gemma 4 MTP).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree(
+        &mut self,
+        n_past: i32,
+        id_last: LlamaToken,
+        max_depth: usize,
+        max_nodes: usize,
+        max_leaves: usize,
+        branch_p_thresh: f32,
+        min_branch_p: f32,
+    ) -> Result<Vec<TreeDraftNode>, MtpSpeculativeError> {
+        if n_past < 0 || max_depth == 0 || max_nodes == 0 || max_leaves == 0 {
+            return Ok(Vec::new());
+        }
+        let mut raw_nodes = vec![
+            llama_cpp_sys_2::llama_rs_tree_node {
+                token: 0,
+                parent_idx: -1,
+                depth: 0,
+                prob: 0.0,
+            };
+            max_nodes
+        ];
+        let mut out_len = 0_usize;
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_draft_tree(
+                self.raw.as_mut_ptr(),
+                n_past,
+                id_last.0,
+                max_depth as i32,
+                max_nodes as i32,
+                max_leaves as i32,
+                branch_p_thresh,
+                min_branch_p,
+                raw_nodes.as_mut_ptr(),
+                raw_nodes.len(),
+                &raw mut out_len,
+            )
+        };
+        status_to_result(status)?;
+        raw_nodes.truncate(out_len);
+        Ok(raw_nodes
+            .into_iter()
+            .map(|n| TreeDraftNode {
+                token: LlamaToken(n.token),
+                parent_idx: n.parent_idx,
+                depth: n.depth,
+                prob: n.prob,
+            })
+            .collect())
+    }
+
+    /// Align MTP's pending hidden state to the exact winning target batch row after tree verification.
+    pub fn sync_row(&mut self, winning_batch_row: i32) -> Result<(), MtpSpeculativeError> {
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_sync_row(
+                self.raw.as_mut_ptr(),
+                winning_batch_row,
+            )
+        };
+        status_to_result(status)
+    }
+}
+
+/// One node in an entropy-gated speculative draft tree (root is implicit at `parent_idx == -1`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TreeDraftNode {
+    /// Draft token proposed at this tree node.
+    pub token: LlamaToken,
+    /// Index into the returned node slice for this node's parent, or `-1` if child of root.
+    pub parent_idx: i32,
+    /// Distance from root (`1..=max_depth`).
+    pub depth: i32,
+    /// Draft softmax probability of this token given its parent.
+    pub prob: f32,
 }
 
 impl MtpSpeculative<'_> {

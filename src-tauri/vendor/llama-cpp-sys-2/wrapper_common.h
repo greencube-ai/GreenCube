@@ -124,6 +124,34 @@ llama_rs_status llama_rs_mtp_speculative_accept(
     struct llama_rs_mtp_speculative * spec,
     uint16_t n_accepted);
 
+/* Single node in an entropy-gated speculative draft tree (root = id_last is implicit at parent_idx = -1). */
+struct llama_rs_tree_node {
+    llama_token token;
+    int32_t parent_idx; /* -1 = child of root, otherwise 0..i-1 */
+    int32_t depth;      /* 1..max_depth */
+    float prob;         /* draft softmax probability of this token given parent */
+};
+
+/* Draft an entropy-gated branching tree for shared-KV MTP models (e.g. Gemma 4 MTP).
+ * Caller must ensure sequences 0..max_leaves-1 share the prefix in target_ctx before calling. */
+llama_rs_status llama_rs_mtp_speculative_draft_tree(
+    struct llama_rs_mtp_speculative * spec,
+    llama_pos n_past,
+    llama_token id_last,
+    int32_t max_depth,
+    int32_t max_nodes,
+    int32_t max_leaves,
+    float branch_p_thresh,
+    float min_branch_p,
+    struct llama_rs_tree_node * out_nodes,
+    size_t out_nodes_capacity,
+    size_t * out_nodes_count);
+
+/* Sync MTP pending hidden state to the exact winning target batch row after tree verification. */
+llama_rs_status llama_rs_mtp_speculative_sync_row(
+    struct llama_rs_mtp_speculative * spec,
+    int32_t winning_batch_row);
+
 /*
  * OpenAI-style chat on the model's own template, for the local server that coding
  * agents connect to. llama.cpp's own chat code renders the request (tools included)

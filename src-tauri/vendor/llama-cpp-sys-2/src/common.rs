@@ -137,6 +137,35 @@ extern "C" {
         n_accepted: u16,
     ) -> llama_rs_status;
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct llama_rs_tree_node {
+    pub token: llama_token,
+    pub parent_idx: i32,
+    pub depth: i32,
+    pub prob: f32,
+}
+extern "C" {
+    pub fn llama_rs_mtp_speculative_draft_tree(
+        spec: *mut llama_rs_mtp_speculative,
+        n_past: llama_pos,
+        id_last: llama_token,
+        max_depth: i32,
+        max_nodes: i32,
+        max_leaves: i32,
+        branch_p_thresh: f32,
+        min_branch_p: f32,
+        out_nodes: *mut llama_rs_tree_node,
+        out_nodes_capacity: usize,
+        out_nodes_count: *mut usize,
+    ) -> llama_rs_status;
+}
+extern "C" {
+    pub fn llama_rs_mtp_speculative_sync_row(
+        spec: *mut llama_rs_mtp_speculative,
+        winning_batch_row: i32,
+    ) -> llama_rs_status;
+}
 extern "C" {
     pub fn llama_rs_string_free(ptr: *mut ::std::os::raw::c_char);
 }

@@ -3654,12 +3654,28 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
     model: &'a LlamaModel,
     n_ctx: u32,
 ) -> Result<(LlamaContext<'a>, u32, bool)> {
+    new_context_with_fallback_seqs(backend, model, n_ctx, None)
+}
+
+fn new_context_with_fallback_seqs<'a>(
+    backend: &LlamaBackend,
+    model: &'a LlamaModel,
+    n_ctx: u32,
+    tree_seqs: Option<u32>,
+) -> Result<(LlamaContext<'a>, u32, bool)> {
+    let apply_tree_seqs = |params: LlamaContextParams| -> LlamaContextParams {
+        match tree_seqs.filter(|&n| n > 1) {
+            Some(n) => params.with_kv_unified(true).with_n_seq_max(n),
+            None => params,
+        }
+    };
     let mut failed_q8_initial: Option<u32> = None;
     if should_use_quantized_kv(model) {
         let initial_q = build_ctx_params_inner(n_ctx, true, false).1;
         failed_q8_initial = Some(initial_q);
         for requested in context_window_ladder(initial_q) {
             let (q_params, q_window) = build_ctx_params(requested, true);
+            let q_params = apply_tree_seqs(q_params);
             match model.new_context(backend, q_params) {
                 Ok(ctx) => {
                     log::info!("Inference context: Q8_0 KV cache, window {q_window} tokens");
@@ -3674,6 +3690,7 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                             "Quantized KV context failed at window {q_window} with auto MoE cache ({err}); stepping MoE cache down to {next_cache} MiB and retrying full window"
                         );
                         let (retry_params, retry_window) = build_ctx_params(requested, true);
+                        let retry_params = apply_tree_seqs(retry_params);
                         if let Ok(ctx) = model.new_context(backend, retry_params) {
                             log::info!("Inference context: Q8_0 KV cache, window {retry_window} tokens (MoE cache {next_cache} MiB)");
                             note_answer_window(n_ctx, retry_window);
@@ -3723,6 +3740,7 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
     let f16_start = f16_fallback_start(n_ctx, max_safe_f16_context, failed_q8_initial);
     for requested in context_window_ladder(f16_start) {
         let (f_params, f_window) = build_ctx_params(requested, false);
+        let f_params = apply_tree_seqs(f_params);
         match model.new_context(backend, f_params) {
             Ok(ctx) => {
                 log::info!("Inference context: F16 KV cache, window {f_window} tokens");
@@ -3737,6 +3755,7 @@ pub(crate) fn new_context_with_fallback_ex<'a>(
                         "F16 context failed at window {f_window} with auto MoE cache ({err}); stepping MoE cache down to {next_cache} MiB and retrying full window"
                     );
                     let (retry_params, retry_window) = build_ctx_params(requested, false);
+                    let retry_params = apply_tree_seqs(retry_params);
                     if let Ok(ctx) = model.new_context(backend, retry_params) {
                         log::info!("Inference context: F16 KV cache, window {retry_window} tokens (MoE cache {next_cache} MiB)");
                         note_answer_window(n_ctx, retry_window);
@@ -5764,78 +5783,94 @@ where
                 // RESIDENT_CONTEXT before `model` or any companion MTP draft model
                 // is freed; when false, `handle` is dropped before this function returns.
                 let static_model: &'static LlamaModel = unsafe { &*(model as *const LlamaModel) };
-                let (ctx, mut w, mut actual_qkv) = new_context_with_fallback_ex(backend, static_model, n_ctx)?;
-                let handle = if has_matching_mtp && use_resident {
-                    // SAFETY: `MTP_DRAFT_MODEL` stores a boxed LlamaModel whose heap address
-                    // stays fixed until `clear_mtp_draft_model()`, which drops `RESIDENT_CONTEXT` first.
-                    let draft_info: Option<(*const LlamaModel, bool, llama_cpp_2::speculative::SpeculativeKind)> = mtp_draft_slot()
-                        .lock()
-                        .ok()
-                        .and_then(|s| {
-                            s.as_ref()
-                                .filter(|d| d.target_model_sig == model_sig)
-                                .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
-                        })
-                        .or_else(|| {
-                            has_builtin_mtp.then_some((
-                                static_model as *const LlamaModel,
-                                !want_cpu,
-                                llama_cpp_2::speculative::SpeculativeKind::Mtp,
-                            ))
-                        });
-                    if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
-                        let static_draft: &'static LlamaModel = unsafe { &*ptr };
-                        let target_ctx_len = ctx.n_ctx();
-                        // Only the ceiling, the same for every computer: `DraftDepth`
-                        // finds the best depth below it while writing (block drafters
-                        // run their full trained block in one parallel pass).
-                        let base_n_max = crate::engine_tuning::helper_depth()
-                            .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
-                            .unwrap_or(DEEPEST_DRAFT);
-                        let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
-                        let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
-                        let full_prefill_batch =
-                            draft_kind.needs_mtp_context() && model.n_layer_nextn() > 0;
-                        let draft_params = helper_params_for_kind(
-                            draft_params,
-                            target_ctx_len,
-                            draft_on_gpu,
-                            draft_kind,
-                            n_max,
-                            full_prefill_batch,
-                        );
-                        // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
-                        // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
-                        // all read target layer state or shared tensors from `ctx_other`.
-                        match static_draft.new_context_with_ctx_other(backend, draft_params, &ctx) {
-                            Ok(draft_ctx) => {
-                                let mtp_params = llama_cpp_2::speculative::MtpSpeculativeParams {
-                                    n_max,
-                                    n_min: 0,
-                                    p_min: 0.0,
-                                };
-                                match llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, draft_kind, mtp_params) {
-                                    Ok(mtp) => {
-                                        log::info!("Speculative context initialized (kind={}, n_max={n_max}, window={w})", draft_kind.label());
-                                        ResidentHandle::Mtp(mtp)
-                                    }
-                                    Err(e) => {
-                                        log::warn!("Speculative init failed (kind={}, err={e}); using plain decode", draft_kind.label());
-                                        let (fallback_ctx, fb_w, fb_qkv) =
-                                            new_context_with_fallback_ex(backend, static_model, w)?;
-                                        w = fb_w;
-                                        actual_qkv = fb_qkv;
-                                        ResidentHandle::Plain(fallback_ctx)
-                                    }
+                let draft_info: Option<(*const LlamaModel, bool, llama_cpp_2::speculative::SpeculativeKind)> =
+                    if has_matching_mtp && use_resident {
+                        mtp_draft_slot()
+                            .lock()
+                            .ok()
+                            .and_then(|s| {
+                                s.as_ref()
+                                    .filter(|d| d.target_model_sig == model_sig)
+                                    .map(|d| ((&*d.draft_model) as *const LlamaModel, d.on_gpu, d.kind))
+                            })
+                            .or_else(|| {
+                                has_builtin_mtp.then_some((
+                                    static_model as *const LlamaModel,
+                                    !want_cpu,
+                                    llama_cpp_2::speculative::SpeculativeKind::Mtp,
+                                ))
+                            })
+                    } else {
+                        None
+                    };
+                // Shared-KV MTP (e.g. Gemma 4 E2B/E4B/12B/26B) supports zero-copy coupled-sequence
+                // speculative tree verification when allocated with `kv_unified = true, n_seq_max = 4`.
+                let want_tree_seqs = draft_info.and_then(|(_, _, kind)| {
+                    (crate::speculative_tree::spec_tree_enabled()
+                        && kind.needs_mtp_context()
+                        && !draft_has_own_kv(kind, model.n_layer_nextn())
+                        && can_rewind(model))
+                    .then_some(crate::speculative_tree::SPEC_TREE_MAX_LEAVES)
+                });
+                let (ctx, mut w, mut actual_qkv) =
+                    new_context_with_fallback_seqs(backend, static_model, n_ctx, want_tree_seqs)?;
+                let handle = if let Some((ptr, draft_on_gpu, draft_kind)) = draft_info {
+                    let static_draft: &'static LlamaModel = unsafe { &*ptr };
+                    let target_ctx_len = ctx.n_ctx();
+                    // Only the ceiling, the same for every computer: `DraftDepth`
+                    // finds the best depth below it while writing (block drafters
+                    // run their full trained block in one parallel pass).
+                    let base_n_max = crate::engine_tuning::helper_depth()
+                        .filter(|n| (1..=DEEPEST_DRAFT).contains(n))
+                        .unwrap_or(DEEPEST_DRAFT);
+                    let n_max = effective_speculative_n_max(base_n_max, crate::runtime::auto_moe_cache_mib());
+                    let (draft_params, _) = build_ctx_params_inner(target_ctx_len, actual_qkv, false);
+                    let full_prefill_batch =
+                        draft_kind.needs_mtp_context() && model.n_layer_nextn() > 0;
+                    let mut draft_params = helper_params_for_kind(
+                        draft_params,
+                        target_ctx_len,
+                        draft_on_gpu,
+                        draft_kind,
+                        n_max,
+                        full_prefill_batch,
+                    );
+                    if let Some(seqs) = want_tree_seqs {
+                        draft_params = draft_params.with_kv_unified(true).with_n_seq_max(seqs);
+                    }
+                    // Pass `ctx_other = &ctx` for every speculative kind (matching llama.cpp's
+                    // `common_speculative_init_result`): DFlash, DFlash2, EAGLE-3, and Gemma 4 MTP
+                    // all read target layer state or shared tensors from `ctx_other`.
+                    match static_draft.new_context_with_ctx_other(backend, draft_params, &ctx) {
+                        Ok(draft_ctx) => {
+                            let mtp_params = llama_cpp_2::speculative::MtpSpeculativeParams {
+                                n_max,
+                                n_min: 0,
+                                p_min: 0.0,
+                            };
+                            match llama_cpp_2::speculative::MtpSpeculative::new_with_kind(ctx, draft_ctx, draft_kind, mtp_params) {
+                                Ok(mtp) => {
+                                    log::info!(
+                                        "Speculative context initialized (kind={}, n_max={n_max}, window={w}, tree_seqs={})",
+                                        draft_kind.label(),
+                                        want_tree_seqs.unwrap_or(1),
+                                    );
+                                    ResidentHandle::Mtp(mtp)
+                                }
+                                Err(e) => {
+                                    log::warn!("Speculative init failed (kind={}, err={e}); using plain decode", draft_kind.label());
+                                    let (fallback_ctx, fb_w, fb_qkv) =
+                                        new_context_with_fallback_ex(backend, static_model, w)?;
+                                    w = fb_w;
+                                    actual_qkv = fb_qkv;
+                                    ResidentHandle::Plain(fallback_ctx)
                                 }
                             }
-                            Err(e) => {
-                                log::warn!("MTP draft context init failed ({e}); using plain decode");
-                                ResidentHandle::Plain(ctx)
-                            }
                         }
-                    } else {
-                        ResidentHandle::Plain(ctx)
+                        Err(e) => {
+                            log::warn!("MTP draft context init failed ({e}); using plain decode");
+                            ResidentHandle::Plain(ctx)
+                        }
                     }
                 } else {
                     ResidentHandle::Plain(ctx)
@@ -6187,12 +6222,23 @@ where
     let mut pld_index = pld_on.then(|| PromptLookupIndex::new(read_tokens.len()));
     let is_cuda =
         crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
-    let want_gpu_sampler = should_attach_gpu_sampler(
-        gpu_backend_sampling_enabled(),
-        want_cpu,
-        sampler.with_grammar.is_some(),
-        sampler.has_penalties,
+    let has_tree_ctx = matches!(
+        &handle,
+        ResidentHandle::Mtp(mtp)
+            if crate::speculative_tree::spec_tree_enabled()
+                && !mtp.kind().is_block_drafter()
+                && mtp.kind().needs_mtp_context()
+                && !draft_has_own_kv(mtp.kind(), model.n_layer_nextn())
+                && can_rewind(model)
+                && mtp.target_context().n_seq_max() > 1
     );
+    let want_gpu_sampler = !has_tree_ctx
+        && should_attach_gpu_sampler(
+            gpu_backend_sampling_enabled(),
+            want_cpu,
+            sampler.with_grammar.is_some(),
+            sampler.has_penalties,
+        );
     // Pick the first token from prefill logits BEFORE attaching the backend sampler
     // (prefill ran with no backend sampler attached, so raw logits are ready at idx -1).
     let mut first_token = Some(sampler.pick_ith(handle.target_ctx(), -1));
@@ -6224,17 +6270,33 @@ where
         };
         let deepest = raw_deepest.min(step_back_cap);
         let pld_max = prompt_lookup_max_draft(can_rewind(model), n_rs_seq);
-        let mut verify_batch = LlamaBatch::new(raw_deepest.max(pld_max) + 1, 1);
+        let is_block_drafter = mtp.kind().is_block_drafter();
+        let is_moe = model_is_moe(model);
+        let is_integrated = !want_cpu && !is_cuda && graphics_is_integrated();
+        let tree_active = crate::speculative_tree::spec_tree_enabled()
+            && !is_block_drafter
+            && mtp.kind().needs_mtp_context()
+            && !draft_has_own_kv(mtp.kind(), model.n_layer_nextn())
+            && can_rewind(model)
+            && mtp.target_context().n_seq_max() > 1;
+        let verify_max_seqs = if tree_active {
+            mtp.target_context().n_seq_max() as usize
+        } else {
+            1
+        };
+        let tree_max_nodes = if tree_active { 12 } else { 0 };
+        let mut verify_batch =
+            LlamaBatch::new(raw_deepest.max(pld_max).max(tree_max_nodes) + 1, verify_max_seqs);
         let mut accepted_batch = LlamaBatch::new(pld_max + 1, 1);
         let mut drafted_total = 0usize;
         let mut accepted_total = 0usize;
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
+        let mut tree_steps_total = 0usize;
+        let mut tree_branch_saves_total = 0usize;
         // Parallel block drafters (DFlash/DFlash2/DSpark/LiliCorr) use `BlockDraftGate`
         // (OFF vs HALF_BLOCK on MoE/CPU/non-CUDA vs FULL_BLOCK) instead of DraftDepth's
         // sequential 1->2->3 ladder, unless `GREENCUBE_MTP_N_MAX` forces a fixed depth.
-        let is_block_drafter = mtp.kind().is_block_drafter();
-        let is_moe = model_is_moe(model);
         let half_slice = should_use_half_block_dflash(is_moe, want_cpu, is_cuda);
         let fixed_depth = std::env::var_os("GREENCUBE_MTP_N_MAX").is_some();
         let learned = DRAFT_DEPTH.lock().ok().and_then(|mut learned| learned.take());
@@ -6329,6 +6391,7 @@ where
             }
             let mut silent_guess = None;
             let mut target_guesses = deepest;
+            let mut tree_draft_timed = false;
             let t_draft = profile_step.then(std::time::Instant::now);
             let raw_draft = if using_pld {
                 pld_draft
@@ -6341,37 +6404,198 @@ where
                     depth.next()
                 };
                 target_guesses = guesses;
-                if guesses == 0 && !is_block_drafter && depth.wants_silent_guess() {
-                    let guess = mtp.draft(n_cur, next_token, &read_tokens, 1).unwrap_or_default();
-                    silent_guess = guess.first().copied();
-                }
-                if guesses == 0 {
-                    Vec::new()
-                } else if is_block_drafter && draft_kv_stale {
-                    // Safety guard: never draft from a stale draft KV cache; let this
-                    // step run `mtp.process` to re-seed `ctx_dft` cleanly first.
-                    Vec::new()
-                } else {
-                    let drafted = mtp
-                        .draft(n_cur, next_token, &read_tokens, guesses.min(rem_after))
-                        .unwrap_or_default();
-                    if is_block_drafter {
-                        // DFlash/DFlash2/DSpark/LiliCorr write their temporary noise block at
-                        // `n_cur..` into `ctx_dft`'s KV cache during `draft()`. Clear those
-                        // noise slots before `process(&verify_batch)` injects real target
-                        // features starting at `n_cur` (otherwise llama_batch_allocr rejects
-                        // non-consecutive positions).
-                        let _ = mtp
-                            .draft_context_mut()
-                            .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
+                if tree_active && guesses >= 2 && rem_after >= 2 {
+                    let (max_nodes, max_leaves) = crate::speculative_tree::tree_spec_budget(
+                        is_moe,
+                        is_integrated,
+                        want_cpu,
+                        guesses,
+                    );
+                    let max_nodes = max_nodes.min(tree_max_nodes);
+                    let max_leaves = max_leaves.min(verify_max_seqs);
+                    if max_leaves > 1 {
+                        // Zero-copy bitmask copy in kv_unified so frontier nodes 0..max_leaves-1
+                        // share the frozen target prefix without duplicating KV cells.
+                        for s in 1..max_leaves as i32 {
+                            let _ = mtp.target_context_mut().kv_cache_seq_cp(0, s, None, None);
+                        }
+                        let tree_nodes = mtp
+                            .draft_tree(
+                                n_cur,
+                                next_token,
+                                guesses.min(rem_after),
+                                max_nodes,
+                                max_leaves,
+                                crate::speculative_tree::SPEC_TREE_BRANCH_P_THRESH,
+                                crate::speculative_tree::SPEC_TREE_MIN_BRANCH_P,
+                            )
+                            .unwrap_or_default();
+                        tree_draft_timed = true;
+                        if let Some(t) = t_draft {
+                            prof_draft_us += t.elapsed().as_micros() as u64;
+                        }
+                        if !tree_nodes.is_empty() {
+                            let plan = crate::speculative_tree::TreeVerifyPlan::build(&tree_nodes);
+                            let max_tree_depth = tree_nodes
+                                .iter()
+                                .map(|n| n.depth as usize)
+                                .max()
+                                .unwrap_or(0);
+                            if plan.n_leaves == 1 {
+                                // Entropy gate stayed linear (e.g. code/JSON): drop extra seq
+                                // bitmasks before decode so target runs exact 1-seq verify.
+                                mtp.target_context_mut().llama_kv_cache_seq_keep(0);
+                            } else {
+                                tree_steps_total += 1;
+                                for s in plan.n_leaves..max_leaves {
+                                    let _ = mtp
+                                        .target_context_mut()
+                                        .clear_kv_cache_seq(Some(s as u32), None, None);
+                                }
+                            }
+                            prof_active_steps += 1;
+                            let pos0 = n_cur;
+                            verify_batch.clear();
+                            verify_batch
+                                .add(next_token, pos0, &plan.root_seqs, true)
+                                .context("Failed to add root to speculative tree verify batch")?;
+                            for (i, node) in tree_nodes.iter().enumerate() {
+                                verify_batch
+                                    .add(node.token, pos0 + node.depth, &plan.node_seqs[i], true)
+                                    .context("Failed to add node to speculative tree verify batch")?;
+                            }
+                            let t_target = profile_step.then(std::time::Instant::now);
+                            if let Err(error) = mtp.target_context_mut().decode(&mut verify_batch) {
+                                mtp.target_context_mut().llama_kv_cache_seq_keep(0);
+                                return Err(pass_failed("MTP tree verify pass", error));
+                            }
+                            if let Some(t) = t_target {
+                                prof_target_us += t.elapsed().as_micros() as u64;
+                            }
+                            read_tokens.push(next_token);
+                            n_cur += 1;
+
+                            let t_samp = profile_step.then(std::time::Instant::now);
+                            let outcome = crate::speculative_tree::walk_verified_tree(
+                                &tree_nodes,
+                                &plan,
+                                rem_after,
+                                |row| sampler.pick_ith(mtp.target_context(), row),
+                            );
+                            if let Some(t) = t_samp {
+                                prof_sample_us += t.elapsed().as_micros() as u64;
+                            }
+
+                            let mut n_accepted = 0usize;
+                            let mut early_stop: Option<StreamStop> = None;
+                            for &verified in &outcome.accepted {
+                                if model.is_eog_token(verified) {
+                                    early_stop = Some(StreamStop::Eos);
+                                    break;
+                                }
+                                if n_cur >= n_prompt + max_tokens as i32 {
+                                    early_stop = Some(StreamStop::Cap);
+                                    break;
+                                }
+                                let piece = model
+                                    .token_to_piece(verified, &mut decoder, true, None)
+                                    .context("Failed to decode accepted tree token")?;
+                                let prev_len = produced.len();
+                                produced.push_str(&piece);
+                                if let Some(idx) = STOP_MARKERS.iter().filter_map(|m| produced.find(m)).min() {
+                                    if idx > prev_len {
+                                        on_token(produced[prev_len..idx].to_string());
+                                    }
+                                    early_stop = Some(StreamStop::Eos);
+                                    break;
+                                }
+                                if !on_token(piece) {
+                                    early_stop = Some(StreamStop::Halted);
+                                    break;
+                                }
+                                n_accepted += 1;
+                                read_tokens.push(verified);
+                                n_cur += 1;
+                            }
+
+                            let t_rb = profile_step.then(std::time::Instant::now);
+                            {
+                                let tctx = mtp.target_context_mut();
+                                if plan.n_leaves > 1 {
+                                    tctx.llama_kv_cache_seq_keep(outcome.winning_seq);
+                                    if outcome.winning_seq != 0 {
+                                        let _ = tctx.kv_cache_seq_cp(outcome.winning_seq, 0, None, None);
+                                        tctx.llama_kv_cache_seq_keep(0);
+                                    }
+                                }
+                                if plan.n_leaves > 1 || n_accepted < max_tree_depth {
+                                    undo_guesses(tctx, n_cur)?;
+                                }
+                            }
+                            if let Some(t) = t_rb {
+                                prof_rollback_us += t.elapsed().as_micros() as u64;
+                            }
+                            let t_proc = profile_step.then(std::time::Instant::now);
+                            let _ = mtp.sync_row(outcome.winning_batch_row);
+                            if let Some(t) = t_proc {
+                                prof_process_us += t.elapsed().as_micros() as u64;
+                            }
+
+                            drafted_total += max_tree_depth;
+                            accepted_total += n_accepted;
+                            tree_branch_saves_total += outcome.branch_saves;
+
+                            if let Some(stop) = early_stop {
+                                break stop;
+                            }
+                            next_token = outcome.bonus_token;
+                            let seconds = (!first_step).then(|| step_started.elapsed().as_secs_f32());
+                            depth.learn(guesses, n_accepted, seconds);
+                            first_step = false;
+                            continue;
+                        } else {
+                            mtp.target_context_mut().llama_kv_cache_seq_keep(0);
+                            Vec::new()
+                        }
+                    } else {
+                        mtp.draft(n_cur, next_token, &read_tokens, guesses.min(rem_after))
+                            .unwrap_or_default()
                     }
-                    drafted
+                } else {
+                    if guesses == 0 && !is_block_drafter && depth.wants_silent_guess() {
+                        let guess = mtp.draft(n_cur, next_token, &read_tokens, 1).unwrap_or_default();
+                        silent_guess = guess.first().copied();
+                    }
+                    if guesses == 0 {
+                        Vec::new()
+                    } else if is_block_drafter && draft_kv_stale {
+                        // Safety guard: never draft from a stale draft KV cache; let this
+                        // step run `mtp.process` to re-seed `ctx_dft` cleanly first.
+                        Vec::new()
+                    } else {
+                        let drafted = mtp
+                            .draft(n_cur, next_token, &read_tokens, guesses.min(rem_after))
+                            .unwrap_or_default();
+                        if is_block_drafter {
+                            // DFlash/DFlash2/DSpark/LiliCorr write their temporary noise block at
+                            // `n_cur..` into `ctx_dft`'s KV cache during `draft()`. Clear those
+                            // noise slots before `process(&verify_batch)` injects real target
+                            // features starting at `n_cur` (otherwise llama_batch_allocr rejects
+                            // non-consecutive positions).
+                            let _ = mtp
+                                .draft_context_mut()
+                                .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
+                        }
+                        drafted
+                    }
                 }
             } else {
                 Vec::new()
             };
-            if let Some(t) = t_draft {
-                prof_draft_us += t.elapsed().as_micros() as u64;
+            if !tree_draft_timed {
+                if let Some(t) = t_draft {
+                    prof_draft_us += t.elapsed().as_micros() as u64;
+                }
             }
             let mtp_draft_pending = !using_pld && (!raw_draft.is_empty() || silent_guess.is_some());
             let max_step_draft = if using_pld { pld_max } else { target_guesses.min(deepest) };
@@ -6614,7 +6838,7 @@ where
 
         if drafted_total > 0 {
             log::info!(
-                "MTP speculative stats: accepted {accepted_total}/{drafted_total} drafts ({:.0}%), best depth now {best_depth}, step ms by guesses {step_ms:?}",
+                "MTP speculative stats: accepted {accepted_total}/{drafted_total} drafts ({:.0}%), best depth now {best_depth}, step ms by guesses {step_ms:?}, tree_steps={tree_steps_total}, branch_saves={tree_branch_saves_total}",
                 (accepted_total as f64 / drafted_total as f64) * 100.0
             );
         }
