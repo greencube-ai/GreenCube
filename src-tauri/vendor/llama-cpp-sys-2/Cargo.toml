@@ -14,7 +14,7 @@ edition = "2021"
 name = "llama-cpp-sys-2"
 # The llama.cpp inside is part of the version: the NVIDIA pack is named after it, and only
 # a pack built from the same llama.cpp may be loaded (engine_backends::CUDA_PACK).
-version = "0.1.162-b13604"
+version = "0.1.162-b13893"
 build = "build.rs"
 links = "llama"
 include = [

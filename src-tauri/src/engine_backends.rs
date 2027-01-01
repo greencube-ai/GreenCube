@@ -33,7 +33,7 @@ use std::sync::OnceLock;
 pub static CUDA_PACK: Option<CudaPack> = None;
 #[cfg(windows)]
 pub static CUDA_PACK: Option<CudaPack> = Some(CudaPack {
-    folder: "cuda12-r2-llama-cpp-sys-2-0.1.162-b13604",
+    folder: "cuda12-r2-llama-cpp-sys-2-0.1.162-b13893",
     sha256: "0d5adb50acfc4c4904dc040139aafb52a1c69fc35cebfb918da2d41b2e624458",
     bytes: 783_942_530,
 });
@@ -69,10 +69,10 @@ impl CudaPack {
 }
 
 /// Folder name for the portable AMD ROCm 10.0 / HIP pack matching this llama-cpp-sys-2 ABI.
-pub const HIP_PACK_FOLDER: &str = "rocm-10.0-llama-cpp-sys-2-0.1.162-b13604";
+pub const HIP_PACK_FOLDER: &str = "rocm-10.0-llama-cpp-sys-2-0.1.162-b13893";
 
 /// Folder name for the Snapdragon X Windows ARM64 OpenCL Adreno pack matching this ABI.
-pub const OPENCL_ADRENO_PACK_FOLDER: &str = "opencl-adreno-arm64-llama-cpp-sys-2-0.1.162-b13604";
+pub const OPENCL_ADRENO_PACK_FOLDER: &str = "opencl-adreno-arm64-llama-cpp-sys-2-0.1.162-b13893";
 
 #[cfg(all(feature = "dynamic-backends", windows))]
 const HIP_LIB_NAME: &str = "ggml-hip.dll";

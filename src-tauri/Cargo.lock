@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-sys-2"
-version = "0.1.162-b13604"
+version = "0.1.162-b13893"
 dependencies = [
  "cc",
  "cmake",

@@ -264,21 +264,21 @@ pub fn b13604_pack_catalog() -> Vec<PackDownloadSpec> {
     vec![
         PackDownloadSpec {
             kind: HardwarePackKind::AmdHip,
-            folder: "rocm-10.0-llama-cpp-sys-2-0.1.162-b13604".into(),
+            folder: "rocm-10.0-llama-cpp-sys-2-0.1.162-b13893".into(),
             sha256: String::new(),
             zip_bytes: 460_543_595,
             extra_cache_mib: 0,
         },
         PackDownloadSpec {
             kind: HardwarePackKind::SnapdragonOpenClAdreno,
-            folder: "opencl-adreno-arm64-llama-cpp-sys-2-0.1.162-b13604".into(),
+            folder: "opencl-adreno-arm64-llama-cpp-sys-2-0.1.162-b13893".into(),
             sha256: String::new(),
             zip_bytes: 16_888_003,
             extra_cache_mib: 0,
         },
         PackDownloadSpec {
             kind: HardwarePackKind::IntelOpenVinoGpu,
-            folder: "openvino-2026.5.1-llama-cpp-sys-2-0.1.162-b13604".into(),
+            folder: "openvino-2026.5.1-llama-cpp-sys-2-0.1.162-b13893".into(),
             sha256: String::new(),
             zip_bytes: 110_684_823,
             extra_cache_mib: OPENVINO_GRAPH_CACHE_MIB,
@@ -467,7 +467,7 @@ mod tests {
         let catalog = b13604_pack_catalog();
         assert_eq!(catalog.len(), 3);
         for spec in &catalog {
-            assert!(matches_llama_cpp_sys_version(&spec.folder, "0.1.162-b13604"));
+            assert!(matches_llama_cpp_sys_version(&spec.folder, "0.1.162-b13893"));
             assert!(spec.zip_bytes > 0);
         }
         // Snapdragon pack (~17 MB * 4 = ~68 MB) fits on 1 GB free disk, AMD HIP (~460 MB * 4 = ~1.84 GB) does not.
