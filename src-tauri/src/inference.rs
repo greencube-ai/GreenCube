@@ -1932,9 +1932,11 @@ fn pld_overrides_active_block(block_active: bool, pld_draft_len: usize, pld_max:
 
 /// Half-block DFlash (`15 -> 7 -> 0`, with 2-step promotion back to `15`) saves
 /// compute wherever 15-token verification costs much more than 7-token verification:
-/// wide MoEs (more active experts), CPUs, and non-CUDA (Vulkan) GPUs.
+/// wide MoEs (more active experts) and non-CUDA (Vulkan) discrete GPUs. Dense CUDA
+/// GPUs stay on full-15; CPUs rest immediately via BlockDraftGate without extra
+/// half-block probe steps on plain prose.
 fn should_use_half_block_dflash(is_moe: bool, want_cpu: bool, is_cuda: bool) -> bool {
-    is_moe || want_cpu || !is_cuda
+    is_moe || (!want_cpu && !is_cuda)
 }
 
 fn model_is_moe(model: &LlamaModel) -> bool {
@@ -2158,7 +2160,12 @@ fn helper_params_for_kind(
     let mut params = params
         .with_n_ctx(NonZeroU32::new(window))
         .with_context_type(ctx_type)
-        .with_n_rs_seq(0);
+        .with_n_rs_seq(0)
+        // Draft helpers (MTP / DFlash / EAGLE-3) are dense models and must never
+        // inherit the target MoE model's `-cmoe` expert cache settings (llama.cpp
+        // rejects `moe_cache_size > 0` on any non-MoE draft model).
+        .with_moe_cache_size(0)
+        .with_moe_cache_cpu_share(0.0);
     // Built-in NextN MTP (Qwen 4 / DeepSeek) decodes every prefill chunk into
     // `ctx_dft` in a single `llama_process()` call, so it must keep the target's
     // prefill batch size; shared-KV / chunked drafters only need a 64-token batch.
@@ -4385,22 +4392,17 @@ impl SamplingProfile {
 }
 
 /// Whether GPU-native transactional backend sampling should be enabled on this context.
-/// Default ON on discrete NVIDIA CUDA GPUs (zero-PCIe-logit sampling for 248K-262K vocab
-/// models, including multi-token DFlash/MTP/PLD verification). Override via
-/// `GREENCUBE_GPU_SAMPLING=0|1` for A/B verification.
+/// Default OFF after paired NVIDIA T4 A/B testing (`GREENCUBE_GPU_SAMPLING=1` vs `0` on
+/// Gemma 4 E4B & Qwen 3.5 4B): llama.cpp's un-fused per-row CUDA sampling graph + per-turn
+/// `set_sampler` re-reserve caused 17-125s first-turn stalls and lost 4-12% tok/s vs our
+/// AVX2 `shortlist.rs` CPU sampler. Kept opt-in via `GREENCUBE_GPU_SAMPLING=1` for future
+/// fused CUDA sampler kernels.
 fn gpu_backend_sampling_enabled() -> bool {
     if let Ok(v) = std::env::var("GREENCUBE_GPU_SAMPLING") {
         let s = v.trim();
-        if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
-            return false;
-        }
-        if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
-            return true;
-        }
+        return s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on");
     }
-    let is_cuda =
-        crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
-    is_cuda && !is_processor_only_context() && !graphics_is_integrated()
+    false
 }
 
 fn should_attach_gpu_sampler(
@@ -6227,10 +6229,11 @@ where
             //   >= 8 tokens (`pld_overrides_active_block`), skip the 12-100 ms neural
             //   DFlash pass in 0.05 ms and verify up to 15 copied tokens in one pass!
             let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
+            let resting_min_n = if want_cpu && pld_max > PROMPT_LOOKUP_DRAFT { 6 } else { 5 };
             let mut pld_draft = if rem_after > 0 && !block_active {
                 pld_index
                     .as_mut()
-                    .map(|idx| idx.draft(&read_tokens, next_token, 5, 6, rem_after.min(pld_max)))
+                    .map(|idx| idx.draft(&read_tokens, next_token, resting_min_n, 6, rem_after.min(pld_max)))
                     .unwrap_or_default()
             } else if rem_after >= PLD_DFLASH_BYPASS_MIN_LEN && block_active && pld_max >= 12 {
                 pld_index
@@ -7969,7 +7972,8 @@ mod forced_artifact_grammar_tests {
     fn wave5_gpu_sampling_pld_dflash_and_disk_chat_throttling_rules() {
         use super::{
             pld_overrides_active_block, should_attach_gpu_sampler,
-            should_skip_throttled_disk_chat, should_use_half_block_dflash, SamplingProfile,
+            should_skip_throttled_disk_chat, should_use_half_block_dflash, LlamaContextParams,
+            SamplingProfile,
         };
         // GPU transactional backend sampling attaches only on GPU without grammar or penalties.
         assert!(should_attach_gpu_sampler(true, false, false, false));
@@ -7984,11 +7988,28 @@ mod forced_artifact_grammar_tests {
         assert!(!SamplingProfile::for_architecture("muse").has_penalties());
         assert!(SamplingProfile::for_architecture("gemma4").against_loops().has_penalties());
 
-        // Half-block DFlash activates on MoEs, CPUs, and non-CUDA GPUs, while dense CUDA stays full-15.
+        // Half-block DFlash activates on MoEs and non-CUDA discrete GPUs (Vulkan), while
+        // dense CUDA GPUs stay full-15 and CPUs rest cleanly without half-block probes.
         assert!(should_use_half_block_dflash(true, false, true));
-        assert!(should_use_half_block_dflash(false, true, false));
+        assert!(should_use_half_block_dflash(true, true, false));
+        assert!(!should_use_half_block_dflash(false, true, false));
         assert!(should_use_half_block_dflash(false, false, false));
         assert!(!should_use_half_block_dflash(false, false, true));
+
+        // Helper context params must always clear inherited target MoE cache settings.
+        let target_moe_params = LlamaContextParams::default()
+            .with_moe_cache_size(8 * 1024 * 1024 * 1024)
+            .with_moe_cache_cpu_share(0.25);
+        let helper_params = super::helper_params_for_kind(
+            target_moe_params,
+            8_192,
+            true,
+            llama_cpp_2::speculative::SpeculativeKind::Mtp,
+            32,
+            false,
+        );
+        assert_eq!(helper_params.moe_cache_size(), 0);
+        assert_eq!(helper_params.moe_cache_cpu_share(), 0.0);
 
         // Strict 6-8 gram Prompt Lookup bypasses active DFlash only for >= 8 verbatim tokens.
         assert!(pld_overrides_active_block(true, 15, 15));
