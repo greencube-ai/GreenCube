@@ -6286,7 +6286,7 @@ where
         };
         let tree_max_nodes = if tree_active { 12 } else { 0 };
         let mut verify_batch =
-            LlamaBatch::new(raw_deepest.max(pld_max).max(tree_max_nodes) + 1, verify_max_seqs);
+            LlamaBatch::new(raw_deepest.max(pld_max).max(tree_max_nodes) + 1, verify_max_seqs as i32);
         let mut accepted_batch = LlamaBatch::new(pld_max + 1, 1);
         let mut drafted_total = 0usize;
         let mut accepted_total = 0usize;
