@@ -648,6 +648,26 @@ impl<'model> LlamaContext<'model> {
         Ok(())
     }
 
+    /// Attach or detach a backend sampler chain for `seq_id`.
+    ///
+    /// When attached, `llama_decode` executes the sampler chain directly on the backend
+    /// (for example CUDA) and skips copying raw logits back to host memory; the sampled
+    /// token IDs are read via [`Self::sampled_token_ith`].
+    ///
+    /// # Safety
+    ///
+    /// When `sampler` is `Some`, the caller must keep that `LlamaSampler` alive and
+    /// unmoved until it is detached with `set_sampler(seq_id, None)` or this context
+    /// is dropped.
+    pub unsafe fn set_sampler(
+        &mut self,
+        seq_id: i32,
+        sampler: Option<&mut LlamaSampler>,
+    ) -> bool {
+        let ptr = sampler.map_or(std::ptr::null_mut(), |s| s.sampler.as_mut_ptr());
+        unsafe { llama_cpp_sys_2::llama_set_sampler(self.context.as_mut_ptr(), seq_id, ptr) }
+    }
+
     /// Get the backend-sampled token at the given index.
     ///
     /// This is part of the experimental backend sampling API. Only usable

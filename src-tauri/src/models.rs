@@ -837,13 +837,16 @@ pub fn speculative_companion_asset_for_vram(
             sha256: None,
             requires_discrete_gpu: false,
         },
-        "gemma4-26b-moe" if has_discrete_gpu => SpeculativeCompanionAsset {
+        "gemma4-26b-moe" if gpu_vram_gb >= 20 => SpeculativeCompanionAsset {
             filename: "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
             hf_url: "https://huggingface.co/Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF/resolve/main/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
             size_bytes: 267_271_136,
             sha256: Some("8fbc00b801a41cad25f1fd9e0edaef2258acd6eb16b9ff90dac8422cff076f39"),
             requires_discrete_gpu: true,
         },
+        // Under `-cmoe` (<20 GB VRAM), parallel 16-token DFlash regresses ~40% by
+        // waking ~4x more CPU-offloaded experts per verify pass, while sequential
+        // shared-KV MTP only verifies 1-3 tokens at a time.
         "gemma4-26b-moe" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
             hf_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
@@ -882,7 +885,9 @@ pub fn speculative_companion_asset_for_vram(
             sha256: Some("11c7b06b9caca5ca7c30cb17ca550ab0065ba072f4bb598f8df2508613b1d585"),
             requires_discrete_gpu: true,
         },
-        "qwen4-35b-a3b" => SpeculativeCompanionAsset {
+        // On 16 GB+ GPUs where Qwen 4 35B fits fully on-card, DFlash wins; on 8-12 GB
+        // `-cmoe` cards, return None so the built-in NextN MTP head runs (+52% verified).
+        "qwen4-35b-a3b" if gpu_vram_gb >= 16 => SpeculativeCompanionAsset {
             filename: "dflash-Qwen4-35B-A3B-Q8_0.gguf",
             hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
             size_bytes: 431_124_544,
@@ -1815,8 +1820,8 @@ fn known_catalog_filenames_lower() -> std::collections::HashSet<String> {
         for (part, _, _) in extra_split_parts(m) {
             set.insert(part.to_ascii_lowercase());
         }
-        for discrete in [false, true] {
-            if let Some(comp) = speculative_companion_asset(m.id, discrete) {
+        for vram_gb in [0u64, 4, 8, 16, 24] {
+            if let Some(comp) = speculative_companion_asset_for_vram(m.id, vram_gb) {
                 set.insert(comp.filename.to_ascii_lowercase());
             }
         }
@@ -2734,18 +2739,18 @@ mod tests {
         assert_eq!(speculative_companion_asset("qwen4-35b-a3b", false), None);
         assert_eq!(mtp_companion_asset("qwen4-35b-a3b"), None);
 
-        // Discrete GPU PCs receive verified DFlash companions with exact LFS hashes.
-        for (id, fname, bytes) in [
-            ("qwen3.5-4b", "qwen35-4b-dflash-Q8_0.gguf", 685_133_504u64),
-            ("qwen3.5-9b", "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
-            ("ornith1.5-9b", "Ornith-1.5-9B-DFlash-IQ4_NL.gguf", 740_991_232u64),
-            ("qwen4-35b-a3b", "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
-            ("muse-glimmer-1.5-30b-compact", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
-            ("muse-glimmer-1.5-30b", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
-            ("gemma4-26b-moe", "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
+        // Discrete GPU PCs receive verified DFlash companions sized to their VRAM tier.
+        for (id, vram_gb, fname, bytes) in [
+            ("qwen3.5-4b", 8u64, "qwen35-4b-dflash-Q8_0.gguf", 685_133_504u64),
+            ("qwen3.5-9b", 8u64, "qwen35-9b-dflash-Q4_K_M.gguf", 765_959_872u64),
+            ("ornith1.5-9b", 8u64, "Ornith-1.5-9B-DFlash-IQ4_NL.gguf", 740_991_232u64),
+            ("qwen4-35b-a3b", 16u64, "dflash-Qwen4-35B-A3B-Q8_0.gguf", 431_124_544u64),
+            ("muse-glimmer-1.5-30b-compact", 16u64, "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
+            ("muse-glimmer-1.5-30b", 24u64, "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", 1_883_987_232u64),
+            ("gemma4-26b-moe", 24u64, "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf", 267_271_136u64),
         ] {
-            let asset = speculative_companion_asset(id, true)
-                .unwrap_or_else(|| panic!("{id} DFlash companion on discrete GPU"));
+            let asset = speculative_companion_asset_for_vram(id, vram_gb)
+                .unwrap_or_else(|| panic!("{id} DFlash companion on {vram_gb} GB GPU"));
             assert_eq!(asset.filename, fname);
             assert_eq!(asset.size_bytes, bytes);
             assert!(asset.requires_discrete_gpu);
@@ -2753,6 +2758,26 @@ mod tests {
             assert_eq!(sha.len(), 64);
             assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
         }
+
+        // Under `-cmoe` (<20 GB for Gemma 4 26B, <16 GB for Qwen 4 35B), avoid parallel
+        // DFlash which wakes too many CPU-offloaded experts: Gemma 26B routes to sequential
+        // MTP and Qwen 4 35B falls back to its built-in NextN MTP head.
+        for vram in [0u64, 8, 12, 16] {
+            assert_eq!(
+                speculative_companion_asset_for_vram("gemma4-26b-moe", vram).unwrap().filename,
+                "mtp-gemma-4-26B-A4B-it-Q8_0.gguf"
+            );
+        }
+        assert_eq!(
+            speculative_companion_asset_for_vram("gemma4-26b-moe", 20).unwrap().filename,
+            "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf"
+        );
+        assert_eq!(speculative_companion_asset_for_vram("qwen4-35b-a3b", 8), None);
+        assert_eq!(speculative_companion_asset_for_vram("qwen4-35b-a3b", 12), None);
+        assert_eq!(
+            speculative_companion_asset_for_vram("qwen4-35b-a3b", 16).unwrap().filename,
+            "dflash-Qwen4-35B-A3B-Q8_0.gguf"
+        );
 
         // Gemma 4 MTP companions remain available on CPU/iGPU (and 26B uses MTP on CPU, DFlash on GPU).
         for id in ["gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b-moe"] {

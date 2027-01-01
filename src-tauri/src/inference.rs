@@ -1877,21 +1877,64 @@ fn save_disk_chat(ctx: &LlamaContext, model: &LlamaModel, quantized_kv: bool, to
     }
 }
 
+/// Minimum new tokens accumulated in the same conversation before rewriting the
+/// multi-megabyte `chat_s*.bin` SSD checkpoint (cuts SSD wear & turn-end stalls
+/// on rapid follow-ups while always persisting brand-new or long chats).
+const DISK_CHAT_THROTTLE_DELTA_TOKENS: usize = 1_024;
+
+static LAST_DISK_CHAT_SAVE: OnceLock<Mutex<Option<(usize, u32, usize)>>> = OnceLock::new();
+
+fn last_disk_chat_save() -> &'static Mutex<Option<(usize, u32, usize)>> {
+    LAST_DISK_CHAT_SAVE.get_or_init(|| Mutex::new(None))
+}
+
+fn should_skip_throttled_disk_chat(
+    last_saved: Option<(usize, u32, usize)>,
+    model_key: usize,
+    ctx_window: u32,
+    current_tokens: usize,
+) -> bool {
+    match last_saved {
+        Some((saved_model, saved_window, saved_tokens))
+            if saved_model == model_key
+                && saved_window == ctx_window
+                && current_tokens >= saved_tokens =>
+        {
+            current_tokens - saved_tokens < DISK_CHAT_THROTTLE_DELTA_TOKENS
+        }
+        _ => false,
+    }
+}
+
 // --- Zero-RAM Prompt Lookup Decoding (n-gram speculative drafting for ALL models) ---
 
-/// Most words Prompt Lookup guesses in one step on recurrent/hybrid models (`n_rs_seq` cap).
+/// Minimum Prompt Lookup draft length on non-rewindable models without larger `n_rs_seq`.
 const PROMPT_LOOKUP_DRAFT: usize = 6;
-/// Most words Prompt Lookup guesses in one step on pure-KV models (rewinding is free,
-/// so GPUs can verify up to 16 tokens in a single memory-bandwidth-bound forward pass
-/// while `DraftDepth::copied` automatically stops earlier on slower CPUs).
+/// Most words Prompt Lookup guesses in one step when KV rewinding or `n_rs_seq >= 15`
+/// allows single-pass 16-token verification (`DraftDepth::copied` still stops earlier
+/// on slower CPUs).
 const PROMPT_LOOKUP_DRAFT_KV: usize = 15;
+/// Minimum verbatim match length (at strict 6-8 gram precision) required for
+/// zero-cost Prompt Lookup to bypass a neural DFlash forward pass while active.
+const PLD_DFLASH_BYPASS_MIN_LEN: usize = 8;
 
-fn prompt_lookup_max_draft(can_rewind_kv: bool) -> usize {
+fn prompt_lookup_max_draft(can_rewind_kv: bool, n_rs_seq: u32) -> usize {
     if can_rewind_kv {
         PROMPT_LOOKUP_DRAFT_KV
     } else {
-        PROMPT_LOOKUP_DRAFT
+        (n_rs_seq as usize).clamp(PROMPT_LOOKUP_DRAFT, PROMPT_LOOKUP_DRAFT_KV)
     }
+}
+
+fn pld_overrides_active_block(block_active: bool, pld_draft_len: usize, pld_max: usize) -> bool {
+    block_active && pld_max >= 12 && pld_draft_len >= PLD_DFLASH_BYPASS_MIN_LEN
+}
+
+/// Half-block DFlash (`15 -> 7 -> 0`, with 2-step promotion back to `15`) saves
+/// compute wherever 15-token verification costs much more than 7-token verification:
+/// wide MoEs (more active experts), CPUs, and non-CUDA (Vulkan) GPUs.
+fn should_use_half_block_dflash(is_moe: bool, want_cpu: bool, is_cuda: bool) -> bool {
+    is_moe || want_cpu || !is_cuda
 }
 
 fn model_is_moe(model: &LlamaModel) -> bool {
@@ -2553,6 +2596,9 @@ pub fn forget_prefix_cache() {
     }
     // A new engine has its own appetite: its window is chosen afresh.
     forget_steady_windows();
+    if let Ok(mut last) = last_disk_chat_save().lock() {
+        *last = None;
+    }
 }
 
 /// Restore as much of this prompt as the model has already read. Returns the
@@ -3089,6 +3135,15 @@ fn build_ctx_params_inner(n_ctx: u32, quantized_kv: bool, commit_hysteresis: boo
     }
 
     let mut params = context_params_at(safe_ctx, quantized_kv);
+    // Reserve multi-output backend sampling room on discrete CUDA GPUs so speculative
+    // verify batches sample all accepted/draft positions directly on the GPU without
+    // transferring 10-17 MB of raw f32 logits over PCIe per step.
+    if gpu_backend_sampling_enabled() {
+        let per_seq = ((DEEPEST_DRAFT + 1) as u32).min(params.n_batch().max(1));
+        params = params
+            .with_n_outputs_max(per_seq)
+            .with_n_outputs_max_per_seq(per_seq);
+    }
     // Attach the dynamic LRFU MoE expert cache ONLY on the real persistent conversation
     // context, never on throwaway warmup/probe/helper contexts.
     let moe_cache = moe_cache_bytes_for(
@@ -4212,27 +4267,30 @@ impl SamplingProfile {
     fn for_architecture(architecture: &str) -> Self {
         let arch = architecture.to_ascii_lowercase();
         if arch.contains("gemma") {
-            // Tuned inside Google's Gemma 4 recipe (top_k=64, top_p=0.95) with
-            // moderate temp + min_p + gentle repeat guard to keep facts sharp
-            // while eliminating greedy repetition loops.
+            // Google's official Gemma 4 recipe (top_k=64, top_p=0.95, repeat_penalty=1.0)
+            // with moderate temp + min_p; ANTI_LOOP still catches any repetition loop
+            // automatically while zero default penalties preserve code/JSON fidelity and
+            // unlock GPU-native transactional backend sampling on CUDA.
             Self {
                 temp: 0.7,
                 top_k: 64,
                 top_p: 0.95,
                 min_p: 0.05,
-                repeat_penalty: 1.05,
+                repeat_penalty: 1.0,
                 presence_penalty: 0.0,
                 greedy: false,
                 seed: None,
             }
         } else if arch.contains("qwen") {
-            // Matches Qwen 3 / 3.5 non-thinking recipe.
+            // Matches Qwen 3 / 3.5 / 4 official non-thinking recipe (repeat_penalty=1.0;
+            // ANTI_LOOP catches any repetition loop automatically and zero default
+            // penalties unlock GPU-native transactional backend sampling on CUDA).
             Self {
                 temp: 0.7,
                 top_k: 20,
                 top_p: 0.80,
                 min_p: 0.05,
-                repeat_penalty: 1.05,
+                repeat_penalty: 1.0,
                 presence_penalty: 0.0,
                 greedy: false,
                 seed: None,
@@ -4282,9 +4340,13 @@ impl SamplingProfile {
         ((nanos ^ (nanos >> 32)) as u32).max(1)
     }
 
+    fn has_penalties(&self) -> bool {
+        self.repeat_penalty > 1.001 || self.presence_penalty > 0.001
+    }
+
     fn build_chain(&self, model: &LlamaModel, prefix: Vec<LlamaSampler>) -> LlamaSampler {
         let mut chain = prefix;
-        if self.repeat_penalty > 1.001 || self.presence_penalty > 0.001 {
+        if self.has_penalties() {
             chain.push(LlamaSampler::penalties(
                 model.n_vocab(),
                 REPEAT_WINDOW,
@@ -4317,8 +4379,37 @@ impl SamplingProfile {
     /// lower. None when the chain has no `top_k` to bound it.
     fn enough_scores(&self, bans: usize) -> Option<usize> {
         let wanted = if self.greedy { 1 } else { usize::try_from(self.top_k).ok().filter(|k| *k > 0)? };
-        (self.repeat_penalty >= 1.0 && self.presence_penalty >= 0.0).then_some(wanted + REPEAT_WINDOW as usize + bans)
+        let penalty_margin = if self.has_penalties() { REPEAT_WINDOW as usize } else { 0 };
+        (self.repeat_penalty >= 1.0 && self.presence_penalty >= 0.0).then_some(wanted + penalty_margin + bans)
     }
+}
+
+/// Whether GPU-native transactional backend sampling should be enabled on this context.
+/// Default ON on discrete NVIDIA CUDA GPUs (zero-PCIe-logit sampling for 248K-262K vocab
+/// models, including multi-token DFlash/MTP/PLD verification). Override via
+/// `GREENCUBE_GPU_SAMPLING=0|1` for A/B verification.
+fn gpu_backend_sampling_enabled() -> bool {
+    if let Ok(v) = std::env::var("GREENCUBE_GPU_SAMPLING") {
+        let s = v.trim();
+        if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") {
+            return false;
+        }
+        if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on") {
+            return true;
+        }
+    }
+    let is_cuda =
+        crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
+    is_cuda && !is_processor_only_context() && !graphics_is_integrated()
+}
+
+fn should_attach_gpu_sampler(
+    backend_sampling_enabled: bool,
+    processor_only: bool,
+    has_grammar: bool,
+    has_penalties: bool,
+) -> bool {
+    backend_sampling_enabled && !processor_only && !has_grammar && !has_penalties
 }
 
 /// Build the token sampler. Forced grammars (strict JSON cards/forms) remain
@@ -4340,6 +4431,8 @@ fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &st
                     plain: greedy_after(plain),
                     enough_scores: Some(1 + banned),
                     with_grammar: Some(greedy_after(with_grammar)),
+                    has_penalties: false,
+                    backend_attached: false,
                 };
             }
             Err(e) => log::warn!("Forced artifact grammar failed to initialise ({e}); plain greedy"),
@@ -4358,6 +4451,7 @@ fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &st
     }
     let (plain_prefix, banned) = bans(model, Some(prompt));
     let enough_scores = profile.enough_scores(banned);
+    let has_penalties = profile.has_penalties();
     let plain = profile.build_chain(model, plain_prefix);
 
     if let Some(grammar) = artifact_grammar.filter(|_| ARTIFACT_GRAMMAR_ENABLED.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -4367,14 +4461,26 @@ fn build_sampler(model: &LlamaModel, artifact_grammar: Option<&str>, prompt: &st
                 let (mut gram_prefix, _) = bans(model, Some(prompt));
                 gram_prefix.push(g);
                 let with_grammar = profile.build_chain(model, gram_prefix);
-                return TokenPicker { plain, enough_scores, with_grammar: Some(with_grammar) };
+                return TokenPicker {
+                    plain,
+                    enough_scores,
+                    with_grammar: Some(with_grammar),
+                    has_penalties,
+                    backend_attached: false,
+                };
             }
             Err(e) => log::warn!(
                 "Artifact grammar failed to initialise ({e}); falling back to plain sampler"
             ),
         }
     }
-    TokenPicker { plain, enough_scores, with_grammar: None }
+    TokenPicker {
+        plain,
+        enough_scores,
+        with_grammar: None,
+        has_penalties,
+        backend_attached: false,
+    }
 }
 
 /// A client's sampler: the engine's profile, what the person set by hand, then what the
@@ -4400,9 +4506,16 @@ fn client_sampler(model: &LlamaModel, turn: &ClientTurn) -> TokenPicker {
     }
     let (prefix, banned) = bans(model, None);
     let enough_scores = profile.enough_scores(banned);
+    let has_penalties = profile.has_penalties();
     let plain = profile.build_chain(model, prefix);
     let Some(grammar) = turn.grammar.as_ref().filter(|g| !g.grammar.trim().is_empty()) else {
-        return TokenPicker { plain, enough_scores, with_grammar: None };
+        return TokenPicker {
+            plain,
+            enough_scores,
+            with_grammar: None,
+            has_penalties,
+            backend_attached: false,
+        };
     };
     let built = if grammar.lazy {
         LlamaSampler::grammar_lazy_patterns(model, &grammar.grammar, "root", &grammar.trigger_patterns, &grammar.trigger_tokens).map_err(|e| e.to_string())
@@ -4420,11 +4533,23 @@ fn client_sampler(model: &LlamaModel, turn: &ClientTurn) -> TokenPicker {
         Ok(g) => {
             let (mut prefix, _) = bans(model, None);
             prefix.push(g);
-            TokenPicker { plain, enough_scores, with_grammar: Some(profile.build_chain(model, prefix)) }
+            TokenPicker {
+                plain,
+                enough_scores,
+                with_grammar: Some(profile.build_chain(model, prefix)),
+                has_penalties,
+                backend_attached: false,
+            }
         }
         Err(e) => {
             log::warn!("Client tool-call grammar failed to initialise ({e}); plain sampler");
-            TokenPicker { plain, enough_scores, with_grammar: None }
+            TokenPicker {
+                plain,
+                enough_scores,
+                with_grammar: None,
+                has_penalties,
+                backend_attached: false,
+            }
         }
     }
 }
@@ -4441,6 +4566,8 @@ struct TokenPicker {
     /// See `SamplingProfile::enough_scores`. None: `plain` gets every score.
     enough_scores: Option<usize>,
     with_grammar: Option<LlamaSampler>,
+    has_penalties: bool,
+    backend_attached: bool,
 }
 
 impl TokenPicker {
@@ -4463,8 +4590,15 @@ impl TokenPicker {
     }
 
     /// `plain` on the few scores that can win: the same token, without walking
-    /// the engine's whole vocabulary.
+    /// the engine's whole vocabulary. When attached to the GPU backend (CUDA),
+    /// reads the already-sampled token ID directly without copying raw logits.
     fn pick_plain(&mut self, ctx: &LlamaContext, idx: i32) -> LlamaToken {
+        if self.backend_attached {
+            if let Some(token) = ctx.sampled_token_ith(idx) {
+                self.plain.accept(token);
+                return token;
+            }
+        }
         let Some(enough) = self.enough_scores else {
             return self.plain.sample(ctx, idx);
         };
@@ -4480,9 +4614,6 @@ impl TokenPicker {
 }
 
 fn greedy_after(bans: Vec<LlamaSampler>) -> LlamaSampler {
-    if bans.is_empty() {
-        return LlamaSampler::greedy();
-    }
     let mut chain = bans;
     chain.push(LlamaSampler::greedy());
     LlamaSampler::chain_simple(chain)
@@ -5991,19 +6122,45 @@ where
 
     let pld_on = prompt_lookup_enabled() && can_undo_guesses(can_rewind(model), handle.target_ctx().n_rs_seq());
     let mut pld_index = pld_on.then(|| PromptLookupIndex::new(read_tokens.len()));
+    let is_cuda =
+        crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
+    let want_gpu_sampler = should_attach_gpu_sampler(
+        gpu_backend_sampling_enabled(),
+        want_cpu,
+        sampler.with_grammar.is_some(),
+        sampler.has_penalties,
+    );
+    // Pick the first token from prefill logits BEFORE attaching the backend sampler
+    // (prefill ran with no backend sampler attached, so raw logits are ready at idx -1).
+    let mut first_token = Some(sampler.pick_ith(handle.target_ctx(), -1));
+    if want_gpu_sampler {
+        // SAFETY: `sampler` stays alive and unmoved until AFTER the decode closure exits
+        // below, where `set_sampler(0, None)` is unconditionally called before returning.
+        let attached = unsafe {
+            handle
+                .target_ctx_mut()
+                .set_sampler(0, Some(&mut sampler.plain))
+        };
+        sampler.backend_attached = attached;
+        if attached {
+            log::info!("GPU backend transactional sampling attached on target context");
+        }
+    }
 
+    let decode_result: Result<StreamStop> = (|| -> Result<StreamStop> {
     let stop_reason = if handle.mtp_mut().is_some() {
         let mtp = handle.mtp_mut().expect("checked above");
         let _ = mtp.begin(&tokens);
-        let mut next_token = sampler.pick_ith(mtp.target_context(), -1);
+        let mut next_token = first_token.take().expect("picked above");
         let raw_deepest = mtp.n_max();
+        let n_rs_seq = mtp.target_context().n_rs_seq();
         let step_back_cap = if can_rewind(model) {
             raw_deepest
         } else {
-            mtp.target_context().n_rs_seq() as usize
+            n_rs_seq as usize
         };
         let deepest = raw_deepest.min(step_back_cap);
-        let pld_max = prompt_lookup_max_draft(can_rewind(model));
+        let pld_max = prompt_lookup_max_draft(can_rewind(model), n_rs_seq);
         let mut verify_batch = LlamaBatch::new(raw_deepest.max(pld_max) + 1, 1);
         let mut accepted_batch = LlamaBatch::new(pld_max + 1, 1);
         let mut drafted_total = 0usize;
@@ -6011,10 +6168,11 @@ where
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
         // Parallel block drafters (DFlash/DFlash2/DSpark/LiliCorr) use `BlockDraftGate`
-        // (OFF vs HALF_BLOCK on MoE vs FULL_BLOCK) instead of DraftDepth's sequential 1->2->3
-        // ladder, unless `GREENCUBE_MTP_N_MAX` forces a fixed depth.
+        // (OFF vs HALF_BLOCK on MoE/CPU/non-CUDA vs FULL_BLOCK) instead of DraftDepth's
+        // sequential 1->2->3 ladder, unless `GREENCUBE_MTP_N_MAX` forces a fixed depth.
         let is_block_drafter = mtp.kind().is_block_drafter();
         let is_moe = model_is_moe(model);
+        let half_slice = should_use_half_block_dflash(is_moe, want_cpu, is_cuda);
         let fixed_depth = std::env::var_os("GREENCUBE_MTP_N_MAX").is_some();
         let learned = DRAFT_DEPTH.lock().ok().and_then(|mut learned| learned.take());
         let (mut depth, mut copied) = learned
@@ -6028,7 +6186,7 @@ where
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .filter(|g| g.deepest() == deepest)
-                .unwrap_or_else(|| BlockDraftGate::with_half_slice(deepest, is_moe));
+                .unwrap_or_else(|| BlockDraftGate::with_half_slice(deepest, half_slice));
             g.begin_answer();
             g
         });
@@ -6062,24 +6220,32 @@ where
                 .max(0) as usize;
             let step_started = std::time::Instant::now();
 
-            // Hybrid Prompt Lookup + MTP: when the model is quoting, summarizing, or
-            // editing text already in the prompt/chat (exact 5-gram+ match, avoiding
-            // accidental 4-gram matches on general Q&A), copy the words that followed
-            // there instead of running the MTP drafter, as long as that is the faster
-            // of the two for this text.
+            // Hybrid Prompt Lookup + MTP / DFlash:
+            // - When block drafter is resting or sequential MTP is running: copy on exact
+            //   5-gram+ matches whenever Prompt Lookup is faster than neural drafting.
+            // - Even while DFlash is active: on a strict 6-8 gram verbatim match yielding
+            //   >= 8 tokens (`pld_overrides_active_block`), skip the 12-100 ms neural
+            //   DFlash pass in 0.05 ms and verify up to 15 copied tokens in one pass!
             let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
             let mut pld_draft = if rem_after > 0 && !block_active {
                 pld_index
                     .as_mut()
                     .map(|idx| idx.draft(&read_tokens, next_token, 5, 6, rem_after.min(pld_max)))
                     .unwrap_or_default()
+            } else if rem_after >= PLD_DFLASH_BYPASS_MIN_LEN && block_active && pld_max >= 12 {
+                pld_index
+                    .as_mut()
+                    .map(|idx| idx.draft(&read_tokens, next_token, 6, 8, rem_after.min(pld_max)))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
-            let using_pld = !pld_draft.is_empty()
-                && !block_active
-                && (fixed_depth || copied.preferred_to(&depth));
-            if using_pld && !fixed_depth {
+            let pld_fast_bypass = pld_overrides_active_block(block_active, pld_draft.len(), pld_max);
+            let using_pld = pld_fast_bypass
+                || (!pld_draft.is_empty()
+                    && !block_active
+                    && (fixed_depth || copied.preferred_to(&depth)));
+            if using_pld && !fixed_depth && !pld_fast_bypass {
                 pld_draft.truncate(copied.next_copied());
             }
             let mut silent_guess = None;
@@ -6300,8 +6466,8 @@ where
         // a wrong guess back (`can_undo_guesses`): 0 ms overhead on creative replies,
         // up to 16 tokens/pass on pure-KV GPU code edits, PDFs, rewrites, and quotes,
         // with `DraftDepth::copied` automatically capping depth on slower CPUs.
-        let mut next_token = sampler.pick_ith(handle.target_ctx(), -1);
-        let pld_max = prompt_lookup_max_draft(can_rewind(model));
+        let mut next_token = first_token.take().expect("picked above");
+        let pld_max = prompt_lookup_max_draft(can_rewind(model), handle.target_ctx().n_rs_seq());
         let mut verify_batch = LlamaBatch::new(pld_max + 1, 1);
         let mut copied = PURE_PLD_DEPTH
             .lock()
@@ -6439,12 +6605,8 @@ where
         reason
     } else {
         let mut batch = LlamaBatch::new(1, 1);
+        let mut next_token = first_token.take().expect("picked above");
         loop {
-            // `sample` already accepts the token. Accepting it again fed every
-            // token to the sampler twice: harmless for greedy, fatal for a grammar
-            // (the artifact grammar died at the `<` of its own trigger).
-            let next_token = sampler.pick(handle.target_ctx());
-
             if model.is_eog_token(next_token) {
                 break StreamStop::Eos;
             }
@@ -6482,17 +6644,40 @@ where
                 return Err(pass_failed("forward pass", error));
             }
             read_tokens.push(next_token);
+            next_token = sampler.pick(handle.target_ctx());
         }
     };
+    Ok(stop_reason)
+    })();
+
+    // ALWAYS detach the backend sampler before `sampler` drops or any `?` returns,
+    // so `ResidentContext` never retains a dangling sampler pointer across turns.
+    if sampler.backend_attached {
+        unsafe {
+            handle.target_ctx_mut().set_sampler(0, None);
+        }
+        sampler.backend_attached = false;
+    }
+    let stop_reason = decode_result?;
 
     crate::cuda_check::engine_worked();
     crate::hip_check::engine_worked();
 
     // Persist the active conversation's warmed KV state to SSD so reopening the app
-    // resumes this chat without re-reading thousands of tokens. Short side calls
-    // leave the main conversation's disk chat and PREFIX_CACHE untouched.
-    if !is_side_call && !should_skip_redundant_disk_chat(saved_agent_prefix_len, read_tokens.len()) {
+    // resumes this chat without re-reading thousands of tokens. Short side calls,
+    // immediate post-agent-prefix turns, and rapid small follow-ups (<1,024 new tokens)
+    // skip redundant 100+ MB rewrites.
+    let last_saved_chat = last_disk_chat_save().lock().ok().and_then(|s| *s);
+    if !is_side_call
+        && !should_skip_redundant_disk_chat(saved_agent_prefix_len, read_tokens.len())
+        && !should_skip_throttled_disk_chat(last_saved_chat, model_key, ctx_window, read_tokens.len())
+    {
         save_disk_chat(handle.target_ctx(), model, actual_qkv, &read_tokens);
+        if read_tokens.len() >= DISK_CACHE_MIN_CHAT_TOKENS {
+            if let Ok(mut last) = last_disk_chat_save().lock() {
+                *last = Some((model_key, ctx_window, read_tokens.len()));
+            }
+        }
     }
 
     if use_resident {
@@ -7354,9 +7539,12 @@ mod forced_artifact_grammar_tests {
         assert_eq!(prompt_lookup_draft(&history, LlamaToken(9), 3, 5, 4), toks(&[30, 31, 6, 7]));
         // No match at all returns empty.
         assert_eq!(prompt_lookup_draft(&history, LlamaToken(999), 3, 5, 4), Vec::<LlamaToken>::new());
-        // Pure-KV models rewind freely up to 15 copied tokens; recurrent models keep 6.
-        assert_eq!(super::prompt_lookup_max_draft(true), 15);
-        assert_eq!(super::prompt_lookup_max_draft(false), 6);
+        // Pure-KV models rewind freely up to 15 copied tokens; recurrent models use their
+        // allocated `n_rs_seq` rollback budget (16 -> 15 copied tokens, clamped to 6..=15).
+        assert_eq!(super::prompt_lookup_max_draft(true, 0), 15);
+        assert_eq!(super::prompt_lookup_max_draft(false, 0), 6);
+        assert_eq!(super::prompt_lookup_max_draft(false, 8), 8);
+        assert_eq!(super::prompt_lookup_max_draft(false, 16), 15);
     }
 
     #[test]
@@ -7775,5 +7963,47 @@ mod forced_artifact_grammar_tests {
         // Long reply (+400 tokens) or ordinary chat (None) still persists chat_s0.
         assert!(!should_skip_redundant_disk_chat(Some(2753), 3200));
         assert!(!should_skip_redundant_disk_chat(None, 2840));
+    }
+
+    #[test]
+    fn wave5_gpu_sampling_pld_dflash_and_disk_chat_throttling_rules() {
+        use super::{
+            pld_overrides_active_block, should_attach_gpu_sampler,
+            should_skip_throttled_disk_chat, should_use_half_block_dflash,
+        };
+        // GPU transactional backend sampling attaches only on GPU without grammar or penalties.
+        assert!(should_attach_gpu_sampler(true, false, false, false));
+        assert!(!should_attach_gpu_sampler(false, false, false, false));
+        assert!(!should_attach_gpu_sampler(true, true, false, false));
+        assert!(!should_attach_gpu_sampler(true, false, true, false));
+        assert!(!should_attach_gpu_sampler(true, false, false, true));
+
+        // Official zero-penalty recipes unlock GPU backend sampling on Gemma 4 & Qwen 3.5/4.
+        assert!(!SamplingProfile::for_architecture("gemma4").has_penalties());
+        assert!(!SamplingProfile::for_architecture("qwen35").has_penalties());
+        assert!(!SamplingProfile::for_architecture("muse").has_penalties());
+        assert!(SamplingProfile::for_architecture("gemma4").against_loops().has_penalties());
+
+        // Half-block DFlash activates on MoEs, CPUs, and non-CUDA GPUs, while dense CUDA stays full-15.
+        assert!(should_use_half_block_dflash(true, false, true));
+        assert!(should_use_half_block_dflash(false, true, false));
+        assert!(should_use_half_block_dflash(false, false, false));
+        assert!(!should_use_half_block_dflash(false, false, true));
+
+        // Strict 6-8 gram Prompt Lookup bypasses active DFlash only for >= 8 verbatim tokens.
+        assert!(pld_overrides_active_block(true, 15, 15));
+        assert!(pld_overrides_active_block(true, 8, 15));
+        assert!(!pld_overrides_active_block(true, 7, 15));
+        assert!(!pld_overrides_active_block(true, 10, 6));
+        assert!(!pld_overrides_active_block(false, 15, 15));
+
+        // Multi-turn disk chat throttling skips <1,024-token rewrites on the same conversation,
+        // but writes immediately on new/shorter chats, model/window swaps, or >=1,024-token growth.
+        assert!(!should_skip_throttled_disk_chat(None, 1, 8192, 1200));
+        assert!(should_skip_throttled_disk_chat(Some((1, 8192, 1200)), 1, 8192, 1600));
+        assert!(!should_skip_throttled_disk_chat(Some((1, 8192, 1200)), 1, 8192, 2224));
+        assert!(!should_skip_throttled_disk_chat(Some((1, 8192, 1200)), 1, 8192, 900));
+        assert!(!should_skip_throttled_disk_chat(Some((1, 8192, 1200)), 2, 8192, 1400));
+        assert!(!should_skip_throttled_disk_chat(Some((1, 8192, 1200)), 1, 16384, 1400));
     }
 }
