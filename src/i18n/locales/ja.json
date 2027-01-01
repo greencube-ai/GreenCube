@@ -1815,5 +1815,11 @@
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**どのモデルも手動で設定できます。** 設定、エンジン、調整にあります。いつでも自動に戻せます。",
   "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**オープンソース。** GreenCubeのコードはすべて、MITライセンスでGitHubにあります。",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**メールの宛先が正しくなることが増えました。** それでも、まず名前を確認してください。送信を押すまで何も送られません。",
-  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**小さな集計をひとつ。** GreenCubeは週に1回、もう1台のPCで使われたことを、バージョン、システム、インストールした週とともに私たちに知らせます。名前や、あなたが書いた内容は含みません。設定、ヘルプでオフにできます。"
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**小さな集計をひとつ。** GreenCubeは週に1回、もう1台のPCで使われたことを、バージョン、システム、インストールした週とともに私たちに知らせます。名前や、あなたが書いた内容は含みません。設定、ヘルプでオフにできます。",
+  "Faster replies, faster code edits, and instant coding-agent restarts": "より速い返信、より速いコード編集、コーディングエージェントの即時再開",
+  "**Faster replies on GPUs and laptops.** Code edits, structured output, and long chats run significantly faster across 4 GB to 48 GB graphics cards and CPU laptops.": "**GPUでもノートPCでも返信が高速化。** 4 GB〜48 GBのグラフィックボードやCPUノートPCで、コード編集・構造化出力・長いチャットが大幅に速くなりました。",
+  "**Big models fly on 8–16 GB cards.** Larger models like Gemma 4 26B and Qwen 4 35B load smarter and answer faster without running out of graphics memory.": "**8〜16 GBカードで大規模モデルが軽快に動作。** Gemma 4 26BやQwen 4 35Bのような大規模モデルが、グラフィックメモリ不足に陥らずより賢く読み込まれ、素早く応答します。",
+  "**Instant coding-agent restarts.** GreenCube saves the agent's setup in the background so reopening a coding session starts in seconds instead of re-reading everything.": "**コーディングエージェントを瞬時に再開。** GreenCubeがエージェントの準備状態をバックグラウンドで保存するため、セッションを開き直してもすべてを読み直さず数秒で再開できます。",
+  "**Smarter model pick on 8 GB GPUs.** PCs with 8 GB graphics cards now automatically choose the stronger 12B model instead of holding back.": "**8 GB GPUでのモデル選択を最適化。** 8 GBグラフィックボード搭載PCでは、控えめなモデルではなく、より高性能な12Bモデルを自動的に選ぶようになりました。",
+  "**Better Linux keyring and exact math.** Saved credentials use the system keyring on Linux, and typed price lists add up cleanly without rounding mistakes.": "**Linuxキーリングの改善と正確な計算。** Linuxでは保存した認証情報にシステムキーリングを使用し、入力した価格リストも丸め誤差なく正確に合計します。"
 }

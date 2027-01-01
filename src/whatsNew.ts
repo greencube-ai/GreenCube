@@ -21,14 +21,14 @@ export interface WhatsNewEntry {
 }
 
 export const WHATS_NEW: WhatsNewEntry = {
-  version: "0.1.58",
-  headline: msg("Eight coding agents, and every model set your way"),
+  version: "0.1.59",
+  headline: msg("Faster replies, faster code edits, and instant coding-agent restarts"),
   items: [
-    msg("**Eight coding agents.** Pick one in the Code tab. It opens already connected to the model on your PC."),
-    msg("**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want."),
-    msg("**Open source.** All of GreenCube's code is on GitHub, under the MIT license."),
-    msg("**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send."),
-    msg("**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help."),
+    msg("**Faster replies on GPUs and laptops.** Code edits, structured output, and long chats run significantly faster across 4 GB to 48 GB graphics cards and CPU laptops."),
+    msg("**Big models fly on 8–16 GB cards.** Larger models like Gemma 4 26B and Qwen 4 35B load smarter and answer faster without running out of graphics memory."),
+    msg("**Instant coding-agent restarts.** GreenCube saves the agent's setup in the background so reopening a coding session starts in seconds instead of re-reading everything."),
+    msg("**Smarter model pick on 8 GB GPUs.** PCs with 8 GB graphics cards now automatically choose the stronger 12B model instead of holding back."),
+    msg("**Better Linux keyring and exact math.** Saved credentials use the system keyring on Linux, and typed price lists add up cleanly without rounding mistakes."),
   ],
 };
 
@@ -36,6 +36,7 @@ export const WHATS_NEW: WhatsNewEntry = {
 /// (0.1.43 straight to 0.1.46) is told what else changed since they last
 /// updated, one line each. Move WHATS_NEW here when writing the next one.
 export const EARLIER: { version: string; headline: string }[] = [
+  { version: "0.1.58", headline: msg("Eight coding agents, and every model set your way") },
   { version: "0.1.57", headline: msg("Tables in the chat, and an email card for every email") },
   { version: "0.1.56", headline: msg("Faster on NVIDIA cards, and more models to choose from") },
   { version: "0.1.55", headline: msg("Talk to it, code with it, and sign in with any email") },

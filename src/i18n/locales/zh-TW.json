@@ -1815,5 +1815,11 @@
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**任何模型都能手動設定。** 在設定、引擎、調校裡。隨時可以改回自動。",
   "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**開放原始碼。** GreenCube 的全部程式碼都在 GitHub 上，採用 MIT 授權。",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**電子郵件更常寄給對的人。** 還是請先看一下名字：在你按下傳送之前，什麼都不會寄出去。",
-  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**一個小小的統計。** GreenCube 每週一次告訴我們又有一台電腦用過它，附上版本、系統和安裝的那一週。沒有名字，也沒有你寫的任何內容。你可以在設定、說明裡關掉。"
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**一個小小的統計。** GreenCube 每週一次告訴我們又有一台電腦用過它，附上版本、系統和安裝的那一週。沒有名字，也沒有你寫的任何內容。你可以在設定、說明裡關掉。",
+  "Faster replies, faster code edits, and instant coding-agent restarts": "更快的回覆、更快的程式碼編輯，以及程式設計代理即時重啟",
+  "**Faster replies on GPUs and laptops.** Code edits, structured output, and long chats run significantly faster across 4 GB to 48 GB graphics cards and CPU laptops.": "**在顯示卡和筆電上回覆更快。** 在 4 GB 至 48 GB 顯示卡以及純 CPU 筆電上，程式碼編輯、結構化輸出與長對話的執行速度都明顯提升。",
+  "**Big models fly on 8–16 GB cards.** Larger models like Gemma 4 26B and Qwen 4 35B load smarter and answer faster without running out of graphics memory.": "**大型模型在 8–16 GB 顯示卡上流暢飛快。** 像 Gemma 4 26B 與 Qwen 4 35B 這樣的大型模型載入更聰明、回應更快，且不會耗盡顯示記憶體。",
+  "**Instant coding-agent restarts.** GreenCube saves the agent's setup in the background so reopening a coding session starts in seconds instead of re-reading everything.": "**程式設計代理即時重啟。** GreenCube 會在背景保存代理的初始化狀態，重新開啟程式設計工作階段只需幾秒，無須重新讀取全部內容。",
+  "**Smarter model pick on 8 GB GPUs.** PCs with 8 GB graphics cards now automatically choose the stronger 12B model instead of holding back.": "**8 GB 顯示卡的模型選擇更聰明。** 配備 8 GB 顯示卡的電腦現在會自動選擇更強的 12B 模型，而不再保守降級。",
+  "**Better Linux keyring and exact math.** Saved credentials use the system keyring on Linux, and typed price lists add up cleanly without rounding mistakes.": "**更好的 Linux 金鑰圈與精確計算。** 在 Linux 上儲存的憑證會使用系統金鑰圈，手動輸入的價格清單也能準確加總，不再出現捨入誤差。"
 }

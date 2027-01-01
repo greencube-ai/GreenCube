@@ -1815,5 +1815,11 @@
   "**Set any model by hand.** It's in Settings, Engine, Tune. You can go back to automatic whenever you want.": "**任何模型都能手动设置。** 在设置、引擎、调校里。随时可以改回自动。",
   "**Open source.** All of GreenCube's code is on GitHub, under the MIT license.": "**开源。** GreenCube 的全部代码都在 GitHub 上，采用 MIT 许可证。",
   "**Emails find the right person more often.** Still look at the name first: nothing goes out until you press Send.": "**邮件更常发给对的人。** 还是请先看一下名字：在你按下发送之前，什么都不会发出去。",
-  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**一个小小的统计。** GreenCube 每周一次告诉我们又有一台电脑用过它，附带版本、系统和安装的那一周。没有名字，也没有你写的任何内容。你可以在设置、帮助里关掉。"
+  "**One small count.** Once a week GreenCube tells us that one more PC used it, with the version, the system and the week it was installed. No name, nothing you write. You can turn it off in Settings, Help.": "**一个小小的统计。** GreenCube 每周一次告诉我们又有一台电脑用过它，附带版本、系统和安装的那一周。没有名字，也没有你写的任何内容。你可以在设置、帮助里关掉。",
+  "Faster replies, faster code edits, and instant coding-agent restarts": "更快的回复、更快的代码编辑，以及编程智能体瞬间重启",
+  "**Faster replies on GPUs and laptops.** Code edits, structured output, and long chats run significantly faster across 4 GB to 48 GB graphics cards and CPU laptops.": "**在显卡和笔记本上回复更快。** 在 4 GB 至 48 GB 显卡以及纯 CPU 笔记本上，代码编辑、结构化输出和长对话的运行速度都明显提升。",
+  "**Big models fly on 8–16 GB cards.** Larger models like Gemma 4 26B and Qwen 4 35B load smarter and answer faster without running out of graphics memory.": "**大模型在 8–16 GB 显卡上疾速运行。** 像 Gemma 4 26B 和 Qwen 4 35B 这样的较大模型加载更聪明、响应更快，而不会耗尽显存。",
+  "**Instant coding-agent restarts.** GreenCube saves the agent's setup in the background so reopening a coding session starts in seconds instead of re-reading everything.": "**编程智能体瞬间重启。** GreenCube 会在后台保存智能体的初始化状态，重新打开编程会话只需几秒，无需重新读取全部内容。",
+  "**Smarter model pick on 8 GB GPUs.** PCs with 8 GB graphics cards now automatically choose the stronger 12B model instead of holding back.": "**8 GB 显卡的模型选择更聪明。** 配备 8 GB 显卡的电脑现在会自动选择更强的 12B 模型，而不再保守降级。",
+  "**Better Linux keyring and exact math.** Saved credentials use the system keyring on Linux, and typed price lists add up cleanly without rounding mistakes.": "**更好的 Linux 密钥环与精确计算。** 在 Linux 上保存的凭据会使用系统密钥环，手动输入的价格清单也能准确求和，不再出现舍入误差。"
 }

@@ -3,7 +3,7 @@
 const PRO_WORKSPACE_ENABLED = true;
 
 export const RELEASE_SCOPE = {
-  version: "0.1.58",
+  version: "0.1.59",
   platforms: ["windows-x64", "linux-x86_64", "macos-aarch64", "macos-x64"],
   product: "pro-workspace",
   license: "Free and open source (MIT), no account needed",
