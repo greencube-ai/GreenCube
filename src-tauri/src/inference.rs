@@ -7969,7 +7969,7 @@ mod forced_artifact_grammar_tests {
     fn wave5_gpu_sampling_pld_dflash_and_disk_chat_throttling_rules() {
         use super::{
             pld_overrides_active_block, should_attach_gpu_sampler,
-            should_skip_throttled_disk_chat, should_use_half_block_dflash,
+            should_skip_throttled_disk_chat, should_use_half_block_dflash, SamplingProfile,
         };
         // GPU transactional backend sampling attaches only on GPU without grammar or penalties.
         assert!(should_attach_gpu_sampler(true, false, false, false));
