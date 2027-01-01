@@ -332,7 +332,7 @@ impl BlockDraftGate {
     fn is_high_cost_ratio(&self) -> bool {
         let (step_s, samples) = self.probe_step_s();
         self.off_samples >= Self::BASELINE_SAMPLES
-            && samples >= 2
+            && samples >= 1
             && step_s > Self::HIGH_COST_RATIO * self.off_step_s
     }
 
@@ -348,7 +348,7 @@ impl BlockDraftGate {
 
     fn warmup_on_steps(&self, step_s: f32, samples: u32) -> u32 {
         if self.off_samples >= Self::BASELINE_SAMPLES
-            && samples >= 2
+            && samples >= 1
             && step_s > Self::HIGH_COST_RATIO * self.off_step_s
         {
             Self::HIGH_RATIO_WARMUP_ON_STEPS
@@ -390,6 +390,13 @@ impl BlockDraftGate {
 
     pub const fn is_resting(&self) -> bool {
         self.resting
+    }
+
+    /// True on the single resting step immediately before the next probe step,
+    /// so the caller can skip `mtp.process` on every other resting token and
+    /// still feed a fresh anchor feature into `ctx_dft` right before probing.
+    pub fn will_probe_next(&self) -> bool {
+        self.resting && self.resting_steps.saturating_add(1) >= self.probe_interval()
     }
 
     pub const fn active_depth(&self) -> usize {
@@ -534,7 +541,7 @@ impl BlockDraftGate {
         }
 
         if self.on_steps_in_answer >= self.warmup_on_steps(active_step_s, active_samples)
-            && active_samples >= 2
+            && active_samples >= 1
             && self.off_samples >= Self::BASELINE_SAMPLES
         {
             let speed_on = self.mean_tokens / active_step_s;
@@ -988,5 +995,52 @@ mod tests {
             gate35.learn(7, 1, Some(0.060));
         }
         assert!(gate35.is_resting(), "Qwen4 35B DFlash with guessed=7 < half_depth=8 must rest");
+    }
+
+    #[test]
+    fn block_gate_will_probe_next_fires_only_on_pre_probe_resting_step() {
+        // Normal ratio (2.7x < 3x -> probe_interval = 24): resting steps 1..22 have
+        // will_probe_next() == false, step 23 has will_probe_next() == true, step 24 probes!
+        let mut gate = BlockDraftGate::new(15);
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.017));
+        }
+        for _ in 0..4 {
+            assert_eq!(gate.next(), 15);
+            gate.learn(15, 1, Some(0.046));
+        }
+        assert!(gate.is_resting());
+        let mut woke_at = Vec::new();
+        for step in 1..=24 {
+            let g = gate.next();
+            if g == 0 {
+                if gate.will_probe_next() {
+                    woke_at.push(step);
+                }
+                gate.learn(0, 0, Some(0.017));
+            } else {
+                assert_eq!(step, 24, "probe should fire on step 24");
+                assert!(!gate.will_probe_next());
+            }
+        }
+        assert_eq!(woke_at, vec![23], "must wake draft KV only on step 23 right before step 24 probe");
+    }
+
+    #[test]
+    fn block_gate_high_ratio_rests_in_two_steps_even_if_first_step_untimed() {
+        let mut gate = BlockDraftGate::new(15);
+        for _ in 0..2 {
+            assert_eq!(gate.next(), 0);
+            gate.learn(0, 0, Some(0.095));
+        }
+        // Simulate first active step untimed (`first_step = true` -> `seconds = None`),
+        // second active step timed at 350ms (3.68x ratio > 3.0x): must still rest in 2 steps!
+        assert_eq!(gate.next(), 15);
+        gate.learn(15, 1, None);
+        assert!(!gate.is_resting());
+        assert_eq!(gate.next(), 15);
+        gate.learn(15, 1, Some(0.350));
+        assert!(gate.is_resting(), "high-ratio laptop must rest in 2 steps even when step 1 is untimed");
     }
 }

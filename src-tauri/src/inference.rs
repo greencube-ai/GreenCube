@@ -2168,9 +2168,12 @@ fn helper_params_for_kind(
         .with_moe_cache_cpu_share(0.0);
     // Built-in NextN MTP (Qwen 4 / DeepSeek) decodes every prefill chunk into
     // `ctx_dft` in a single `llama_process()` call, so it must keep the target's
-    // prefill batch size; shared-KV / chunked drafters only need a 64-token batch.
+    // prefill batch size. Block drafters (DFlash/DSpark/LiliCorr) also prefill
+    // target features across the full prompt, so give them a 512-token microbatch
+    // instead of 64 (8x fewer GPU/iGPU prefill dispatches on 2K-8K prompts).
     if !full_prefill_batch {
-        params = params.with_n_batch(64).with_n_ubatch(64);
+        let draft_batch = if kind.is_block_drafter() { window.min(512).max(64) } else { 64 };
+        params = params.with_n_batch(draft_batch).with_n_ubatch(draft_batch);
     }
     if kind.is_block_drafter() {
         // DFlash/DFlash2/DSpark/LiliCorr decode anchor + n_max masks in one pass
@@ -3327,11 +3330,13 @@ fn f16_flash_attention_policy(
     if is_processor_only {
         return None;
     }
-    if is_cuda {
+    if is_cuda || is_integrated_gpu {
+        // CUDA and modern Vulkan integrated GPUs (Intel Core Ultra / AMD iGPU on b13604+)
+        // gain +4% decode and +63% prefill with F16 KV + Flash Attention ON.
         return Some(1);
     }
-    let is_amd_or_intel_vulkan = is_integrated_gpu || (is_vulkan_build && !has_nvidia);
-    if is_amd_or_intel_vulkan {
+    let is_discrete_amd_vulkan = is_vulkan_build && !has_nvidia;
+    if is_discrete_amd_vulkan {
         Some(0)
     } else {
         None
@@ -3366,7 +3371,7 @@ pub(crate) fn graphics_is_integrated() -> bool {
         log::info!(
             "Graphics: {}",
             if integrated && !dedicated {
-                "integrated (16-bit caches; GPU flash attention off, CPU flash attention on)"
+                "integrated (GPU flash attention on, CPU flash attention on)"
             } else {
                 "dedicated or none"
             }
@@ -3381,8 +3386,8 @@ pub(crate) fn graphics_is_integrated() -> bool {
 /// chip supports it.
 pub(crate) fn measuring_flash_attention(params: LlamaContextParams) -> LlamaContextParams {
     match std::env::var("GREENCUBE_FA").as_deref().map(str::trim) {
-        Ok("on") => params.with_flash_attention_policy(1),
-        Ok("off") => params.with_flash_attention_policy(0),
+        Ok("on" | "1" | "true") => params.with_flash_attention_policy(1),
+        Ok("off" | "0" | "false") => params.with_flash_attention_policy(0),
         _ => params,
     }
 }
@@ -3426,6 +3431,7 @@ fn decide_quantized_kv(
     processor_only: bool,
     fit_kv: crate::runtime::FitKvMode,
     is_integrated: bool,
+    compact_kv_arch: bool,
     is_discrete_amd_vulkan: bool,
     card_window: Option<u32>,
     avail_gb: u64,
@@ -3452,10 +3458,13 @@ fn decide_quantized_kv(
         crate::runtime::FitKvMode::F16 => return false,
         crate::runtime::FitKvMode::Auto => {}
     }
-    // Integrated laptop GPUs (shared system memory): Q8_0 + FA ON cuts memory bandwidth in half
-    // and measured +48% to +57% faster with MTP while doubling the safe context window (11 Dec).
+    // Integrated laptop GPUs (shared system memory):
+    // - Compact-KV SWA/hybrid architectures (Gemma 4, Qwen 3.5, LFM 2.5) already use
+    //   4-8x smaller KV caches; F16 + FA ON wins +63% prefill and +4% decode on Intel
+    //   Vulkan iGPU when Rung 1 fits (tight RAM still falls back to Rung 2 Q8_0 lock).
+    // - Full-attention architectures use Q8_0 + FA ON to cut bandwidth and double context.
     if is_integrated {
-        return true;
+        return !compact_kv_arch;
     }
     // Discrete non-NVIDIA Vulkan (AMD RX cards): F16 + FA OFF wins when dedicated VRAM fits.
     if is_discrete_amd_vulkan {
@@ -3477,6 +3486,9 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
     let is_cuda =
         crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
     let is_integrated = !processor_only && !is_cuda && graphics_is_integrated();
+    let compact_kv_arch = model
+        .meta_val_str("general.architecture")
+        .is_ok_and(|arch| crate::runtime::arch_prefers_f16_kv_on_igpu(&arch));
     let is_discrete_amd_vulkan = !processor_only && crate::runtime::is_discrete_amd_vulkan();
     let card_window = crate::runtime::window_on_card();
 
@@ -3507,6 +3519,7 @@ pub(crate) fn should_use_quantized_kv(model: &LlamaModel) -> bool {
         processor_only,
         fit_kv,
         is_integrated,
+        compact_kv_arch,
         is_discrete_amd_vulkan,
         card_window,
         avail_gb,
@@ -6194,6 +6207,21 @@ where
         });
         // The first step of an answer can include one-off work of the graphics driver.
         let mut first_step = true;
+        // When a block drafter (DFlash) is resting, we skip `mtp.process` completely
+        // (eliminating 2-34 ms/tok of hidden draft-model forward passes on every resting
+        // token) and mark `ctx_dft` stale so we reset & re-seed it cleanly right before
+        // the next probe step or at end of turn.
+        let mut draft_kv_stale = false;
+        let profile_step = std::env::var("GREENCUBE_PROFILE_STEP")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        let mut prof_draft_us = 0u64;
+        let mut prof_target_us = 0u64;
+        let mut prof_process_us = 0u64;
+        let mut prof_sample_us = 0u64;
+        let mut prof_rollback_us = 0u64;
+        let mut prof_rest_steps = 0u32;
+        let mut prof_active_steps = 0u32;
+        let mut prof_pld_steps = 0u32;
 
         let reason = loop {
             if model.is_eog_token(next_token) {
@@ -6253,6 +6281,7 @@ where
             }
             let mut silent_guess = None;
             let mut target_guesses = deepest;
+            let t_draft = profile_step.then(std::time::Instant::now);
             let raw_draft = if using_pld {
                 pld_draft
             } else if rem_after > 0 {
@@ -6269,6 +6298,10 @@ where
                     silent_guess = guess.first().copied();
                 }
                 if guesses == 0 {
+                    Vec::new()
+                } else if is_block_drafter && draft_kv_stale {
+                    // Safety guard: never draft from a stale draft KV cache; let this
+                    // step run `mtp.process` to re-seed `ctx_dft` cleanly first.
                     Vec::new()
                 } else {
                     let drafted = mtp
@@ -6289,14 +6322,23 @@ where
             } else {
                 Vec::new()
             };
+            if let Some(t) = t_draft {
+                prof_draft_us += t.elapsed().as_micros() as u64;
+            }
             let mtp_draft_pending = !using_pld && (!raw_draft.is_empty() || silent_guess.is_some());
             let max_step_draft = if using_pld { pld_max } else { target_guesses.min(deepest) };
             let draft_len = raw_draft.len().min(rem_after).min(max_step_draft);
             let draft = &raw_draft[..draft_len];
             if using_pld {
                 pld_drafted_total += draft.len();
+                prof_pld_steps += 1;
             } else {
                 drafted_total += draft.len();
+                if draft.is_empty() {
+                    prof_rest_steps += 1;
+                } else {
+                    prof_active_steps += 1;
+                }
             }
 
             let pos0 = n_cur;
@@ -6309,25 +6351,47 @@ where
                     .add(dtok, pos0 + 1 + i as i32, &[0], true)
                     .context("Failed to add draft token to MTP verify batch")?;
             }
+            let t_target = profile_step.then(std::time::Instant::now);
             if let Err(error) = mtp.target_context_mut().decode(&mut verify_batch) {
                 if mtp_draft_pending {
                     let _ = mtp.accept(0);
                 }
                 return Err(pass_failed("MTP verify pass", error));
             }
+            if let Some(t) = t_target {
+                prof_target_us += t.elapsed().as_micros() as u64;
+            }
             let own_draft_kv = draft_has_own_kv(mtp.kind(), model.n_layer_nextn());
             let nextn_own_kv = mtp.kind().needs_mtp_context() && model.n_layer_nextn() > 0;
+            let block_resting_now = is_block_drafter && block_gate.as_ref().is_some_and(|g| g.is_resting());
+            let block_waking_for_probe = block_gate.as_ref().is_some_and(|g| g.will_probe_next());
+            let skip_resting_block_process = block_resting_now
+                && draft.is_empty()
+                && target_guesses == 0
+                && !block_waking_for_probe;
+            let t_proc = profile_step.then(std::time::Instant::now);
             if !using_pld {
-                // Built-in NextN MTP (`draft()`) wrote speculative draft tokens at
-                // positions `>= pos0` into `ctx_dft`; trim them before `process()`
-                // writes the verified target hidden states at `pos0..`, avoiding
-                // M-RoPE `X >= Y` position collisions.
-                if nextn_own_kv {
-                    let _ = mtp
-                        .draft_context_mut()
-                        .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
+                if skip_resting_block_process {
+                    draft_kv_stale = true;
+                } else {
+                    if is_block_drafter && draft_kv_stale {
+                        let _ = mtp.draft_context_mut().clear_kv_cache_seq(Some(0), None, None);
+                        draft_kv_stale = false;
+                    }
+                    // Built-in NextN MTP (`draft()`) wrote speculative draft tokens at
+                    // positions `>= pos0` into `ctx_dft`; trim them before `process()`
+                    // writes the verified target hidden states at `pos0..`, avoiding
+                    // M-RoPE `X >= Y` position collisions.
+                    if nextn_own_kv {
+                        let _ = mtp
+                            .draft_context_mut()
+                            .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
+                    }
+                    let _ = mtp.process(&verify_batch);
                 }
-                let _ = mtp.process(&verify_batch);
+            }
+            if let Some(t) = t_proc {
+                prof_process_us += t.elapsed().as_micros() as u64;
             }
 
             read_tokens.push(next_token);
@@ -6336,6 +6400,7 @@ where
             let mut n_accepted = 0u16;
             let mut early_stop: Option<StreamStop> = None;
             let mut replacement_next: Option<LlamaToken> = None;
+            let t_samp = profile_step.then(std::time::Instant::now);
 
             for (i, &dtok) in draft.iter().enumerate() {
                 let verified = sampler.pick_ith(mtp.target_context(), i as i32);
@@ -6372,26 +6437,43 @@ where
                     break;
                 }
             }
-
-            // Keep MTP's hidden-state cursor (`pending_h`) aligned to the exact last
-            // accepted token when Prompt Lookup supplied this step's draft.
-            if using_pld {
-                if nextn_own_kv {
-                    let _ = mtp
-                        .draft_context_mut()
-                        .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
-                }
-                accepted_batch.clear();
-                let _ = accepted_batch.add(next_token, pos0, &[0], true);
-                for (i, &dtok) in draft[..n_accepted as usize].iter().enumerate() {
-                    let _ = accepted_batch.add(dtok, pos0 + 1 + i as i32, &[0], true);
-                }
-                let _ = mtp.process(&accepted_batch);
+            if let Some(t) = t_samp {
+                prof_sample_us += t.elapsed().as_micros() as u64;
             }
 
+            // Keep MTP's hidden-state cursor (`pending_h`) aligned to the exact last
+            // accepted token when Prompt Lookup supplied this step's draft — except when
+            // a block drafter is resting (zero-overhead resting path).
+            let t_proc2 = profile_step.then(std::time::Instant::now);
+            if using_pld {
+                if block_resting_now && !block_waking_for_probe {
+                    draft_kv_stale = true;
+                } else {
+                    if is_block_drafter && draft_kv_stale {
+                        let _ = mtp.draft_context_mut().clear_kv_cache_seq(Some(0), None, None);
+                        draft_kv_stale = false;
+                    }
+                    if nextn_own_kv {
+                        let _ = mtp
+                            .draft_context_mut()
+                            .clear_kv_cache_seq(Some(0), Some(pos0 as u32), None);
+                    }
+                    accepted_batch.clear();
+                    let _ = accepted_batch.add(next_token, pos0, &[0], true);
+                    for (i, &dtok) in draft[..n_accepted as usize].iter().enumerate() {
+                        let _ = accepted_batch.add(dtok, pos0 + 1 + i as i32, &[0], true);
+                    }
+                    let _ = mtp.process(&accepted_batch);
+                }
+            }
+            if let Some(t) = t_proc2 {
+                prof_process_us += t.elapsed().as_micros() as u64;
+            }
+
+            let t_rb = profile_step.then(std::time::Instant::now);
             if (n_accepted as usize) < draft.len() {
                 undo_guesses(mtp.target_context_mut(), n_cur)?;
-                if own_draft_kv {
+                if own_draft_kv && !draft_kv_stale {
                     // `process(&verify_batch)` wrote KV entries for every verified
                     // position including rejected drafts; trim draft KV caches
                     // (DFlash, DFlash2, EAGLE-3, Simple, and built-in NextN MTP) to
@@ -6404,6 +6486,9 @@ where
             if mtp_draft_pending {
                 let _ = mtp.accept(n_accepted);
             }
+            if let Some(t) = t_rb {
+                prof_rollback_us += t.elapsed().as_micros() as u64;
+            }
             if using_pld {
                 pld_accepted_total += n_accepted as usize;
             } else {
@@ -6413,10 +6498,14 @@ where
             if let Some(stop) = early_stop {
                 break stop;
             }
+            let t_samp2 = profile_step.then(std::time::Instant::now);
             next_token = match replacement_next {
                 Some(tok) => tok,
                 None => sampler.pick_ith(mtp.target_context(), draft.len() as i32),
             };
+            if let Some(t) = t_samp2 {
+                prof_sample_us += t.elapsed().as_micros() as u64;
+            }
             let seconds = (!first_step && silent_guess.is_none()).then(|| step_started.elapsed().as_secs_f32());
             if let Some(guess) = silent_guess {
                 depth.learn_silent(guess == next_token);
@@ -6436,6 +6525,30 @@ where
             }
             first_step = false;
         };
+        if draft_kv_stale {
+            // Reset stale draft KV so the next turn's prefill starts at a clean position.
+            let _ = mtp.draft_context_mut().clear_kv_cache_seq(Some(0), None, None);
+        }
+        if profile_step {
+            let total_steps = (prof_rest_steps + prof_active_steps + prof_pld_steps).max(1) as u64;
+            log::info!(
+                "Step profile ({}): steps={} (rest={}, active={}, pld={}) | total ms: draft={:.1}, target={:.1}, process={:.1}, sample={:.1}, rollback={:.1} | avg us/step: draft={}, target={}, process={}, sample={}",
+                mtp.kind().label(),
+                total_steps,
+                prof_rest_steps,
+                prof_active_steps,
+                prof_pld_steps,
+                prof_draft_us as f64 / 1000.0,
+                prof_target_us as f64 / 1000.0,
+                prof_process_us as f64 / 1000.0,
+                prof_sample_us as f64 / 1000.0,
+                prof_rollback_us as f64 / 1000.0,
+                prof_draft_us / total_steps,
+                prof_target_us / total_steps,
+                prof_process_us / total_steps,
+                prof_sample_us / total_steps,
+            );
+        }
         let (best_depth, step_ms, copy_ms) = (depth.best(), depth.milliseconds(), copied.milliseconds());
         if let Ok(mut learned) = DRAFT_DEPTH.lock() {
             *learned = Some((depth, copied));
@@ -7136,6 +7249,7 @@ mod tests {
             false,
             FitKvMode::Q8_0,
             false,
+            false,
             true,
             Some(16_384),
             40,
@@ -7147,16 +7261,43 @@ mod tests {
             false,
             FitKvMode::F16,
             false,
+            false,
             true,
             Some(4_096),
             2,
         ));
-        // FitKvMode::Auto preserves hardware-aware defaults: iGPU -> Q8_0, roomy AMD -> F16.
+        // FitKvMode::Auto preserves hardware-aware defaults:
+        // - full-attention iGPU -> Q8_0
+        // - compact-KV SWA/hybrid iGPU (Gemma 4 / Qwen 3.5) -> F16 (+63% prefill), unless Rung 2 locked Q8_0
+        // - roomy AMD -> F16
         assert!(decide_quantized_kv(
             None,
             true,
             false,
             FitKvMode::Auto,
+            true,
+            false,
+            false,
+            None,
+            10,
+        ));
+        assert!(!decide_quantized_kv(
+            None,
+            true,
+            false,
+            FitKvMode::Auto,
+            true,
+            true,
+            false,
+            None,
+            10,
+        ));
+        assert!(decide_quantized_kv(
+            None,
+            true,
+            false,
+            FitKvMode::Q8_0,
+            true,
             true,
             false,
             None,
@@ -7167,6 +7308,7 @@ mod tests {
             true,
             false,
             FitKvMode::Auto,
+            false,
             false,
             true,
             Some(32_768),
@@ -7180,6 +7322,7 @@ mod tests {
             FitKvMode::Q8_0,
             true,
             false,
+            false,
             Some(8_192),
             4,
         ));
@@ -7189,6 +7332,7 @@ mod tests {
             true,
             false,
             FitKvMode::Q8_0,
+            false,
             false,
             true,
             Some(16_384),
@@ -7201,12 +7345,13 @@ mod tests {
             true,
             FitKvMode::Q8_0,
             false,
+            false,
             true,
             Some(16_384),
             40,
         ));
         // An NVIDIA card keeps the long window, whichever engine it runs on.
-        assert!(decide_quantized_kv(None, true, false, FitKvMode::Auto, false, false, Some(131_072), 40));
+        assert!(decide_quantized_kv(None, true, false, FitKvMode::Auto, false, false, false, Some(131_072), 40));
         // MTP placement gate honours the ladder's gpu_mtp_allowed decision,
         // skips cross-device CPU MTP when target is on GPU, and keeps the helper
         // beside an engine that runs on the processor.
@@ -7220,8 +7365,8 @@ mod tests {
     fn f16_flash_attention_stays_default_on_cpu_for_igpu_laptops() {
         // Integrated GPU laptop running on CPU must NOT disable flash attention.
         assert_eq!(f16_flash_attention_policy(false, true, true, true, false), None);
-        // Same laptop running ON the integrated GPU still disables flash attention.
-        assert_eq!(f16_flash_attention_policy(false, false, true, true, false), Some(0));
+        // Same laptop running ON the integrated GPU enables flash attention (+63% prefill on E4B).
+        assert_eq!(f16_flash_attention_policy(false, false, true, true, false), Some(1));
         // Discrete AMD Vulkan on GPU disables flash attention; on CPU leaves default.
         assert_eq!(f16_flash_attention_policy(false, false, false, true, false), Some(0));
         assert_eq!(f16_flash_attention_policy(false, true, false, true, false), None);

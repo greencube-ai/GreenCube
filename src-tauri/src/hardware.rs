@@ -1036,12 +1036,21 @@ pub(crate) fn choose_decode_threads_from_classes(classes: &[u8]) -> usize {
         return fallback;
     }
     // 3-tier hybrid CPUs (P-cores + E-cores + low-power LP-E island cores):
-    // exclude the slowest LP-E tier whose low clock causes OpenMP barrier stalls.
+    // exclude the slowest LP-E tier AND cap E-core oversubscription on memory-bandwidth-bound
+    // single-token decode (measured on Core Ultra 5 125U 2P+8E+2LPE: 6 threads beats 8-10
+    // threads by +8% to +33% on CPU decode, while batch_threads keeps full P+E for prefill).
     if distinct.len() >= 3 {
         let slowest = distinct[0];
+        let fastest = *distinct.last().unwrap_or(&0);
+        let p_cores = classes.iter().filter(|&&c| c == fastest).count();
         let non_lpe = classes.iter().filter(|&&c| c > slowest).count();
         if non_lpe >= 4 {
-            return non_lpe;
+            let capped = if p_cores < 6 && non_lpe > 6 {
+                (p_cores + 4).min(non_lpe)
+            } else {
+                non_lpe
+            };
+            return capped;
         }
     }
     let fastest = *distinct.last().unwrap_or(&0);
@@ -1455,10 +1464,15 @@ mod tests {
             choose_decode_threads_from_classes(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]),
             11
         );
-        // 3-tier hybrid (2 P + 8 E + 2 LP-E): drop the 2 slow LP-E stragglers -> 10 threads.
+        // 3-tier hybrid (2 P + 8 E + 2 LP-E): drop LP-E and cap E-core bus contention -> 6 decode threads.
         assert_eq!(
             choose_decode_threads_from_classes(&[2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]),
-            10
+            6
+        );
+        // 3-tier hybrid with 4 P + 8 E + 2 LP-E -> 8 decode threads.
+        assert_eq!(
+            choose_decode_threads_from_classes(&[2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]),
+            8
         );
     }
 

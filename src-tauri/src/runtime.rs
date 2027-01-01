@@ -1064,17 +1064,38 @@ pub(crate) fn is_discrete_amd_vulkan() -> bool {
         && !crate::hardware::nvidia_adapter_present()
 }
 
+/// Architectures whose KV cache is already 4-8x smaller than standard full-attention
+/// transformers (Gemma 4 5:1 SWA + shared KV, Qwen 3.5 3:1 DeltaNet hybrid, LFM 2.5
+/// ShortConv hybrid). On integrated Vulkan GPUs (b13604+), F16 KV + Flash Attention ON
+/// measured +63% prefill (`280.6` vs `172.1 tok/s`) and +4.3% decode (`8.34` vs `8.00 tok/s`)
+/// on Gemma 4 E4B, and +3.8% prefill on Qwen 3.5 4B — while tight RAM still falls back
+/// safely to Rung 2 Q8_0 KV in the Auto-Fit Ladder.
+pub(crate) fn arch_prefers_f16_kv_on_igpu(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "gemma4" | "qwen35" | "qwen35moe" | "lfm2" | "lfm2moe"
+    )
+}
+
 /// Whether Rung 1 itself should probe with quantized KV (Q8_0/Q4_0 + FA ON):
-/// - Integrated GPUs sharing system RAM prefer Q8_0 (+48–57% faster, 2x ctx).
 /// - Explicit `GREENCUBE_KV=q8|q8_q4|q4` asks for quantized KV from the start
 ///   so `fit_params` sizes the window for the KV type inference will actually use.
+/// - Integrated GPUs sharing system RAM prefer Q8_0 for full-attention models
+///   (+48–57% faster, 2x ctx), while compact-KV SWA/hybrid architectures probe
+///   F16 + FA ON first on Rung 1 and fall back to Q8_0 on Rung 2 if tight.
 #[allow(dead_code)]
-fn prefers_quantized_kv_for_path(allow_q8_kv: bool) -> bool {
+fn prefers_quantized_kv_for_path(allow_q8_kv: bool, header: Option<&GgufHeader>) -> bool {
     if !allow_q8_kv {
         return false;
     }
     let chosen = crate::engine_tuning::cache().is_some_and(|cache| cache != crate::engine_tuning::Cache::F16);
-    chosen || crate::inference::graphics_is_integrated()
+    if chosen {
+        return true;
+    }
+    if !crate::inference::graphics_is_integrated() {
+        return false;
+    }
+    !header.is_some_and(|h| arch_prefers_f16_kv_on_igpu(&h.architecture))
 }
 
 #[allow(dead_code)]
@@ -1915,7 +1936,7 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
     let policy = FitLadderPolicy {
         prefer_f16_amd_vulkan: is_discrete_amd_vulkan(),
         allow_q8_kv,
-        prefer_q8_kv: prefers_quantized_kv_for_path(allow_q8_kv),
+        prefer_q8_kv: prefers_quantized_kv_for_path(allow_q8_kv, header.as_ref()),
         mtp_companion_bytes: mtp_companion_size_bytes(path),
         one_card: graphics_devices_in_use(&llama_cpp_2::list_llama_ggml_backend_devices()) == 1,
     };
@@ -1947,6 +1968,10 @@ fn fitted_gpu_params(path: &str) -> Option<(std::pin::Pin<Box<LlamaModelParams>>
                     base.with_type_k(KvCacheType::F16)
                         .with_type_v(KvCacheType::F16)
                         .with_flash_attention_policy(0)
+                } else if crate::inference::graphics_is_integrated() {
+                    base.with_type_k(KvCacheType::F16)
+                        .with_type_v(KvCacheType::F16)
+                        .with_flash_attention_policy(1)
                 } else {
                     base
                 }
@@ -2711,26 +2736,23 @@ fn cpu_plain_memory(op_offload_enabled: bool, fills_shared: bool) -> bool {
 
 /// Architectures where CPU beats shared-memory integrated graphics from first
 /// principles:
-/// 1. Sparse MoEs (`expert_count > 0`, e.g. LFM2.5-8B-A1B, Mellum2-12B, Qwen4-35B):
-///    CPU skips cold experts via mmap and runs +85-134% faster with 7x faster loads.
-/// 2. GatedDeltaNet hybrids (`qwen35`, `qwen35moe`): per-layer sequential recurrent
-///    kernels stall on Vulkan iGPU barriers (measured live on Intel Core Ultra 5 125U:
-///    Qwen3.5-4B 9.95 tok/s CPU vs 4.79 tok/s Vulkan iGPU, +108%, plus CPU DFlash).
+/// - Sparse MoEs (`expert_count > 0`, e.g. LFM2.5-8B-A1B, Mellum2-12B, Qwen4-35B, Qwen3.5-MoE):
+///   CPU skips cold experts via mmap and runs +85-134% faster with 7x faster loads.
+/// Dense GatedDeltaNet hybrids (`qwen35`, e.g. Qwen 3.5 4B) stay on Vulkan iGPU
+/// (measured on Intel Core Ultra 5 125U: 142 vs 51 tok/s prefill, 2.35x faster cold agent
+/// start, and +86% faster chat at normal 5-6 GB free laptop RAM).
 #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
 fn igpu_prefers_cpu_for_header(header: &GgufHeader) -> bool {
     header.expert_count.unwrap_or(0) > 0
-        || matches!(header.architecture.as_str(), "qwen35" | "qwen35moe")
 }
 
 /// Whether CPU online weight repacking (`CPU_REPACK` via `use_extra_bufts`) should
-/// stay enabled on a pure-CPU load. Repacking duplicates repackable `Q4_K`/`Q8_0`
-/// tensors out of `mmap` into private RAM — faster when RAM has ample headroom,
-/// but when `2 * model_bytes` exceeds total RAM or `1.75 * model_bytes + 1.5 GiB`
-/// exceeds available RAM, the duplicate buffers evict weights into the pagefile
-/// (measured on a 16 GB Core Ultra 5 laptop: LFM2.5-8B 13.1 -> 21.4 tok/s,
-/// Mellum2-12B 11.5 -> 12.8 tok/s, Qwen4-35B +6%).
+/// stay enabled on a pure-CPU load. Repacking only duplicates repackable 2D `Q4_K`/`Q8_0`
+/// weights (~50% of the GGUF, e.g. 1.27 GiB for 2.55 GiB Qwen 3.5 4B), so require
+/// `1.15 * model_bytes + 768 MiB` free RAM (avoids disabling repack on 16 GB laptops at
+/// 4.5-6 GB free RAM while still protecting big 5-10 GiB sparse MoEs from pagefile eviction).
 fn should_repack_cpu_weights(model_bytes: u64, available_ram_bytes: u64, total_ram_bytes: u64) -> bool {
-    const REPACK_HEADROOM_BYTES: u64 = 1_536 * 1024 * 1024;
+    const REPACK_HEADROOM_BYTES: u64 = 768 * 1024 * 1024;
     if model_bytes == 0 || total_ram_bytes == 0 {
         return true;
     }
@@ -2739,7 +2761,7 @@ fn should_repack_cpu_weights(model_bytes: u64, available_ram_bytes: u64, total_r
         return false;
     }
     let needed_avail = model_bytes
-        .saturating_add(model_bytes / 4 * 3)
+        .saturating_add(model_bytes * 3 / 20)
         .saturating_add(REPACK_HEADROOM_BYTES);
     if available_ram_bytes > 0 && needed_avail > available_ram_bytes {
         return false;
@@ -4131,21 +4153,27 @@ mod launch_memory_tests {
             (3_780, true)
         );
         // Tight-RAM CPU repack guard: disable repacking when 2*model > total RAM
-        // or 1.75*model + 1.5 GiB > available RAM (avoids Windows/Linux pagefile thrashing
-        // while keeping small 2.7-3 GiB models repacked on 16 GB laptops).
+        // or 1.15*model + 768 MiB > available RAM (keeps 2.5-3 GiB models repacked at
+        // normal 4.5-6 GB free RAM while protecting 5-10 GiB sparse MoEs from pagefile thrashing).
         const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(super::should_repack_cpu_weights(3 * GIB, 5 * GIB, 16 * GIB));
         assert!(super::should_repack_cpu_weights(3 * GIB, 7 * GIB, 16 * GIB));
-        assert!(super::should_repack_cpu_weights(3 * GIB, 10 * GIB, 16 * GIB));
-        assert!(!super::should_repack_cpu_weights(5 * GIB, 10 * GIB, 16 * GIB));
+        assert!(!super::should_repack_cpu_weights(5 * GIB, 6 * GIB, 16 * GIB));
         assert!(!super::should_repack_cpu_weights(10 * GIB, 12 * GIB, 16 * GIB));
         assert!(super::should_repack_cpu_weights(10 * GIB, 24 * GIB, 32 * GIB));
-        // iGPU CPU-preference predicate: sparse MoEs and GatedDeltaNet hybrids (qwen35)
-        // run faster on CPU than integrated graphics, while dense attention (gemma4) stays on iGPU.
-        assert!(super::igpu_prefers_cpu_for_header(&super::GgufHeader {
+        // iGPU CPU-preference predicate: sparse MoEs (`expert_count > 0`) run faster on
+        // CPU than integrated graphics, while dense models (gemma4, dense qwen35) use iGPU.
+        assert!(!super::igpu_prefers_cpu_for_header(&super::GgufHeader {
             architecture: "qwen35".into(),
             block_count: Some(32),
             context_length: Some(262_144),
             expert_count: None,
+        }));
+        assert!(super::igpu_prefers_cpu_for_header(&super::GgufHeader {
+            architecture: "qwen35moe".into(),
+            block_count: Some(40),
+            context_length: Some(262_144),
+            expert_count: Some(128),
         }));
         assert!(super::igpu_prefers_cpu_for_header(&super::GgufHeader {
             architecture: "lfm2moe".into(),
@@ -4159,5 +4187,12 @@ mod launch_memory_tests {
             context_length: Some(131_072),
             expert_count: None,
         }));
+        // Compact-KV SWA/hybrid architectures prefer F16 + FA ON on iGPU (Rung 1);
+        // standard full-attention architectures keep Q8_0 on iGPU.
+        assert!(super::arch_prefers_f16_kv_on_igpu("gemma4"));
+        assert!(super::arch_prefers_f16_kv_on_igpu("qwen35"));
+        assert!(super::arch_prefers_f16_kv_on_igpu("lfm2"));
+        assert!(!super::arch_prefers_f16_kv_on_igpu("llama"));
+        assert!(!super::arch_prefers_f16_kv_on_igpu("qwen3"));
     }
 }
