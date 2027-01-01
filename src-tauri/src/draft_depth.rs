@@ -468,7 +468,7 @@ impl BlockDraftGate {
             return;
         }
 
-        let is_half = self.half_depth > 0 && guessed == self.half_depth;
+        let is_half = self.half_depth > 0 && (self.using_half || guessed == self.half_depth);
         let produced = (1 + right) as f32;
         if let Some(took) = seconds {
             let took = took.max(1e-6);
@@ -540,8 +540,10 @@ impl BlockDraftGate {
             let speed_on = self.mean_tokens / active_step_s;
             let speed_off = 1.0 / self.off_step_s;
             if speed_on < Self::KEEP_ON_RATIO * speed_off {
-                if !is_half && self.half_depth > 0 {
-                    // On MoE models, step down to half-block before giving up completely.
+                if !is_half && self.half_depth > 0 && guessed > self.half_depth {
+                    // On MoE models, step down to half-block before giving up completely
+                    // (only when the drafter actually produced more than `half_depth`
+                    // tokens; if `block_size - 1 <= half_depth` already, rest immediately).
                     self.using_half = true;
                     self.on_steps_in_answer = 0;
                     self.half_saturated = 0;
@@ -958,5 +960,33 @@ mod tests {
             (g > 0).then_some(g)
         });
         assert_eq!(probe, Some(7));
+    }
+
+    #[test]
+    fn block_gate_moe_rests_when_drafter_block_size_is_below_half_depth() {
+        // Real L4 case #1: Gemma 4 26B (`n_max=32`, `half_depth=16`) with 16-token DFlash
+        // emitting at most 15 draft tokens (`guessed=15 <= half_depth=16`). Must rest
+        // immediately instead of looping `using_half = true` forever!
+        let mut gate26 = BlockDraftGate::with_half_slice(32, true);
+        for _ in 0..2 {
+            gate26.learn(0, 0, Some(0.016));
+        }
+        for _ in 0..4 {
+            assert!(gate26.next() > 0);
+            gate26.learn(15, 1, Some(0.046));
+        }
+        assert!(gate26.is_resting(), "26B DFlash with guessed=15 < half_depth=16 must rest");
+
+        // Real L4 case #2: Qwen 4 35B (`n_max=16`, `half_depth=8`) with 8-token DFlash
+        // emitting at most 7 draft tokens (`guessed=7 <= half_depth=8`). Must rest!
+        let mut gate35 = BlockDraftGate::with_half_slice(16, true);
+        for _ in 0..2 {
+            gate35.learn(0, 0, Some(0.021));
+        }
+        for _ in 0..4 {
+            assert!(gate35.next() > 0);
+            gate35.learn(7, 1, Some(0.060));
+        }
+        assert!(gate35.is_resting(), "Qwen4 35B DFlash with guessed=7 < half_depth=8 must rest");
     }
 }
