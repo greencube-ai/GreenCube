@@ -23,26 +23,31 @@ pub(crate) const SPEC_TREE_MIN_BRANCH_P: f32 = 0.08;
 
 /// Hardware-aware tree node & leaf budget `(max_nodes, max_leaves)`.
 ///
+/// - Depth `< 2` or `>= 6` stays pure linear (`max_leaves = 1`, `max_nodes = depth_guess`):
+///   when `DraftDepth` has already climbed to `>= 6`, acceptance is `>85%` (code/JSON) so
+///   linear drafting has zero wasted width and never truncates deep chains.
 /// - Dense discrete GPUs stay memory-bandwidth-bound up to ~12 tokens -> up to 4 leaves, 6..11 nodes.
-/// - Integrated GPUs / CPUs scale compute with batch size -> compact 3 leaves, 5..7 nodes.
-/// - Sparse MoEs multiply active experts with verify tokens -> tight 2 leaves, 4..6 nodes.
+/// - Integrated GPUs / CPUs scale compute with verify batch size -> compact 2-leaf asymmetric tree
+///   (`depth=2 -> 4 nodes`, `depth=3 -> 5 nodes [3+2]`, `depth=4..5 -> 6 nodes`), keeping step time
+///   within ~5-8% of linear while capturing 100% of depth-0 sibling rescues (`branch_saves`).
+/// - Sparse MoEs multiply active experts with verify tokens -> tight 2 leaves, 3..5 nodes.
 pub(crate) fn tree_spec_budget(
     is_moe: bool,
     is_integrated: bool,
     is_cpu: bool,
     depth_guess: usize,
 ) -> (usize, usize) {
-    if depth_guess < 2 {
+    if depth_guess < 2 || depth_guess >= 6 {
         return (depth_guess, 1);
     }
     if is_moe {
-        let max_nodes = depth_guess.saturating_add(2).clamp(4, 6);
+        let max_nodes = depth_guess.saturating_add(1).clamp(3, 5).max(depth_guess);
         (max_nodes, 2)
     } else if is_integrated || is_cpu {
-        let max_nodes = depth_guess.saturating_add(3).clamp(5, 7);
-        (max_nodes, 3)
+        let max_nodes = depth_guess.saturating_add(2).min(6).max(depth_guess);
+        (max_nodes, 2)
     } else {
-        let max_nodes = depth_guess.saturating_add(5).clamp(6, 11);
+        let max_nodes = depth_guess.saturating_add(5).clamp(6, 11).max(depth_guess);
         (max_nodes, SPEC_TREE_MAX_LEAVES as usize)
     }
 }
@@ -309,8 +314,10 @@ mod tests {
     #[test]
     fn hardware_tree_budgets_respect_gpu_igpu_and_moe_physics() {
         assert_eq!(tree_spec_budget(false, false, false, 4), (9, 4));
-        assert_eq!(tree_spec_budget(false, true, false, 3), (6, 3));
-        assert_eq!(tree_spec_budget(true, false, false, 3), (5, 2));
+        assert_eq!(tree_spec_budget(false, true, false, 2), (4, 2));
+        assert_eq!(tree_spec_budget(false, true, false, 3), (5, 2));
+        assert_eq!(tree_spec_budget(true, false, false, 3), (4, 2));
         assert_eq!(tree_spec_budget(false, false, false, 1), (1, 1));
+        assert_eq!(tree_spec_budget(false, true, false, 8), (8, 1));
     }
 }

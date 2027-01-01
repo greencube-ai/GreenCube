@@ -5804,13 +5804,23 @@ where
                         None
                     };
                 // Shared-KV MTP (e.g. Gemma 4 E2B/E4B/12B/26B) supports zero-copy coupled-sequence
-                // speculative tree verification when allocated with `kv_unified = true, n_seq_max = 4`.
+                // speculative tree verification when allocated with `kv_unified = true`.
+                // Allocate only the hardware's real leaf cap (2 on iGPU/CPU/MoE, 4 on discrete dense GPU)
+                // so SWA KV cache stays tight on 16 GB laptops.
+                let tree_is_cuda =
+                    crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
+                let tree_is_integrated = !want_cpu && !tree_is_cuda && graphics_is_integrated();
+                let tree_seq_cap = if model_is_moe(model) || tree_is_integrated || want_cpu {
+                    2
+                } else {
+                    crate::speculative_tree::SPEC_TREE_MAX_LEAVES
+                };
                 let want_tree_seqs = draft_info.and_then(|(_, _, kind)| {
                     (crate::speculative_tree::spec_tree_enabled()
                         && kind.needs_mtp_context()
                         && !draft_has_own_kv(kind, model.n_layer_nextn())
                         && can_rewind(model))
-                    .then_some(crate::speculative_tree::SPEC_TREE_MAX_LEAVES)
+                    .then_some(tree_seq_cap)
                 });
                 let (ctx, mut w, mut actual_qkv) =
                     new_context_with_fallback_seqs(backend, static_model, n_ctx, want_tree_seqs)?;
