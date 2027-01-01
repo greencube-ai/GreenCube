@@ -6412,7 +6412,9 @@ where
                         guesses,
                     );
                     let max_nodes = max_nodes.min(tree_max_nodes);
-                    let max_leaves = max_leaves.min(verify_max_seqs);
+                    let max_leaves = crate::speculative_tree::spec_tree_max_leaves_override()
+                        .map_or(max_leaves, |cap| max_leaves.min(cap))
+                        .min(verify_max_seqs);
                     if max_leaves > 1 {
                         // Zero-copy bitmask copy in kv_unified so frontier nodes 0..max_leaves-1
                         // share the frozen target prefix without duplicating KV cells.
@@ -6426,8 +6428,8 @@ where
                                 guesses.min(rem_after),
                                 max_nodes,
                                 max_leaves,
-                                crate::speculative_tree::SPEC_TREE_BRANCH_P_THRESH,
-                                crate::speculative_tree::SPEC_TREE_MIN_BRANCH_P,
+                                crate::speculative_tree::spec_tree_branch_thresh(),
+                                crate::speculative_tree::spec_tree_min_branch_p(),
                             )
                             .unwrap_or_default();
                         tree_draft_timed = true;

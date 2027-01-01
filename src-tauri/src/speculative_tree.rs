@@ -47,6 +47,32 @@ pub(crate) fn tree_spec_budget(
     }
 }
 
+/// Effective depth-0 branching probability threshold (`GREENCUBE_SPEC_TREE_THRESH`, default 0.80).
+pub(crate) fn spec_tree_branch_thresh() -> f32 {
+    std::env::var("GREENCUBE_SPEC_TREE_THRESH")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+        .unwrap_or(SPEC_TREE_BRANCH_P_THRESH)
+}
+
+/// Effective depth-0 minimum sibling probability (`GREENCUBE_SPEC_TREE_MIN_P`, default 0.08).
+pub(crate) fn spec_tree_min_branch_p() -> f32 {
+    std::env::var("GREENCUBE_SPEC_TREE_MIN_P")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+        .unwrap_or(SPEC_TREE_MIN_BRANCH_P)
+}
+
+/// Optional cap on leaf count (`GREENCUBE_SPEC_TREE_MAX_LEAVES`, e.g. `2` for ultra-tight budgets).
+pub(crate) fn spec_tree_max_leaves_override() -> Option<usize> {
+    std::env::var("GREENCUBE_SPEC_TREE_MAX_LEAVES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| (1..=SPEC_TREE_MAX_LEAVES as usize).contains(&v))
+}
+
 /// Whether entropy-gated speculative tree verification is enabled (`GREENCUBE_SPEC_TREE=0|1`).
 pub(crate) fn spec_tree_enabled() -> bool {
     match std::env::var("GREENCUBE_SPEC_TREE") {

@@ -594,6 +594,95 @@ static void top3_softmax_from_logits(const float * logits, int32_t n_vocab, tree
     }
 }
 
+// Extract top-3 (token, logit, softmax_prob) from `ctx_dft` at `row`, supporting BOTH
+// GPU backend-sampled top-K outputs (`backend_sampling = true`, default in llama.cpp b13893)
+// and full-vocab raw logits fallback (`backend_sampling = false`).
+static void top3_from_ctx_dft(
+    struct llama_context * ctx_dft,
+    int32_t row,
+    int32_t n_vocab,
+    tree_cand out[3],
+    int & n_out) {
+    n_out = 0;
+
+    const float * sampled_probs = llama_get_sampled_probs_ith(ctx_dft, row);
+    const float * sampled_logits = llama_get_sampled_logits_ith(ctx_dft, row);
+    const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx_dft, row);
+
+    if (sampled_probs && sampled_ids) {
+        const uint32_t n_p = std::min(
+            llama_get_sampled_probs_count_ith(ctx_dft, row),
+            llama_get_sampled_candidates_count_ith(ctx_dft, row));
+        if (n_p > 0) {
+            tree_cand top[3] = { { -1, -1e30f, -1.0f }, { -1, -1e30f, -1.0f }, { -1, -1e30f, -1.0f } };
+            for (uint32_t i = 0; i < n_p; ++i) {
+                const float p = sampled_probs[i];
+                if (p > top[2].prob) {
+                    const float l = sampled_logits ? sampled_logits[i] : 0.0f;
+                    const tree_cand c = { sampled_ids[i], l, p };
+                    if (p > top[0].prob) {
+                        top[2] = top[1];
+                        top[1] = top[0];
+                        top[0] = c;
+                    } else if (p > top[1].prob) {
+                        top[2] = top[1];
+                        top[1] = c;
+                    } else {
+                        top[2] = c;
+                    }
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                if (top[k].id >= 0) {
+                    out[n_out++] = top[k];
+                }
+            }
+            return;
+        }
+    }
+
+    if (sampled_logits && sampled_ids) {
+        const uint32_t n_l = std::min(
+            llama_get_sampled_logits_count_ith(ctx_dft, row),
+            llama_get_sampled_candidates_count_ith(ctx_dft, row));
+        if (n_l > 0) {
+            tree_cand top[3];
+            for (uint32_t i = 0; i < n_l; ++i) {
+                const float x = sampled_logits[i];
+                if (x > top[2].logit) {
+                    const tree_cand c = { sampled_ids[i], x, 0.0f };
+                    if (x > top[0].logit) {
+                        top[2] = top[1];
+                        top[1] = top[0];
+                        top[0] = c;
+                    } else if (x > top[1].logit) {
+                        top[2] = top[1];
+                        top[1] = c;
+                    } else {
+                        top[2] = c;
+                    }
+                }
+            }
+            const float max_l = top[0].logit;
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n_l; ++i) {
+                sum += std::exp((double) (sampled_logits[i] - max_l));
+            }
+            const double inv_sum = sum > 0.0 ? (1.0 / sum) : 0.0;
+            for (int k = 0; k < 3; ++k) {
+                if (top[k].id >= 0) {
+                    top[k].prob = (float) (std::exp((double) (top[k].logit - max_l)) * inv_sum);
+                    out[n_out++] = top[k];
+                }
+            }
+            return;
+        }
+    }
+
+    const float * logits = llama_get_logits_ith(ctx_dft, row);
+    top3_softmax_from_logits(logits, n_vocab, out, n_out);
+}
+
 } // namespace
 
 extern "C" llama_rs_status llama_rs_mtp_speculative_draft_tree(
@@ -683,14 +772,13 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft_tree(
             const float min_p = (d == 0) ? min_branch_p : std::max(min_branch_p, 0.12f);
 
             for (int32_t k = 0; k < f_count && n_nodes < node_cap; ++k) {
-                const float * logits = llama_get_logits_ith(ctx_dft, batch_rows[k]);
                 const float * h_out = llama_get_embeddings_nextn_ith(ctx_dft, batch_rows[k]);
-                if (!logits || !h_out) {
+                if (!h_out) {
                     continue;
                 }
                 tree_cand cands[3];
                 int n_cands = 0;
-                top3_softmax_from_logits(logits, n_vocab, cands, n_cands);
+                top3_from_ctx_dft(ctx_dft, batch_rows[k], n_vocab, cands, n_cands);
                 if (n_cands <= 0) {
                     continue;
                 }
