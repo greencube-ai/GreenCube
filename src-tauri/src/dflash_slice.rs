@@ -147,28 +147,34 @@ impl DFlashCostModel {
             .find(|&i| trusted(i))
             .map(|i| (i, self.verify_ms[i]))
             .unwrap_or((0, base));
-        let hi = (k + 1..=MAX_SLICE_K)
+        // Never interpolate a sub-cliff `k <= 7` (`mul_mat_vec`, batch <= 8) against a
+        // super-cliff `hi >= 8` (`mul_mat`, batch >= 9) when a kernel cliff (`> 2.2x base`)
+        // exists — otherwise a single `k=10` or `k=15` measurement hallucinates an artificial
+        // +80 ms/tok slope for `k=4..7` and starves the fast sub-cliff regime!
+        let hi_limit = if k <= 7 {
+            let has_cliff = (8..=MAX_SLICE_K)
+                .any(|i| trusted(i) && self.verify_ms[i] > 2.2 * base);
+            if has_cliff { 7 } else { MAX_SLICE_K }
+        } else {
+            MAX_SLICE_K
+        };
+        let hi = (k + 1..=hi_limit)
             .find(|&i| trusted(i))
             .map(|i| (i, self.verify_ms[i]));
 
         let est = match hi {
             Some((hi_k, hi_ms)) => {
-                // Before crossing `k = 8` (Vulkan batch=9 cliff), use a conservative sub-cliff prior
-                // when only `hi_k >= 8` has been measured, so the controller actually probes fast `k <= 7`!
-                if k <= 7 && lo.0 == 0 && hi_k >= 8 && hi_ms > 3.5 * base {
-                    base * (1.0 + 0.08 * k as f32)
-                } else {
-                    let frac = (k - lo.0) as f32 / (hi_k - lo.0) as f32;
-                    lo.1 + frac * (hi_ms - lo.1)
-                }
+                let frac = (k - lo.0) as f32 / (hi_k - lo.0) as f32;
+                lo.1 + frac * (hi_ms - lo.1)
             }
             None => {
                 if lo.0 > 0 {
-                    let slope = ((lo.1 - base) / lo.0 as f32).max(base * 0.04);
+                    // Extrapolate gently from measured sub-cliff slope (clamped to sane bounds).
+                    let slope = ((lo.1 - base) / lo.0 as f32).clamp(base * 0.02, base * 0.15);
                     lo.1 + slope * (k - lo.0) as f32
                 } else {
-                    // Cold-start prior before any verify step has been timed: ~10% of plain step per draft token.
-                    base * (1.0 + 0.10 * k as f32)
+                    // Cold-start prior before any verify step in this regime: ~6% of plain step per draft token.
+                    base * (1.0 + 0.06 * k as f32)
                 }
             }
         };
@@ -246,6 +252,28 @@ mod tests {
         let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
         assert_eq!(k, 7, "6x Vulkan cliff should keep optimal slice at k=7 (batch=8)");
         assert!(tps > 20.0);
+    }
+
+    #[test]
+    fn sub_cliff_k4_to_7_never_interpolates_against_batch9_cliff() {
+        // Real measured laptop case from Qwen 3.5 4B:
+        // k=1..3 measured at 88..91ms, k=10..15 measured at 667..704ms.
+        // High-confidence JSON must NOT hallucinate +80ms/tok for k=4..7; it must pick k=7!
+        let mut model = DFlashCostModel::new();
+        model.observe_off(88.0);
+        model.observe_step(85.0, 1, 88.0);
+        model.observe_step(85.0, 2, 90.0);
+        model.observe_step(85.0, 3, 91.0);
+        model.observe_step(85.0, 10, 667.0);
+        model.observe_step(85.0, 15, 704.0);
+        let probs = [0.97_f32; 7];
+        let (k, _) = model.optimal_prefix(&probs, 1, 7, 1.15);
+        assert_eq!(k, 7, "high-confidence JSON must pick k=7 (not stall at k=3), got {k}");
+        assert!(
+            model.expected_verify_ms(7) < 160.0,
+            "expected_verify_ms(7) should extrapolate smoothly below cliff, got {}",
+            model.expected_verify_ms(7)
+        );
     }
 
     #[test]
