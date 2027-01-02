@@ -242,6 +242,17 @@ impl DFlashCostModel {
         (best_k, best_tps.max(0.0))
     }
 
+    /// Returns true once the live timing curve confirms a >2.2x hardware kernel cliff
+    /// at batch >= 9 (`k >= 8`, e.g. non-Intel Vulkan `cols=8` GPUs falling onto `mul_mmq`).
+    /// On such GPUs, drafting >7 tokens just to slice back down wastes draft compute.
+    pub(crate) fn has_batch9_cliff(&self) -> bool {
+        if self.off_samples == 0 {
+            return false;
+        }
+        let base = self.effective_off_ms();
+        (8..=MAX_SLICE_K).any(|k| self.verify_samples[k] >= 2 && self.verify_ms[k] > 2.2 * base)
+    }
+
     /// Compact summary of measured verify timings `[(k, ms), ...]` for diagnostic logging.
     pub(crate) fn measured_curve(&self) -> Vec<(usize, u32)> {
         (1..=MAX_SLICE_K)
@@ -392,5 +403,19 @@ mod tests {
         let probs = [0.97, 0.96, 0.95, 0.95, 0.94, 0.93, 0.92, 0.90, 0.88, 0.30, 0.20, 0.15, 0.10, 0.10, 0.10];
         let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
         assert!(k <= 7 || k == 11 || k == 15, "wide prefix must bucket to <=7, 11, or 15, got {k}");
+        assert!(!model.has_batch9_cliff(), "smooth cols=16 curve must not report a batch9 cliff");
+    }
+
+    #[test]
+    fn detects_confirmed_batch9_cliff() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(90.0);
+        // Single cold JIT spike is skipped and must not trip cliff detection.
+        model.observe_step(85.0, 15, 700.0);
+        assert!(!model.has_batch9_cliff());
+        // Confirmed cliff (2+ warm samples > 2.2x off_ms) must trip detection.
+        model.observe_step(85.0, 15, 650.0);
+        model.observe_step(85.0, 15, 640.0);
+        assert!(model.has_batch9_cliff());
     }
 }

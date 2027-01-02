@@ -6630,7 +6630,10 @@ where
                         // Safety guard: never draft from a stale draft KV cache; let this
                         // step run `mtp.process` to re-seed `ctx_dft` cleanly first.
                         Vec::new()
-                    } else if is_block_drafter && dflash_slice_on {
+                    } else if is_block_drafter
+                        && dflash_slice_on
+                        && !dflash_cost.as_ref().is_some_and(|c| c.has_batch9_cliff())
+                    {
                         let t_df = std::time::Instant::now();
                         let (mut drafted, probs) = mtp
                             .draft_with_probs(n_cur, next_token, &read_tokens, guesses.min(rem_after))

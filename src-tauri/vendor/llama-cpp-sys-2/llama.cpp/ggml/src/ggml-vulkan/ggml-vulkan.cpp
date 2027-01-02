@@ -134,46 +134,6 @@ static bool ggml_vk_atomic_write_file(const std::string & path, const void * dat
     return true;
 }
 
-static void ggml_vk_fnv1a_pair(uint64_t & h1, uint64_t & h2, const void * ptr, size_t len) {
-    const uint8_t * b = static_cast<const uint8_t *>(ptr);
-    for (size_t i = 0; i < len; ++i) {
-        h1 ^= static_cast<uint64_t>(b[i]);
-        h1 *= 1099511628211ULL;
-        h2 ^= static_cast<uint64_t>(b[i]) ^ static_cast<uint64_t>(i & 0xff);
-        h2 *= 0x100000001b3ULL;
-        h2 ^= (h2 >> 33);
-    }
-}
-
-static std::string ggml_vk_spv_cache_path(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
-    const std::string & dir = ggml_vk_disk_cache_dir();
-    if (dir.empty()) {
-        return {};
-    }
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-    const char * tag = "gc-spv-v1-mc16";
-    ggml_vk_fnv1a_pair(h1, h2, tag, std::strlen(tag));
-    ggml_vk_fnv1a_pair(h1, h2, data, size);
-    const uint8_t opt_b = optimize ? 1 : 0;
-    ggml_vk_fnv1a_pair(h1, h2, &opt_b, sizeof(opt_b));
-    if (!epilogue.empty()) {
-        ggml_vk_fnv1a_pair(h1, h2, epilogue.data(), epilogue.size());
-    }
-    const uint64_t slots_u64 = static_cast<uint64_t>(n_slots);
-    ggml_vk_fnv1a_pair(h1, h2, &slots_u64, sizeof(slots_u64));
-
-    char name[48];
-    std::snprintf(name, sizeof(name), "%016llx_%016llx.spv",
-                  static_cast<unsigned long long>(h1),
-                  static_cast<unsigned long long>(h2));
-#ifdef _WIN32
-    return dir + "\\spv\\" + name;
-#else
-    return dir + "/spv/" + name;
-#endif
-}
-
 static void ggml_vk_flush_pipeline_cache(vk_device_struct * device, bool force) {
     if (!device || !device->pipeline_cache || device->pipeline_cache_path.empty()) {
         return;
@@ -222,8 +182,8 @@ static void ggml_vk_init_pipeline_cache(vk_device & device) {
         std::ifstream in(device->pipeline_cache_path, std::ios::binary | std::ios::ate);
         if (in) {
             const std::streamsize sz = in.tellg();
-            // Cap at 64 MiB to protect against corrupt files.
-            if (sz >= 32 && sz <= 64 * 1024 * 1024) {
+            // Cap at 32 MiB to protect against corrupt or unboundedly grown files across upgrades.
+            if (sz >= 32 && sz <= 32 * 1024 * 1024) {
                 initial_data.resize(static_cast<size_t>(sz));
                 in.seekg(0, std::ios::beg);
                 if (!in.read(reinterpret_cast<char *>(initial_data.data()), sz)) {
@@ -2213,7 +2173,7 @@ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     if (device->coopmat2 && !device->disable_narrow_mul_mat) {
         return 4u;
     }
-    if (!device->coopmat_support && !device->coopmat2) {
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && !device->coopmat_support && !device->coopmat2) {
         return mul_mat_vec_max_cols;
     }
     return 8u;
@@ -2655,21 +2615,6 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 
 vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     vk_compiled_shader result;
-    const std::string cache_path = ggml_vk_spv_cache_path(size, data, optimize, epilogue, n_slots);
-    if (!cache_path.empty()) {
-        std::ifstream in(cache_path, std::ios::binary | std::ios::ate);
-        if (in) {
-            const std::streamsize sz = in.tellg();
-            if (sz >= 20 && (sz % 4) == 0 && sz <= 16 * 1024 * 1024) {
-                std::vector<uint32_t> words(static_cast<size_t>(sz) / 4);
-                in.seekg(0, std::ios::beg);
-                if (in.read(reinterpret_cast<char *>(words.data()), sz) && words[0] == 0x07230203u) {
-                    result.spirv = std::move(words);
-                    return result;
-                }
-            }
-        }
-    }
     ggml_vk_compile_shader_variant(size, data, optimize, epilogue.data(), epilogue.size(), n_slots,
         [](void * user, const uint32_t * words, size_t count, const char * error) {
             auto & out = *static_cast<vk_compiled_shader *>(user);
@@ -2679,9 +2624,6 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool 
                 out.spirv.assign(words, words + count);
             }
         }, &result);
-    if (result.error.empty() && !result.spirv.empty() && !cache_path.empty()) {
-        ggml_vk_atomic_write_file(cache_path, result.spirv.data(), result.spirv.size() * sizeof(uint32_t), false);
-    }
     return result;
 }
 
