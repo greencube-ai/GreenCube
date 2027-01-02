@@ -7914,8 +7914,15 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         return 0;
     }();
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
+    // K-quants (256-elem superblocks, rm_kq=2, zero shmem LUT) jump +26% to +34% on
+    // Intel UMA iGPUs with DMMV_WG_SIZE_SUBGROUP, whereas 32-elem stdq (Q4_0/Q8_0, rm=4)
+    // and shmem-LUT IQ quants prefer DMMV_WG_SIZE_LARGE for DRAM burst coalescing / LUT reuse.
+    const bool is_k_quant =
+        a_type == GGML_TYPE_Q2_K || a_type == GGML_TYPE_Q3_K ||
+        a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K ||
+        a_type == GGML_TYPE_Q6_K;
     const bool intel_uma_subgroup =
-        ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->uma && vk_mmv_wg_mode != 1;
+        ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->uma && is_k_quant && vk_mmv_wg_mode != 1;
     if (intel_uma_subgroup) {
         // Intel integrated GPUs (4-8 Xe-cores, UMA) already saturate occupancy at m >= 256
         // with DMMV_WG_SIZE_SUBGROUP (pure subgroup reduction, zero shmem barrier stalls),
