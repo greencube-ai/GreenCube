@@ -7896,8 +7896,36 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     }
 
     // heuristic to choose workgroup size
+    // Runtime A/B toggle: GGML_VK_MMV_WG=auto|legacy|subgroup|subgroup_noq6k
+    static const int vk_mmv_wg_mode = []() {
+        const char * env = std::getenv("GGML_VK_MMV_WG");
+        if (!env || !env[0]) {
+            return 0; // auto
+        }
+        if (std::strcmp(env, "legacy") == 0) {
+            return 1;
+        }
+        if (std::strcmp(env, "subgroup") == 0) {
+            return 2;
+        }
+        if (std::strcmp(env, "subgroup_noq6k") == 0) {
+            return 3;
+        }
+        return 0;
+    }();
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
-    if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+    const bool intel_uma_subgroup =
+        ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->uma && vk_mmv_wg_mode != 1;
+    if (intel_uma_subgroup) {
+        // Intel integrated GPUs (4-8 Xe-cores, UMA) already saturate occupancy at m >= 256
+        // with DMMV_WG_SIZE_SUBGROUP (pure subgroup reduction, zero shmem barrier stalls),
+        // hitting ~1.7-1.9x higher Q4_K/Q5_K bandwidth than DMMV_WG_SIZE_LARGE on m <= 8192.
+        if (vk_mmv_wg_mode == 3 && a_type == GGML_TYPE_Q6_K && m < 4096 && k >= 1024) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        } else if (m < 256 && k >= 1024) {
+            dmmv_wg = DMMV_WG_SIZE_LARGE;
+        }
+    } else if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Prefer larger workgroups when M is small, to spread the work out more
         // and keep more SMs busy.
         // q6_k seems to prefer small workgroup size even for "medium" values of M.
@@ -9482,10 +9510,16 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         }
 
         if (device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
-            // Intel Windows proprietary driver MMVQ performance for !Q2/Q3/Q6 is worse than fp16,
-            // see https://github.com/ggml-org/llama.cpp/issues/17628 and
-            // https://github.com/ggml-org/llama.cpp/pull/23056
-            return false;
+            static const bool force_mmvq = []() {
+                const char * env = std::getenv("GGML_VK_FORCE_MMVQ");
+                return env && std::strcmp(env, "1") == 0;
+            }();
+            if (!force_mmvq) {
+                // Intel Windows proprietary driver MMVQ performance for !Q2/Q3/Q6 is worse than fp16,
+                // see https://github.com/ggml-org/llama.cpp/issues/17628 and
+                // https://github.com/ggml-org/llama.cpp/pull/23056
+                return false;
+            }
         }
 
         if (k < 2048) {
