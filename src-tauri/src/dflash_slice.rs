@@ -20,10 +20,15 @@ pub(crate) const MAX_SLICE_K: usize = 16;
 pub(crate) const DEFAULT_DFLASH_SLICE_ALPHA: f32 = 1.15;
 
 /// Whether per-step entropy-sliced DFlash verification is enabled (`GREENCUBE_DFLASH_SLICE=0|1`).
+///
+/// Opt-in (default `false`): 3-run alternating EN+ES benchmarks on Qwen 3.5 4B showed that even
+/// on flat `cols=16` Vulkan curves, computing full-vocab softmax on CPU (`+5-15 ms/step`) and
+/// pruning the 15-token block down to `4-5` tokens lost 5-31% across all 6 prompts compared to
+/// letting `BlockDraftGate` verify full blocks without softmax overhead.
 pub(crate) fn dflash_slice_enabled() -> bool {
     match std::env::var("GREENCUBE_DFLASH_SLICE") {
-        Ok(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"),
-        Err(_) => true,
+        Ok(raw) => matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"),
+        Err(_) => false,
     }
 }
 
