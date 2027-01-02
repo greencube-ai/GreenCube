@@ -366,10 +366,14 @@ impl BlockDraftGate {
         Self::with_half_slice(deepest, false)
     }
 
-    /// Enable the MoE half-block step-down (`deepest / 2`, e.g. `15 -> 7 -> 0`) when
-    /// `enable_half` is true and `deepest >= 8`.
+    /// Enable the compact half-block step-down (`(deepest / 2).min(7)`, keeping `verify_batch <= 8`
+    /// below Vulkan's `batch = 9` matrix-kernel cliff!) when `enable_half` is true and `deepest >= 8`.
     pub fn with_half_slice(deepest: usize, enable_half: bool) -> Self {
-        let half_depth = if enable_half && deepest >= 8 { deepest / 2 } else { 0 };
+        let half_depth = if enable_half && deepest >= 8 {
+            (deepest / 2).min(7)
+        } else {
+            0
+        };
         Self {
             deepest,
             half_depth,
@@ -538,11 +542,21 @@ impl BlockDraftGate {
             if right >= self.half_depth {
                 self.half_saturated = self.half_saturated.saturating_add(1);
                 if self.half_saturated >= Self::PROMOTE_SATURATED_STEPS {
-                    self.using_half = false;
-                    self.on_steps_in_answer = 0;
+                    // Only promote back to `deepest` if full-block is within 1.1x of
+                    // half-block's throughput ceiling (prevents crossing Vulkan's 4-6x
+                    // batch=9 cliff on iGPUs where k=7 at 195ms crushes k=15 at 855ms!).
+                    let ceiling_ratio = ((1 + self.deepest) as f32 / (1 + self.half_depth) as f32) * 1.1;
+                    let full_can_beat_half = self.on_samples < 2
+                        || self.half_samples < 2
+                        || (self.on_step_s / self.half_step_s.max(1e-6)) < ceiling_ratio;
+                    if full_can_beat_half {
+                        self.using_half = false;
+                        self.on_steps_in_answer = 0;
+                        self.half_saturated = 0;
+                        self.mean_tokens = produced.max(Self::INITIAL_MEAN_TOKENS);
+                        return;
+                    }
                     self.half_saturated = 0;
-                    self.mean_tokens = produced.max(Self::INITIAL_MEAN_TOKENS);
-                    return;
                 }
             } else {
                 self.half_saturated = 0;
@@ -980,9 +994,9 @@ mod tests {
 
     #[test]
     fn block_gate_moe_rests_when_drafter_block_size_is_below_half_depth() {
-        // Real L4 case #1: Gemma 4 26B (`n_max=32`, `half_depth=16`) with 16-token DFlash
-        // emitting at most 15 draft tokens (`guessed=15 <= half_depth=16`). Must rest
-        // immediately instead of looping `using_half = true` forever!
+        // Real L4 case #1: Gemma 4 26B (`n_max=32`, compact `half_depth=7`) with 16-token DFlash
+        // emitting 15 draft tokens steps down to compact `half_depth=7` (cutting MoE expert fanout),
+        // then rests cleanly if even 7 loses!
         let mut gate26 = BlockDraftGate::with_half_slice(32, true);
         for _ in 0..2 {
             gate26.learn(0, 0, Some(0.016));
@@ -991,10 +1005,18 @@ mod tests {
             assert!(gate26.next() > 0);
             gate26.learn(15, 1, Some(0.046));
         }
-        assert!(gate26.is_resting(), "26B DFlash with guessed=15 < half_depth=16 must rest");
+        assert_eq!(gate26.active_depth(), 7, "26B DFlash at guessed=15 steps down to compact half_depth=7");
+        for _ in 0..4 {
+            let g = gate26.next();
+            if g == 0 {
+                break;
+            }
+            gate26.learn(g, 1, Some(0.040));
+        }
+        assert!(gate26.is_resting(), "26B DFlash must rest cleanly when even half_depth=7 loses");
 
-        // Real L4 case #2: Qwen 4 35B (`n_max=16`, `half_depth=8`) with 8-token DFlash
-        // emitting at most 7 draft tokens (`guessed=7 <= half_depth=8`). Must rest!
+        // Real L4 case #2: Qwen 4 35B (`n_max=16`, `half_depth=7`) with 8-token DFlash
+        // emitting at most 7 draft tokens (`guessed=7 <= half_depth=7`). Must rest immediately!
         let mut gate35 = BlockDraftGate::with_half_slice(16, true);
         for _ in 0..2 {
             gate35.learn(0, 0, Some(0.021));
@@ -1003,7 +1025,28 @@ mod tests {
             assert!(gate35.next() > 0);
             gate35.learn(7, 1, Some(0.060));
         }
-        assert!(gate35.is_resting(), "Qwen4 35B DFlash with guessed=7 < half_depth=8 must rest");
+        assert!(gate35.is_resting(), "Qwen4 35B DFlash with guessed=7 <= half_depth=7 must rest");
+    }
+
+    #[test]
+    fn block_gate_refuses_to_promote_across_vulkan_batch9_cliff() {
+        // Real laptop Intel Vulkan iGPU case (`Qwen 3.5 4B`):
+        // off=90ms, k=15 full block=855ms (9.5x!), k=7 half block=195ms (4.4x cheaper!).
+        // Even on 7/7 saturated JSON steps, must NEVER promote back across the 6x cliff!
+        let mut gate = BlockDraftGate::with_half_slice(16, true);
+        for _ in 0..2 {
+            gate.learn(0, 0, Some(0.090));
+        }
+        for _ in 0..2 {
+            let g = gate.next();
+            gate.learn(g, 3, Some(0.855));
+        }
+        assert_eq!(gate.active_depth(), 7);
+        for _ in 0..4 {
+            assert_eq!(gate.next(), 7);
+            gate.learn(7, 7, Some(0.195));
+        }
+        assert_eq!(gate.active_depth(), 7, "must stay at compact half_depth=7 below Vulkan cliff");
     }
 
     #[test]

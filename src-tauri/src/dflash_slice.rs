@@ -89,6 +89,12 @@ impl DFlashCostModel {
         }
         let k = verify_k.min(MAX_SLICE_K);
         if k > 0 && verify_ms.is_finite() && verify_ms > 0.05 {
+            // Reject single-shot cold Vulkan shader JIT spikes (> 5x baseline on compact k <= 7)
+            // when we already have a faster measurement or baseline, so one cold compile can
+            // never poison a fast bucket forever.
+            if self.verify_samples[k] == 0 && k <= 7 && self.off_samples > 0 && verify_ms > 5.0 * self.off_ms {
+                return;
+            }
             Self::update_ema(&mut self.verify_ms[k], &mut self.verify_samples[k], verify_ms);
         }
     }
@@ -110,37 +116,63 @@ impl DFlashCostModel {
     }
 
     /// Expected target-verify + feature-inject time (ms) for verifying `k` draft tokens (`k+1` total).
+    /// Enforces physical monotonicity (`expected(k) <= expected(hi)` for any measured `hi > k`)
+    /// so a single cold-shader outlier at small `k` can never make small `k` look slower than a larger batch.
     pub(crate) fn expected_verify_ms(&self, k: usize) -> f32 {
         let k = k.clamp(1, MAX_SLICE_K);
-        if self.verify_samples[k] > 0 {
-            return self.verify_ms[k];
-        }
         let base = self.effective_off_ms();
-        // Find nearest measured neighbors `lo < k` (treating k=0 as `off_ms`) and `hi > k`.
+        // Upper bound from any measured larger `hi >= k` (physics: verifying fewer tokens is never slower).
+        let hi_bound = (k..=MAX_SLICE_K)
+            .filter(|&i| self.verify_samples[i] > 0)
+            .map(|i| self.verify_ms[i])
+            .fold(f32::INFINITY, f32::min);
+
+        if self.verify_samples[k] >= 2 {
+            return self.verify_ms[k].min(hi_bound).max(base * 0.85);
+        }
+        if self.verify_samples[k] == 1 && self.verify_ms[k] <= hi_bound {
+            // Trust a single sample if it looks sane (<= 3.5x baseline for k <= 7, or any sane value for k > 7).
+            if k > 7 || self.off_samples == 0 || self.verify_ms[k] <= 3.5 * base {
+                return self.verify_ms[k].max(base * 0.85);
+            }
+        }
+
+        // Find nearest trusted neighbors `lo < k` (treating k=0 as `off_ms`) and `hi > k`.
+        let trusted = |i: usize| -> bool {
+            self.verify_samples[i] >= 2
+                || (self.verify_samples[i] == 1 && (i > 7 || self.off_samples == 0 || self.verify_ms[i] <= 3.5 * base))
+        };
         let lo = (1..k)
             .rev()
-            .find(|&i| self.verify_samples[i] > 0)
+            .find(|&i| trusted(i))
             .map(|i| (i, self.verify_ms[i]))
             .unwrap_or((0, base));
         let hi = (k + 1..=MAX_SLICE_K)
-            .find(|&i| self.verify_samples[i] > 0)
+            .find(|&i| trusted(i))
             .map(|i| (i, self.verify_ms[i]));
 
-        match hi {
+        let est = match hi {
             Some((hi_k, hi_ms)) => {
-                let frac = (k - lo.0) as f32 / (hi_k - lo.0) as f32;
-                (lo.1 + frac * (hi_ms - lo.1)).max(base * 0.85)
+                // Before crossing `k = 8` (Vulkan batch=9 cliff), use a conservative sub-cliff prior
+                // when only `hi_k >= 8` has been measured, so the controller actually probes fast `k <= 7`!
+                if k <= 7 && lo.0 == 0 && hi_k >= 8 && hi_ms > 3.5 * base {
+                    base * (1.0 + 0.08 * k as f32)
+                } else {
+                    let frac = (k - lo.0) as f32 / (hi_k - lo.0) as f32;
+                    lo.1 + frac * (hi_ms - lo.1)
+                }
             }
             None => {
                 if lo.0 > 0 {
                     let slope = ((lo.1 - base) / lo.0 as f32).max(base * 0.04);
-                    (lo.1 + slope * (k - lo.0) as f32).max(base * 0.85)
+                    lo.1 + slope * (k - lo.0) as f32
                 } else {
-                    // Cold-start prior before any verify step has been timed: ~12% of plain step per draft token.
-                    base * (1.0 + 0.12 * k as f32)
+                    // Cold-start prior before any verify step has been timed: ~10% of plain step per draft token.
+                    base * (1.0 + 0.10 * k as f32)
                 }
             }
-        }
+        };
+        est.min(hi_bound).max(base * 0.85)
     }
 
     /// Select the throughput-maximizing verify prefix length `k* in [min_k..=m]` given per-slot
@@ -195,14 +227,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn high_confidence_code_keeps_full_block() {
+    fn high_confidence_code_keeps_full_block_on_discrete_gpu() {
         let mut model = DFlashCostModel::new();
-        model.observe_off(112.0);
-        model.observe_step(180.0, 15, 630.0);
+        model.observe_off(20.0);
+        model.observe_step(5.0, 15, 36.0);
         let probs = [0.98_f32; 15];
         let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
-        assert_eq!(k, 15, "high-confidence code/JSON must keep full 15-token burst");
-        assert!(tps > 14.0);
+        assert_eq!(k, 15, "high-confidence code/JSON on discrete GPU must keep full 15-token burst");
+        assert!(tps > 200.0);
+    }
+
+    #[test]
+    fn high_confidence_code_stays_below_vulkan_cliff_on_igpu() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(95.0);
+        model.observe_step(90.0, 15, 700.0);
+        let probs = [0.98_f32; 15];
+        let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert_eq!(k, 7, "6x Vulkan cliff should keep optimal slice at k=7 (batch=8)");
+        assert!(tps > 20.0);
+    }
+
+    #[test]
+    fn cold_shader_spike_cannot_poison_small_k() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(95.0);
+        model.observe_step(90.0, 1, 760.0); // rejected cold Vulkan shader compile (> 5x off_ms)
+        model.observe_step(90.0, 5, 105.0);
+        model.observe_step(90.0, 5, 103.0);
+        assert!(
+            model.expected_verify_ms(1) <= 110.0,
+            "cold spike must not make k=1 look slower than k=5: got {}",
+            model.expected_verify_ms(1)
+        );
     }
 
     #[test]
