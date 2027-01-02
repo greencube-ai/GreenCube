@@ -494,6 +494,9 @@ pub(crate) fn clear_mtp_draft_model() {
     if let Ok(mut pld) = PURE_PLD_DEPTH.lock() {
         *pld = None;
     }
+    if let Ok(mut corpus) = SESSION_PLD_CORPUS.lock() {
+        *corpus = None;
+    }
 }
 
 /// What the loaded engine and its helper have taught `DraftDepth` so far, kept
@@ -506,6 +509,8 @@ static BLOCK_DRAFT_GATE: Mutex<Option<BlockDraftGate>> = Mutex::new(None);
 static DFLASH_COST_MODEL: Mutex<Option<crate::dflash_slice::DFlashCostModel>> = Mutex::new(None);
 /// Learned Prompt Lookup copy depth when no MTP/DFlash helper is loaded.
 static PURE_PLD_DEPTH: Mutex<Option<DraftDepth>> = Mutex::new(None);
+/// Persistent per-model cross-turn token corpus for PLD 2.0 (`GREENCUBE_PLD2=0|1`).
+static SESSION_PLD_CORPUS: Mutex<Option<crate::pld_corpus::SessionCorpus>> = Mutex::new(None);
 
 /// Where to place the companion MTP speculative drafter relative to the target model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2669,6 +2674,9 @@ pub fn forget_prefix_cache() {
     forget_steady_windows();
     if let Ok(mut last) = last_disk_chat_save().lock() {
         *last = None;
+    }
+    if let Ok(mut corpus) = SESSION_PLD_CORPUS.lock() {
+        *corpus = None;
     }
 }
 
@@ -6234,7 +6242,17 @@ where
     const STOP_MARKERS: &[&str] = &["<|eot_id|>", "<|im_end|>"];
 
     let pld_on = prompt_lookup_enabled() && can_undo_guesses(can_rewind(model), handle.target_ctx().n_rs_seq());
+    let pld2_on = pld_on && crate::pld_corpus::pld2_enabled();
     let mut pld_index = pld_on.then(|| PromptLookupIndex::new(read_tokens.len()));
+    let mut pld3_index = pld2_on.then(|| crate::pld_corpus::Turn3GramIndex::new(read_tokens.len()));
+    let mut session_corpus = pld2_on.then(|| {
+        SESSION_PLD_CORPUS
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|c| c.model_key() == model_key)
+            .unwrap_or_else(|| crate::pld_corpus::SessionCorpus::new(model_key))
+    });
     let is_cuda =
         crate::engine_backends::gpu_engine() == Some(crate::engine_backends::GpuEngine::Cuda);
     let has_tree_ctx = matches!(
@@ -6396,10 +6414,16 @@ where
             let block_active = block_gate.as_ref().is_some_and(|g| !g.is_resting());
             let resting_min_n = if want_cpu && pld_max > PROMPT_LOOKUP_DRAFT { 6 } else { 5 };
             let mut pld_draft = if rem_after > 0 && !block_active {
-                pld_index
+                let mut d = pld_index
                     .as_mut()
                     .map(|idx| idx.draft(&read_tokens, next_token, resting_min_n, 6, rem_after.min(pld_max)))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if d.is_empty() {
+                    if let Some(corpus) = session_corpus.as_ref() {
+                        d = corpus.draft_5gram(&read_tokens, next_token, rem_after.min(pld_max));
+                    }
+                }
+                d
             } else if rem_after >= PLD_DFLASH_BYPASS_MIN_LEN && block_active && pld_max >= 12 {
                 pld_index
                     .as_mut()
@@ -6893,6 +6917,12 @@ where
                 prof_sample_us / total_steps,
             );
         }
+        if let Some(mut corpus) = session_corpus.take() {
+            corpus.ingest(&read_tokens);
+            if let Ok(mut slot) = SESSION_PLD_CORPUS.lock() {
+                *slot = Some(corpus);
+            }
+        }
         let (best_depth, step_ms, copy_ms) = (depth.best(), depth.milliseconds(), copied.milliseconds());
         if let Ok(mut learned) = DRAFT_DEPTH.lock() {
             *learned = Some((depth, copied));
@@ -6954,6 +6984,10 @@ where
         let mut first_step = true;
         let mut pld_drafted_total = 0usize;
         let mut pld_accepted_total = 0usize;
+        let mut pld2_3g_drafted = 0usize;
+        let mut pld2_3g_accepted = 0usize;
+        let mut pld2_sess_drafted = 0usize;
+        let mut pld2_sess_accepted = 0usize;
 
         let reason = loop {
             if model.is_eog_token(next_token) {
@@ -6982,17 +7016,53 @@ where
                 .max(0) as usize;
             let step_started = std::time::Instant::now();
             let draft_cap = rem_after.min(copied.next_copied().max(1).min(pld_max));
-            let draft = if rem_after > 0 && draft_cap > 0 {
-                // 4-gram minimum prevents wasted 3-gram guesses on ordinary prose while
-                // keeping ~80% draft acceptance across the full 131K context via O(1) lookup.
-                pld_index
+            let (draft, draft_src) = if rem_after > 0 && draft_cap > 0 {
+                // Priority 1: current-turn 4..6-gram O(1) lookup (identical to PLD 1.0).
+                let d4 = pld_index
                     .as_mut()
                     .map(|idx| idx.draft(&read_tokens, next_token, 4, 6, draft_cap))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if !d4.is_empty() {
+                    (d4, Some(crate::pld_corpus::PldDraftSource::Turn4Gram))
+                } else if pld2_on {
+                    // Priority 2: current-turn unanimous repeated 3-gram (hits >= 2, 100% consensus).
+                    if let Some((d, src)) = pld3_index
+                        .as_mut()
+                        .and_then(|idx| idx.draft_unanimous_or_unique(&read_tokens, next_token, draft_cap, false))
+                    {
+                        (d, Some(src))
+                    } else if let Some(d_sess) = session_corpus
+                        .as_ref()
+                        .map(|c| c.draft_5gram(&read_tokens, next_token, draft_cap))
+                        .filter(|d| !d.is_empty())
+                    {
+                        // Priority 3: persistent per-model cross-turn session corpus (strict 5..8-gram).
+                        (d_sess, Some(crate::pld_corpus::PldDraftSource::Session5Gram))
+                    } else if let Some((d, src)) = pld3_index
+                        .as_mut()
+                        .and_then(|idx| idx.draft_unanimous_or_unique(&read_tokens, next_token, draft_cap, true))
+                    {
+                        // Priority 4: unique single-occurrence 3-gram (compact <= 3 tok, auto-mutes if <35% accept).
+                        (d, Some(src))
+                    } else {
+                        (Vec::new(), None)
+                    }
+                } else {
+                    (Vec::new(), None)
+                }
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
             pld_drafted_total += draft.len();
+            match draft_src {
+                Some(crate::pld_corpus::PldDraftSource::TurnUnanimous3Gram | crate::pld_corpus::PldDraftSource::TurnUnique3Gram) => {
+                    pld2_3g_drafted += draft.len();
+                }
+                Some(crate::pld_corpus::PldDraftSource::Session5Gram) => {
+                    pld2_sess_drafted += draft.len();
+                }
+                _ => {}
+            }
 
             verify_batch.clear();
             verify_batch
@@ -7054,6 +7124,21 @@ where
                 undo_guesses(handle.target_ctx_mut(), n_cur)?;
             }
             pld_accepted_total += n_accepted;
+            match draft_src {
+                Some(crate::pld_corpus::PldDraftSource::TurnUnanimous3Gram) => {
+                    pld2_3g_accepted += n_accepted;
+                }
+                Some(crate::pld_corpus::PldDraftSource::TurnUnique3Gram) => {
+                    pld2_3g_accepted += n_accepted;
+                    if let Some(idx3) = pld3_index.as_mut() {
+                        idx3.observe_unique_outcome(draft.len(), n_accepted);
+                    }
+                }
+                Some(crate::pld_corpus::PldDraftSource::Session5Gram) => {
+                    pld2_sess_accepted += n_accepted;
+                }
+                _ => {}
+            }
 
             if let Some(stop) = early_stop {
                 break stop;
@@ -7067,13 +7152,19 @@ where
             first_step = false;
         };
 
+        if let Some(mut corpus) = session_corpus.take() {
+            corpus.ingest(&read_tokens);
+            if let Ok(mut slot) = SESSION_PLD_CORPUS.lock() {
+                *slot = Some(corpus);
+            }
+        }
         let copy_ms = copied.milliseconds();
         if let Ok(mut slot) = PURE_PLD_DEPTH.lock() {
             *slot = Some(copied);
         }
         if pld_drafted_total > 0 {
             log::info!(
-                "Prompt Lookup stats: accepted {pld_accepted_total}/{pld_drafted_total} drafts ({:.0}%), step ms by words {copy_ms:?}",
+                "Prompt Lookup stats: accepted {pld_accepted_total}/{pld_drafted_total} drafts ({:.0}%), 3g={pld2_3g_accepted}/{pld2_3g_drafted}, sess={pld2_sess_accepted}/{pld2_sess_drafted}, step ms by words {copy_ms:?}",
                 (pld_accepted_total as f64 / pld_drafted_total as f64) * 100.0
             );
         }
