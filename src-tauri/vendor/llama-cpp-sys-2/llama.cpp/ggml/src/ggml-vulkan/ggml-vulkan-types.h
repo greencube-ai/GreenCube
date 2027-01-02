@@ -465,7 +465,7 @@ struct vk_queue {
     bool transfer_only;
 };
 
-static constexpr uint32_t mul_mat_vec_max_cols = 8;
+static constexpr uint32_t mul_mat_vec_max_cols = 16;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -1222,6 +1222,7 @@ struct vk_device_struct {
     bool xe_fa_prefill_support {};
     bool xe_fa_decode_support {};
     bool disable_narrow_mul_mat;
+    uint32_t mmv_max_cols_override = 0;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
