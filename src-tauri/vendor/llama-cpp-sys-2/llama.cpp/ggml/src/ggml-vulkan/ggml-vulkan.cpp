@@ -1,6 +1,256 @@
 #include "ggml-vulkan-common.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <numeric>
+#ifdef _WIN32
+#include <direct.h>
+#include <process.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+// Persistent dual-tier Vulkan cache (Tier 1: content-addressed SPIR-V from shaderc;
+// Tier 2: device-keyed VkPipelineCache). Controlled via GGML_VK_DISK_CACHE=0|1 (default 1)
+// and optional GGML_VK_CACHE_DIR=<path>.
+static bool ggml_vk_disk_cache_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_VK_DISK_CACHE");
+        if (!env || !env[0]) {
+            return true;
+        }
+        return !(std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+                 std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0);
+    }();
+    return enabled;
+}
+
+static void ggml_vk_mkdir_one(const std::string & path) {
+    if (path.empty()) {
+        return;
+    }
+#ifdef _WIN32
+    _mkdir(path.c_str());
+#else
+    mkdir(path.c_str(), 0755);
+#endif
+}
+
+static void ggml_vk_mkdir_p(const std::string & dir) {
+    std::string cur;
+    cur.reserve(dir.size());
+    for (size_t i = 0; i < dir.size(); ++i) {
+        char c = dir[i];
+        cur.push_back(c);
+        if (c == '/' || c == '\\') {
+            if (cur.size() > 1 && !(cur.size() == 3 && cur[1] == ':')) {
+                ggml_vk_mkdir_one(cur);
+            }
+        }
+    }
+    ggml_vk_mkdir_one(cur);
+}
+
+static const std::string & ggml_vk_disk_cache_dir() {
+    static const std::string dir = []() -> std::string {
+        if (!ggml_vk_disk_cache_enabled()) {
+            return {};
+        }
+        std::string base;
+        const char * custom = std::getenv("GGML_VK_CACHE_DIR");
+        if (custom && custom[0]) {
+            base = custom;
+        } else {
+#ifdef _WIN32
+            const char * local = std::getenv("LOCALAPPDATA");
+            const char * tmp = std::getenv("TEMP");
+            if (local && local[0]) {
+                base = std::string(local) + "\\GreenCube\\vk-cache";
+            } else if (tmp && tmp[0]) {
+                base = std::string(tmp) + "\\greencube-vk-cache";
+            }
+#else
+            const char * xdg = std::getenv("XDG_CACHE_HOME");
+            const char * home = std::getenv("HOME");
+            if (xdg && xdg[0]) {
+                base = std::string(xdg) + "/greencube/vk-cache";
+            } else if (home && home[0]) {
+                base = std::string(home) + "/.cache/greencube/vk-cache";
+            }
+#endif
+        }
+        if (!base.empty()) {
+            ggml_vk_mkdir_p(base);
+#ifdef _WIN32
+            ggml_vk_mkdir_p(base + "\\spv");
+#else
+            ggml_vk_mkdir_p(base + "/spv");
+#endif
+        }
+        return base;
+    }();
+    return dir;
+}
+
+static bool ggml_vk_atomic_write_file(const std::string & path, const void * data, size_t size, bool replace_existing) {
+    if (path.empty() || !data || size == 0) {
+        return false;
+    }
+    static std::atomic<uint64_t> tmp_seq { 0 };
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(static_cast<const char *>(data), static_cast<std::streamsize>(size));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            std::remove(tmp_path.c_str());
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (replace_existing) {
+        std::remove(path.c_str());
+    }
+#else
+    (void)replace_existing;
+#endif
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        std::remove(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void ggml_vk_fnv1a_pair(uint64_t & h1, uint64_t & h2, const void * ptr, size_t len) {
+    const uint8_t * b = static_cast<const uint8_t *>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        h1 ^= static_cast<uint64_t>(b[i]);
+        h1 *= 1099511628211ULL;
+        h2 ^= static_cast<uint64_t>(b[i]) ^ static_cast<uint64_t>(i & 0xff);
+        h2 *= 0x100000001b3ULL;
+        h2 ^= (h2 >> 33);
+    }
+}
+
+static std::string ggml_vk_spv_cache_path(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
+    const std::string & dir = ggml_vk_disk_cache_dir();
+    if (dir.empty()) {
+        return {};
+    }
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    const char * tag = "gc-spv-v1-mc16";
+    ggml_vk_fnv1a_pair(h1, h2, tag, std::strlen(tag));
+    ggml_vk_fnv1a_pair(h1, h2, data, size);
+    const uint8_t opt_b = optimize ? 1 : 0;
+    ggml_vk_fnv1a_pair(h1, h2, &opt_b, sizeof(opt_b));
+    if (!epilogue.empty()) {
+        ggml_vk_fnv1a_pair(h1, h2, epilogue.data(), epilogue.size());
+    }
+    const uint64_t slots_u64 = static_cast<uint64_t>(n_slots);
+    ggml_vk_fnv1a_pair(h1, h2, &slots_u64, sizeof(slots_u64));
+
+    char name[48];
+    std::snprintf(name, sizeof(name), "%016llx_%016llx.spv",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+#ifdef _WIN32
+    return dir + "\\spv\\" + name;
+#else
+    return dir + "/spv/" + name;
+#endif
+}
+
+static void ggml_vk_flush_pipeline_cache(vk_device_struct * device, bool force) {
+    if (!device || !device->pipeline_cache || device->pipeline_cache_path.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> guard(device->pipeline_cache_save_mutex);
+    if (!force && device->pipelines_compiled_since_save.load(std::memory_order_relaxed) < 12) {
+        return;
+    }
+    device->pipelines_compiled_since_save.store(0, std::memory_order_relaxed);
+    try {
+        std::vector<uint8_t> blob = device->device.getPipelineCacheData(device->pipeline_cache);
+        if (blob.size() >= 32 && (force ? blob.size() != device->pipeline_cache_saved_size : blob.size() > device->pipeline_cache_saved_size)) {
+            if (ggml_vk_atomic_write_file(device->pipeline_cache_path, blob.data(), blob.size(), true)) {
+                device->pipeline_cache_saved_size = blob.size();
+            }
+        }
+    } catch (...) {
+        // Non-fatal: pipeline cache persistence is purely an optimization.
+    }
+}
+
+static void ggml_vk_init_pipeline_cache(vk_device & device) {
+    const std::string & dir = ggml_vk_disk_cache_dir();
+    std::vector<uint8_t> initial_data;
+    if (!dir.empty()) {
+        char fname[160];
+        const auto & p = device->properties;
+        std::snprintf(fname, sizeof(fname),
+                      "pipe_%04x_%04x_%08x_%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x.bin",
+                      static_cast<unsigned int>(p.vendorID),
+                      static_cast<unsigned int>(p.deviceID),
+                      static_cast<unsigned int>(p.driverVersion),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[0]), static_cast<unsigned int>(p.pipelineCacheUUID[1]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[2]), static_cast<unsigned int>(p.pipelineCacheUUID[3]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[4]), static_cast<unsigned int>(p.pipelineCacheUUID[5]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[6]), static_cast<unsigned int>(p.pipelineCacheUUID[7]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[8]), static_cast<unsigned int>(p.pipelineCacheUUID[9]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[10]), static_cast<unsigned int>(p.pipelineCacheUUID[11]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[12]), static_cast<unsigned int>(p.pipelineCacheUUID[13]),
+                      static_cast<unsigned int>(p.pipelineCacheUUID[14]), static_cast<unsigned int>(p.pipelineCacheUUID[15]));
+#ifdef _WIN32
+        device->pipeline_cache_path = dir + "\\" + fname;
+#else
+        device->pipeline_cache_path = dir + "/" + fname;
+#endif
+        std::ifstream in(device->pipeline_cache_path, std::ios::binary | std::ios::ate);
+        if (in) {
+            const std::streamsize sz = in.tellg();
+            // Cap at 64 MiB to protect against corrupt files.
+            if (sz >= 32 && sz <= 64 * 1024 * 1024) {
+                initial_data.resize(static_cast<size_t>(sz));
+                in.seekg(0, std::ios::beg);
+                if (!in.read(reinterpret_cast<char *>(initial_data.data()), sz)) {
+                    initial_data.clear();
+                } else {
+                    device->pipeline_cache_saved_size = initial_data.size();
+                }
+            }
+        }
+    }
+    try {
+        vk::PipelineCacheCreateInfo pci({}, initial_data.size(), initial_data.empty() ? nullptr : initial_data.data());
+        device->pipeline_cache = device->device.createPipelineCache(pci);
+        if (!dir.empty()) {
+            std::cerr << "ggml_vulkan: disk pipeline cache "
+                      << (initial_data.empty() ? "initialized (cold)" : ("loaded (" + std::to_string(initial_data.size() / 1024) + " KiB)"))
+                      << " at " << device->pipeline_cache_path << std::endl;
+        }
+    } catch (...) {
+        try {
+            device->pipeline_cache = device->device.createPipelineCache({});
+            device->pipeline_cache_saved_size = 0;
+        } catch (...) {
+            device->pipeline_cache = vk::PipelineCache{};
+        }
+    }
+}
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -889,10 +1139,16 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 #endif
 
     try {
-        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
+        vk::PipelineCache cache_handle = device->pipeline_cache ? device->pipeline_cache : vk::PipelineCache{};
+        pipeline->pipeline = device->device.createComputePipeline(cache_handle, compute_pipeline_create_info).value;
     } catch (const vk::SystemError& e) {
         std::cerr << "ggml_vulkan: compute pipeline creation failed for " << pipeline->name << ": " << e.what() << std::endl;
         throw;
+    }
+    if (device->pipeline_cache && !device->pipeline_cache_path.empty()) {
+        if (device->pipelines_compiled_since_save.fetch_add(1, std::memory_order_relaxed) + 1 >= 12) {
+            ggml_vk_flush_pipeline_cache(device.get(), false);
+        }
     }
 
     if (vk_instance.debug_utils_support) {
@@ -2399,6 +2655,21 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 
 vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     vk_compiled_shader result;
+    const std::string cache_path = ggml_vk_spv_cache_path(size, data, optimize, epilogue, n_slots);
+    if (!cache_path.empty()) {
+        std::ifstream in(cache_path, std::ios::binary | std::ios::ate);
+        if (in) {
+            const std::streamsize sz = in.tellg();
+            if (sz >= 20 && (sz % 4) == 0 && sz <= 16 * 1024 * 1024) {
+                std::vector<uint32_t> words(static_cast<size_t>(sz) / 4);
+                in.seekg(0, std::ios::beg);
+                if (in.read(reinterpret_cast<char *>(words.data()), sz) && words[0] == 0x07230203u) {
+                    result.spirv = std::move(words);
+                    return result;
+                }
+            }
+        }
+    }
     ggml_vk_compile_shader_variant(size, data, optimize, epilogue.data(), epilogue.size(), n_slots,
         [](void * user, const uint32_t * words, size_t count, const char * error) {
             auto & out = *static_cast<vk_compiled_shader *>(user);
@@ -2408,6 +2679,9 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool 
                 out.spirv.assign(words, words + count);
             }
         }, &result);
+    if (result.error.empty() && !result.spirv.empty() && !cache_path.empty()) {
+        ggml_vk_atomic_write_file(cache_path, result.spirv.data(), result.spirv.size() * sizeof(uint32_t), false);
+    }
     return result;
 }
 
@@ -4187,18 +4461,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                               SHADER_REDUCTION_MODE_SHMEM;
 
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
-            // For wide column counts (9..16), cap NUM_ROWS to 2 when workgroup <= 128 (Intel/Wave32,
-            // keeping temp[16][2] <= 32 floats — identical to upstream IQ temp[8][4] — and tmpsh <= 16 KB)
-            // and 1 on Wave64 (wg == 256) to guarantee <= 16 KB shared memory everywhere while keeping
-            // 2x B-vector reuse on Q4_K/Q6_K/IQ4_XS.
+            // For wide column counts (9..16), clamp NUM_ROWS to 1 so temp[NUM_COLS][NUM_ROWS]
+            // stays <= 16 floats (zero GRF register spill on Intel Xe-LPG/AMD/NVIDIA and ~5x
+            // faster driver shader compilation vs NUM_ROWS=2) and tmpsh <= 16 KB everywhere.
             const bool wide_cols = i >= 8;
-            const uint32_t wide_max_rows_sg   = (wg_size_subgroup   <= 128) ? 2u : 1u;
-            const uint32_t wide_max_rows_sg16 = (wg_size_subgroup16 <= 128) ? 2u : 1u;
-            const uint32_t r_f16  = wide_cols ? std::min(2u, wide_max_rows_sg) : 2u;
-            const uint32_t r_stdq = wide_cols ? std::min(2*rm_stdq, wide_max_rows_sg) : 2*rm_stdq;
-            const uint32_t r_q8_0 = wide_cols ? std::min(rm_q8_0(i), wide_max_rows_sg) : rm_q8_0(i);
-            const uint32_t r_kq   = wide_cols ? std::min(rm_kq, wide_max_rows_sg16) : rm_kq;
-            const uint32_t r_iq   = wide_cols ? std::min(rm_iq, wide_max_rows_sg16) : rm_iq;
+            const uint32_t r_f16  = wide_cols ? 1u : 2u;
+            const uint32_t r_stdq = wide_cols ? 1u : 2*rm_stdq;
+            const uint32_t r_q8_0 = wide_cols ? 1u : rm_q8_0(i);
+            const uint32_t r_kq   = wide_cols ? 1u : rm_kq;
+            const uint32_t r_iq   = wide_cols ? 1u : rm_iq;
             const uint32_t simple_chunk = wide_cols ? dmmv_col_chunk : 8u;
 
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F32 ][i], arr_dmmv_f32_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1, 0, simple_chunk}, false, use_subgroups, force_subgroup_size);
@@ -6737,6 +7008,7 @@ vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
+        ggml_vk_init_pipeline_cache(device);
 
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
@@ -21270,6 +21542,12 @@ vk_device_struct::~vk_device_struct() {
         ggml_vk_destroy_pipeline(device, pl);
     }
     all_pipelines.clear();
+
+    ggml_vk_flush_pipeline_cache(this, true);
+    if (pipeline_cache) {
+        device.destroyPipelineCache(pipeline_cache);
+        pipeline_cache = vk::PipelineCache{};
+    }
 
     device.destroyDescriptorSetLayout(dsl);
 

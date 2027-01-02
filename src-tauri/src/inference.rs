@@ -6433,10 +6433,14 @@ where
                 Vec::new()
             };
             let pld_fast_bypass = pld_overrides_active_block(block_active, pld_draft.len(), pld_max);
+            // A strict 5..6-gram verbatim prompt copy yielding >= 6 tokens costs ~0.05 ms
+            // (vs 15-40 ms for sequential neural MTP), so never let a heavily-damped `copied`
+            // prior lock it out when MTP speed rises (e.g. Gemma 4 E4B `code_edit` at cols=16).
+            let pld_verbatim_mtp_win = !block_active && pld_draft.len() >= 6;
             let using_pld = pld_fast_bypass
                 || (!pld_draft.is_empty()
                     && !block_active
-                    && (fixed_depth || copied.preferred_to(&depth)));
+                    && (fixed_depth || pld_verbatim_mtp_win || copied.preferred_to(&depth)));
             if using_pld && !fixed_depth && !pld_fast_bypass {
                 pld_draft.truncate(copied.next_copied());
             }

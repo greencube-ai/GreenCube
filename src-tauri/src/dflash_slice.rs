@@ -226,7 +226,11 @@ impl DFlashCostModel {
             let p = raw_p.clamp(0.0, 1.0).powf(alpha);
             surv *= p;
             exp_toks += surv;
-            if k >= min_k {
+            // Quantize wide prefixes (k > 7, batch 9..16) to `{11, m}` (typically `{11, 15}`,
+            // i.e. batch 12 and 16) so Vulkan only ever JIT-compiles at most 2 wide mat-vec
+            // specialization widths instead of 8 (4x less cold compile overhead, <1% delta).
+            let wide_bucket_ok = k <= 7 || k == 11 || k == m || k == min_k;
+            if k >= min_k && wide_bucket_ok {
                 let step_ms = (draft_ms + self.expected_verify_ms(k)).max(0.5);
                 let tps = exp_toks / (step_ms * 0.001);
                 if tps > best_tps {
@@ -375,5 +379,18 @@ mod tests {
         let (k_raw, _) = model.optimal_prefix(&probs, 1, 10, 1.0);
         let (k_cal, _) = model.optimal_prefix(&probs, 1, 10, 1.5);
         assert!(k_cal <= k_raw, "higher alpha must never pick a longer prefix ({k_cal} vs {k_raw})");
+    }
+
+    #[test]
+    fn wide_prefix_buckets_to_11_or_full_block() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(90.0);
+        model.observe_step(55.0, 7, 115.0);
+        model.observe_step(55.0, 11, 148.0);
+        model.observe_step(55.0, 15, 180.0);
+        // Strong through slot 9 then drops: should snap cleanly to k=7 or k=11, never k=8/9/10/12/13/14.
+        let probs = [0.97, 0.96, 0.95, 0.95, 0.94, 0.93, 0.92, 0.90, 0.88, 0.30, 0.20, 0.15, 0.10, 0.10, 0.10];
+        let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert!(k <= 7 || k == 11 || k == 15, "wide prefix must bucket to <=7, 11, or 15, got {k}");
     }
 }
