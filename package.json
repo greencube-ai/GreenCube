@@ -20,7 +20,7 @@
     "posttauri:build:vulkan": "node scripts/check-no-secrets.mjs",
     "check:secrets": "node scripts/check-no-secrets.mjs",
     "check:release": "node scripts/check-release-version.mjs",
-    "check:model-cdn": "node scripts/check-model-cdn.mjs",
+    "check:model-downloads": "node scripts/check-model-downloads.mjs",
     "test:release-manifest": "node --test scripts/test-build-update-manifest.mjs",
     "test:workbench": "node scripts/test-workbench.mjs",
     "test:entitlement": "node scripts/test-entitlement.mjs",
