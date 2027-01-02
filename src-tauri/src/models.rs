@@ -147,7 +147,7 @@ pub static MODELS: &[ModelEntry] = &[
         filename: "Qwen3.5-4B-Q4_K_M.gguf",
         legacy_filenames: &[],
         repo: "unsloth/Qwen3.5-4B-GGUF",
-        size_bytes: 2_740_000_000,
+        size_bytes: 2_740_937_888,
         min_ram_gb: 0,
         min_vram_gb: 4,
         context_size: 262_144,
@@ -744,6 +744,49 @@ pub fn download_url(model: &ModelEntry) -> String {
     format!("{}/{}", MODEL_CDN_BASE_URL, model.filename)
 }
 
+/// The exact upload each catalog repo is read from on Hugging Face. Its owner can replace a
+/// file at any time, and a file whose size differs from `size_bytes` is refused, so reading
+/// the newest upload let one re-upload break a download for everyone (Qwen 4 35B, 28 Dec
+/// 2026). To move to a newer upload, change the revision and the sizes together, then run
+/// `npm run check:model-downloads`.
+const HF_REVISIONS: &[(&str, &str)] = &[
+    ("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "910b6e20c9764098ef08b708df2e2be98a3c8394"),
+    ("JetBrains/Mellum2-12B-A2.5B-Instruct-GGUF-Q4_K_M", "1236b4166ed6ab1d57e4be9bcc19f4899c190cbf"),
+    ("Qwen/Qwen3-14B-GGUF", "530227a7d994db8eca5ab5ced2fb692b614357fd"),
+    ("bartowski/Llama-3.2-3B-Instruct-GGUF", "5ab33fa94d1d04e903623ae72c95d1696f09f9e8"),
+    ("bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", "bf5b95e96dac0462e2a09145ec66cae9a3f12067"),
+    ("bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", "40b525506a4f98ed425882fa6dfc90cc8139065e"),
+    ("bartowski/microsoft_Phi-4-mini-instruct-GGUF", "7ff82c2aaa4dde30121698a973765f39be5288c0"),
+    ("ggml-org/gpt-oss-20b-GGUF", "41e8a94d15d62070b36cf4553a0250717ecf46b8"),
+    ("moondream/moondream2-gguf", "66f21bff432b523f311e72d4e34cf1925ae75210"),
+    ("openbmb/MiniCPM5-2B-GGUF", "8ad02b786ab81e33d465e1c80562640c55ab2877"),
+    ("ornith-ai/Ornith-1.5-35B-A3B-GGUF", "12393612fd4f730ff5aadc23e9b8f9648aa49ceb"),
+    ("ornith-ai/Ornith-1.5-9B-GGUF", "abdd624b12ebf020b767fff532ff44fe552b28c3"),
+    ("unsloth/Inkling-2-Mini-GGUF", "8078d149286eec7193795413b9e0643da6d11fa1"),
+    ("unsloth/LFM2.5-8B-A1B-GGUF", "37563684c4a625e9958906fd924e15095cf9c896"),
+    ("unsloth/Muse-Glimmer-1.5-30B-GGUF", "3fd47b689ebdc2e160b537717cae869a85e1811a"),
+    ("unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", "b17cb02dd882d5b6ab62fc777ad2995f19668350"),
+    ("unsloth/Qwen3.5-4B-GGUF", "e87f176479d0855a907a41277aca2f8ee7a09523"),
+    ("unsloth/Qwen3.5-9B-GGUF", "3885219b6810b007914f3a7950a8d1b469d598a5"),
+    ("unsloth/Qwen3.6-35B-A3B-GGUF", "a483e9e6cbd595906af30beda3187c2663a1118c"),
+    ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"),
+    ("unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad"),
+    ("unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606"),
+    ("unsloth/gemma-4-26B-A4B-it-GGUF", "c099eb48e663fd284577b04978a94ffccb261841"),
+    ("unsloth/gemma-4-31B-it-GGUF", "12e99a2f1ca91c69897aba2472bc16db674b3cb1"),
+    ("unsloth/gemma-4-E2B-it-GGUF", "0314792d7f1f7e229411f620751375812bb9faf2"),
+    ("unsloth/gemma-4-E4B-it-qat-GGUF", "e4a9ed86f935b06e87808789db3c56bba24cbd49"),
+];
+
+/// Address of a catalog file on Hugging Face, at the upload the catalog was checked against.
+pub fn hf_file_url(repo: &str, path: &str) -> String {
+    let revision = HF_REVISIONS
+        .iter()
+        .find(|(pinned, _)| *pinned == repo)
+        .map_or("main", |(_, revision)| revision);
+    format!("https://huggingface.co/{repo}/resolve/{revision}/{path}")
+}
+
 /// Public, ungated Hugging Face mirror URL (no account or token required) used as
 /// an automatic silent fallback when a newly-added model file is not yet mirrored
 /// on `models.greencube.app`.
@@ -752,7 +795,7 @@ pub fn hf_fallback_url(model: &ModelEntry) -> String {
         "qwen4-35b-a3b" => "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
         _ => model.filename,
     };
-    format!("https://huggingface.co/{}/resolve/main/{}", model.repo, remote_path)
+    hf_file_url(model.repo, remote_path)
 }
 
 /// Extra split shards (local filename, HF subpath, exact byte size) for multi-part GGUFs.
@@ -818,28 +861,28 @@ pub fn speculative_companion_asset_for_vram(
     let asset = match model_id {
         "gemma4-e2b" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-E2B-it-Q8_0.gguf",
-            hf_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/0314792d7f1f7e229411f620751375812bb9faf2/MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
             size_bytes: 97_817_664,
             sha256: None,
             requires_discrete_gpu: false,
         },
         "gemma4-e4b" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-E4B-it-Q8_0.gguf",
-            hf_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/bfc15c382204943c3a8fff0c750b94ae2364d7a3/MTP/mtp-gemma-4-E4B-it-Q8_0.gguf",
             size_bytes: 98_653_248,
             sha256: None,
             requires_discrete_gpu: false,
         },
         "gemma4-12b-compact" | "gemma4-12b" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-12b-it-Q8_0.gguf",
-            hf_url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/main/MTP/mtp-gemma-4-12b-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/fc034cfff751157913579611efad8462ac1be606/MTP/mtp-gemma-4-12b-it-Q8_0.gguf",
             size_bytes: 465_109_248,
             sha256: None,
             requires_discrete_gpu: false,
         },
         "gemma4-26b-moe" if gpu_vram_gb >= 20 => SpeculativeCompanionAsset {
             filename: "gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
-            hf_url: "https://huggingface.co/Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF/resolve/main/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF/resolve/d5262e1db8fc07d80f41ef2d0f333eac7978e97a/gemma4-26b-a4b-it-dflash-Q4_K_M.gguf",
             size_bytes: 267_271_136,
             sha256: Some("8fbc00b801a41cad25f1fd9e0edaef2258acd6eb16b9ff90dac8422cff076f39"),
             requires_discrete_gpu: true,
@@ -849,14 +892,14 @@ pub fn speculative_companion_asset_for_vram(
         // shared-KV MTP only verifies 1-3 tokens at a time.
         "gemma4-26b-moe" => SpeculativeCompanionAsset {
             filename: "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
-            hf_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/main/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF/resolve/c099eb48e663fd284577b04978a94ffccb261841/MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
             size_bytes: 461_766_816,
             sha256: None,
             requires_discrete_gpu: false,
         },
         "qwen3.5-4b" if gpu_vram_gb >= 6 => SpeculativeCompanionAsset {
             filename: "qwen35-4b-dflash-Q8_0.gguf",
-            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q8_0.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/a79bafa7f383f8627f925250f547fe1ebbc43ff6/qwen35-4b-dflash-Q8_0.gguf",
             size_bytes: 685_133_504,
             sha256: Some("9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02"),
             requires_discrete_gpu: true,
@@ -866,21 +909,21 @@ pub fn speculative_companion_asset_for_vram(
         // BlockDraftGate guards plain chat).
         "qwen3.5-4b" => SpeculativeCompanionAsset {
             filename: "qwen35-4b-dflash-Q4_K_M.gguf",
-            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/main/qwen35-4b-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-4B-DFlash-GGUF/resolve/a79bafa7f383f8627f925250f547fe1ebbc43ff6/qwen35-4b-dflash-Q4_K_M.gguf",
             size_bytes: 381_456_064,
             sha256: Some("83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f"),
             requires_discrete_gpu: false,
         },
         "qwen3.5-9b" => SpeculativeCompanionAsset {
             filename: "qwen35-9b-dflash-Q4_K_M.gguf",
-            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-9B-DFlash-GGUF/resolve/main/qwen35-9b-dflash-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/Anbeeld/Qwen3.5-9B-DFlash-GGUF/resolve/9bb5f9196eee5804fb7dd5c597726543989ee09f/qwen35-9b-dflash-Q4_K_M.gguf",
             size_bytes: 765_959_872,
             sha256: Some("56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7"),
             requires_discrete_gpu: true,
         },
         "ornith1.5-9b" => SpeculativeCompanionAsset {
             filename: "Ornith-1.5-9B-DFlash-IQ4_NL.gguf",
-            hf_url: "https://huggingface.co/aminya/Ornith-1.5-9B-DFlash-GGUF/resolve/main/Ornith-1.5-9B-DFlash-IQ4_NL.gguf",
+            hf_url: "https://huggingface.co/aminya/Ornith-1.5-9B-DFlash-GGUF/resolve/92f11ebd8f39903c8a5bbe1014c01aa20c8a0c01/Ornith-1.5-9B-DFlash-IQ4_NL.gguf",
             size_bytes: 740_991_232,
             sha256: Some("11c7b06b9caca5ca7c30cb17ca550ab0065ba072f4bb598f8df2508613b1d585"),
             requires_discrete_gpu: true,
@@ -889,7 +932,7 @@ pub fn speculative_companion_asset_for_vram(
         // `-cmoe` cards, return None so the built-in NextN MTP head runs (+52% verified).
         "qwen4-35b-a3b" if gpu_vram_gb >= 16 => SpeculativeCompanionAsset {
             filename: "dflash-Qwen4-35B-A3B-Q8_0.gguf",
-            hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+            hf_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
             size_bytes: 431_124_544,
             sha256: Some("641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"),
             requires_discrete_gpu: true,
@@ -898,7 +941,7 @@ pub fn speculative_companion_asset_for_vram(
         // the Auto-Fit Ladder leaves it out where the card has no room.
         "muse-glimmer-1.5-30b-compact" | "muse-glimmer-1.5-30b" => SpeculativeCompanionAsset {
             filename: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
-            hf_url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            hf_url: "https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/3fd47b689ebdc2e160b537717cae869a85e1811a/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
             size_bytes: 1_883_987_232,
             sha256: Some("06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9"),
             requires_discrete_gpu: true,
@@ -1378,7 +1421,7 @@ pub fn model_available_on_cdn(model_id: &str) -> bool {
     // llama3.2-3b was uploaded on 2026-08-09 (verified: 2,019,377,696 bytes,
     // GGUF magic) because it is the engine for the 8 GB tier.
     // gemma4-e2b's weights and projector were uploaded on 2026-09-21 and
-    // verified by scripts/check-model-cdn.mjs, so it is servable and no longer
+    // verified by scripts/check-model-downloads.mjs, so it is servable and no longer
     // listed here.
     // mellum2-12b was uploaded on 2026-09-22 — 8,071,293,600 bytes on the CDN,
     // matching `size_bytes` exactly. Its first attempt died in five seconds
@@ -2584,6 +2627,56 @@ mod tests {
         let quiet: Vec<_> = MODELS.iter().filter(|m| !thinks_by_itself(m.filename)).map(|m| m.id).collect();
         assert_eq!(quiet, ["gemma4-e4b"]);
         assert!(thinks_by_itself("C:/models/an-engine-someone-brought.gguf"));
+    }
+
+    /// A rounded size makes the app refuse the real file: Qwen3.5 4B shipped as 2_740_000_000
+    /// and could not be downloaded. Real GGUF sizes are never whole millions.
+    #[test]
+    fn downloadable_models_have_exact_sizes() {
+        for model in MODELS.iter().filter(|m| model_available_on_cdn(m.id)) {
+            assert_ne!(
+                model.size_bytes % 1_000_000,
+                0,
+                "{} has a rounded size",
+                model.id
+            );
+        }
+    }
+
+    #[test]
+    fn hugging_face_downloads_read_a_fixed_upload() {
+        let fixed = |url: &str| {
+            let revision = url
+                .split("/resolve/")
+                .nth(1)
+                .and_then(|rest| rest.split('/').next());
+            revision.is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        for model in MODELS.iter().filter(|m| model_available_on_cdn(m.id)) {
+            let url = hf_fallback_url(model);
+            assert!(
+                fixed(&url),
+                "{}: add its repo to HF_REVISIONS ({url})",
+                model.id
+            );
+            for vram in [0, 4, 6, 8, 12, 16, 24] {
+                let Some(asset) = speculative_companion_asset_for_vram(model.id, vram) else {
+                    continue;
+                };
+                assert!(fixed(asset.hf_url), "{}: {}", model.id, asset.hf_url);
+                // A helper from a catalog repo comes from the same upload as the model.
+                if let Some((repo, revision)) = HF_REVISIONS
+                    .iter()
+                    .find(|(repo, _)| asset.hf_url.contains(&format!("/{repo}/")))
+                {
+                    assert!(
+                        asset.hf_url.contains(revision),
+                        "{}: {repo} is read at two uploads",
+                        model.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

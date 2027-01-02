@@ -59790,7 +59790,7 @@ pub fn download_model(model_id: String, app: AppHandle) -> Result<(), String> {
             .iter()
             .map(|(local_name, hf_subpath, bytes)| {
                 let cdn = format!("{}/{}", models::MODEL_CDN_BASE_URL, local_name);
-                let hf = format!("https://huggingface.co/{}/resolve/main/{}", model.repo, hf_subpath);
+                let hf = models::hf_file_url(model.repo, hf_subpath);
                 let dest = dest_path
                     .parent()
                     .map(|p| p.join(local_name))
@@ -60075,8 +60075,8 @@ pub(crate) fn download_single_file(
                 // skipped forever. Observed on a real customer machine.
                 //
                 // Content-Length is the server's own count for THIS response,
-                // so it is exact — unlike the catalog's size_bytes, which is a
-                // rounded display figure for several entries.
+                // so it is exact. The catalog's size_bytes must be exact too: a file
+                // of any other size is refused just below.
                 if total > 0 && downloaded != total {
                     last_error = Some(anyhow::anyhow!(
                         "Download ended early: got {downloaded} of {total} bytes"
@@ -60824,10 +60824,7 @@ pub fn replace_model(
             .iter()
             .map(|(local_name, hf_subpath, bytes)| {
                 let cdn = format!("{}/{}", models::MODEL_CDN_BASE_URL, local_name);
-                let hf = format!(
-                    "https://huggingface.co/{}/resolve/main/{}",
-                    new_model.repo, hf_subpath
-                );
+                let hf = models::hf_file_url(new_model.repo, hf_subpath);
                 let dest = own_dir.join(local_name);
                 (cdn, hf, dest, *bytes)
             })
