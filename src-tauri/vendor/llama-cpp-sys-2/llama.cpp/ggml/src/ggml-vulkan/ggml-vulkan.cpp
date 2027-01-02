@@ -4187,14 +4187,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                               SHADER_REDUCTION_MODE_SHMEM;
 
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
-            // For wide column counts (9..16), clamp NUM_ROWS to 1 so temp[NUM_COLS][NUM_ROWS]
-            // stays <= 16 floats (zero register spill) and tmpsh[16][1][BLOCK_SIZE] stays <= 16 KB.
+            // For wide column counts (9..16), cap NUM_ROWS to 2 when workgroup <= 128 (Intel/Wave32,
+            // keeping temp[16][2] <= 32 floats — identical to upstream IQ temp[8][4] — and tmpsh <= 16 KB)
+            // and 1 on Wave64 (wg == 256) to guarantee <= 16 KB shared memory everywhere while keeping
+            // 2x B-vector reuse on Q4_K/Q6_K/IQ4_XS.
             const bool wide_cols = i >= 8;
-            const uint32_t r_f16  = wide_cols ? 1u : 2u;
-            const uint32_t r_stdq = wide_cols ? 1u : 2*rm_stdq;
-            const uint32_t r_q8_0 = wide_cols ? 1u : rm_q8_0(i);
-            const uint32_t r_kq   = wide_cols ? 1u : rm_kq;
-            const uint32_t r_iq   = wide_cols ? 1u : rm_iq;
+            const uint32_t wide_max_rows_sg   = (wg_size_subgroup   <= 128) ? 2u : 1u;
+            const uint32_t wide_max_rows_sg16 = (wg_size_subgroup16 <= 128) ? 2u : 1u;
+            const uint32_t r_f16  = wide_cols ? std::min(2u, wide_max_rows_sg) : 2u;
+            const uint32_t r_stdq = wide_cols ? std::min(2*rm_stdq, wide_max_rows_sg) : 2*rm_stdq;
+            const uint32_t r_q8_0 = wide_cols ? std::min(rm_q8_0(i), wide_max_rows_sg) : rm_q8_0(i);
+            const uint32_t r_kq   = wide_cols ? std::min(rm_kq, wide_max_rows_sg16) : rm_kq;
+            const uint32_t r_iq   = wide_cols ? std::min(rm_iq, wide_max_rows_sg16) : rm_iq;
             const uint32_t simple_chunk = wide_cols ? dmmv_col_chunk : 8u;
 
             create_mat_vec_f32_bf16_pipelines(device->pipeline_dequant_mul_mat_vec_f32_bf16[w][GGML_TYPE_F32 ][i], arr_dmmv_f32_f32[reduc], mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1, 0, simple_chunk}, false, use_subgroups, force_subgroup_size);

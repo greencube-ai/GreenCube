@@ -43,8 +43,10 @@ pub(crate) struct DFlashCostModel {
     off_samples: u32,
     draft_ms: f32,
     draft_samples: u32,
+    draft_cold_skipped: bool,
     verify_ms: [f32; MAX_SLICE_K + 1],
     verify_samples: [u32; MAX_SLICE_K + 1],
+    verify_cold_skipped: [bool; MAX_SLICE_K + 1],
 }
 
 impl Default for DFlashCostModel {
@@ -60,8 +62,10 @@ impl DFlashCostModel {
             off_samples: 0,
             draft_ms: 0.0,
             draft_samples: 0,
+            draft_cold_skipped: false,
             verify_ms: [0.0; MAX_SLICE_K + 1],
             verify_samples: [0; MAX_SLICE_K + 1],
+            verify_cold_skipped: [false; MAX_SLICE_K + 1],
         }
     }
 
@@ -85,14 +89,29 @@ impl DFlashCostModel {
     /// Record a completed DFlash step's draft time and verify+process time for `verify_k` draft tokens.
     pub(crate) fn observe_step(&mut self, draft_ms: f32, verify_k: usize, verify_ms: f32) {
         if draft_ms.is_finite() && draft_ms > 0.05 {
-            Self::update_ema(&mut self.draft_ms, &mut self.draft_samples, draft_ms);
+            // Skip one-shot lazy Vulkan shader JIT compile spike on the very first draft pass.
+            if self.draft_samples == 0
+                && !self.draft_cold_skipped
+                && self.off_samples > 0
+                && draft_ms > 3.0 * self.off_ms
+            {
+                self.draft_cold_skipped = true;
+            } else {
+                Self::update_ema(&mut self.draft_ms, &mut self.draft_samples, draft_ms);
+            }
         }
         let k = verify_k.min(MAX_SLICE_K);
         if k > 0 && verify_ms.is_finite() && verify_ms > 0.05 {
-            // Reject single-shot cold Vulkan shader JIT spikes (> 5x baseline on compact k <= 7)
-            // when we already have a faster measurement or baseline, so one cold compile can
-            // never poison a fast bucket forever.
-            if self.verify_samples[k] == 0 && k <= 7 && self.off_samples > 0 && verify_ms > 5.0 * self.off_ms {
+            // One-shot lazy Vulkan pipeline compile guard: the very first time a new
+            // batch size `k` runs in a process it can trigger a 700ms-10s shader compile.
+            // Skip that single cold outlier once; if the *next* warm probe at `k` is still
+            // > 3.5x baseline (a true hardware kernel cliff), it is immediately recorded.
+            if self.verify_samples[k] == 0
+                && !self.verify_cold_skipped[k]
+                && self.off_samples > 0
+                && verify_ms > 3.5 * self.off_ms
+            {
+                self.verify_cold_skipped[k] = true;
                 return;
             }
             Self::update_ema(&mut self.verify_ms[k], &mut self.verify_samples[k], verify_ms);
@@ -247,11 +266,29 @@ mod tests {
     fn high_confidence_code_stays_below_vulkan_cliff_on_igpu() {
         let mut model = DFlashCostModel::new();
         model.observe_off(95.0);
+        // Confirmed hardware cliff: 2 consecutive observations at 700ms (1st skipped as potential cold JIT).
+        model.observe_step(90.0, 15, 700.0);
         model.observe_step(90.0, 15, 700.0);
         let probs = [0.98_f32; 15];
         let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
         assert_eq!(k, 7, "6x Vulkan cliff should keep optimal slice at k=7 (batch=8)");
         assert!(tps > 20.0);
+    }
+
+    #[test]
+    fn cold_shader_spike_at_k15_cannot_poison_full_block() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(89.0);
+        model.observe_step(59.0, 7, 113.0);
+        model.observe_step(59.0, 7, 113.0);
+        // First k=15 pass hits one-time lazy Vulkan pipeline compile (705ms or 10051ms) -> skipped!
+        model.observe_step(59.0, 15, 705.0);
+        // Second warm k=15 pass runs fast on 16-col mul_mat_vec (172ms) -> recorded!
+        model.observe_step(59.0, 15, 172.0);
+        let probs = [0.98_f32; 15];
+        let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert_eq!(k, 15, "warm 172ms k=15 must NOT be poisoned by one-time cold compile, got {k}");
+        assert!(tps > 50.0, "expected >50 tok/s at warm k=15, got {tps}");
     }
 
     #[test]
@@ -265,6 +302,8 @@ mod tests {
         model.observe_step(85.0, 2, 90.0);
         model.observe_step(85.0, 3, 91.0);
         model.observe_step(85.0, 10, 667.0);
+        model.observe_step(85.0, 10, 667.0);
+        model.observe_step(85.0, 15, 704.0);
         model.observe_step(85.0, 15, 704.0);
         let probs = [0.97_f32; 7];
         let (k, _) = model.optimal_prefix(&probs, 1, 7, 1.15);
@@ -295,6 +334,7 @@ mod tests {
         let mut model = DFlashCostModel::new();
         model.observe_off(112.0);
         model.observe_step(160.0, 15, 630.0);
+        model.observe_step(160.0, 15, 630.0);
         // Typical creative prose: first 2 tokens decent, then sharp entropy collapse.
         let probs = [0.75, 0.55, 0.30, 0.18, 0.15, 0.12, 0.10, 0.10, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08];
         let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
@@ -317,7 +357,9 @@ mod tests {
         let mut model = DFlashCostModel::new();
         model.observe_off(112.0);
         model.observe_step(150.0, 7, 210.0);
-        model.observe_step(150.0, 8, 445.0); // Intel Vulkan batch=9 cliff!
+        model.observe_step(150.0, 8, 445.0); // Intel Vulkan batch=9 cliff (2nd confirms)
+        model.observe_step(150.0, 8, 445.0);
+        model.observe_step(150.0, 15, 630.0);
         model.observe_step(150.0, 15, 630.0);
         let probs = [0.96, 0.95, 0.94, 0.92, 0.90, 0.88, 0.85, 0.55, 0.40, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20];
         let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);

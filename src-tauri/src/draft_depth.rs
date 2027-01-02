@@ -293,8 +293,10 @@ pub struct BlockDraftGate {
     off_samples: u32,
     on_step_s: f32,
     on_samples: u32,
+    cold_skipped_on: bool,
     half_step_s: f32,
     half_samples: u32,
+    cold_skipped_half: bool,
     mean_tokens: f32,
     on_steps_in_answer: u32,
     half_saturated: u32,
@@ -382,8 +384,10 @@ impl BlockDraftGate {
             off_samples: 0,
             on_step_s: 0.0,
             on_samples: 0,
+            cold_skipped_on: false,
             half_step_s: 0.0,
             half_samples: 0,
+            cold_skipped_half: false,
             mean_tokens: Self::INITIAL_MEAN_TOKENS,
             on_steps_in_answer: 0,
             half_saturated: 0,
@@ -489,19 +493,35 @@ impl BlockDraftGate {
         if let Some(took) = seconds {
             let took = took.max(1e-6);
             if is_half {
-                self.half_step_s = match self.half_samples {
-                    0 => took,
-                    1 => self.half_step_s.min(took),
-                    _ => self.half_step_s + 0.2 * (took.min(2.0 * self.half_step_s) - self.half_step_s),
-                };
-                self.half_samples = self.half_samples.saturating_add(1);
+                let is_cold_spike = self.half_samples == 0
+                    && !self.cold_skipped_half
+                    && self.off_samples > 0
+                    && took > 12.0 * self.off_step_s;
+                if is_cold_spike {
+                    self.cold_skipped_half = true;
+                } else {
+                    self.half_step_s = match self.half_samples {
+                        0 => took,
+                        1 => self.half_step_s.min(took),
+                        _ => self.half_step_s + 0.2 * (took.min(2.0 * self.half_step_s) - self.half_step_s),
+                    };
+                    self.half_samples = self.half_samples.saturating_add(1);
+                }
             } else {
-                self.on_step_s = match self.on_samples {
-                    0 => took,
-                    1 => self.on_step_s.min(took),
-                    _ => self.on_step_s + 0.2 * (took.min(2.0 * self.on_step_s) - self.on_step_s),
-                };
-                self.on_samples = self.on_samples.saturating_add(1);
+                let is_cold_spike = self.on_samples == 0
+                    && !self.cold_skipped_on
+                    && self.off_samples > 0
+                    && took > 12.0 * self.off_step_s;
+                if is_cold_spike {
+                    self.cold_skipped_on = true;
+                } else {
+                    self.on_step_s = match self.on_samples {
+                        0 => took,
+                        1 => self.on_step_s.min(took),
+                        _ => self.on_step_s + 0.2 * (took.min(2.0 * self.on_step_s) - self.on_step_s),
+                    };
+                    self.on_samples = self.on_samples.saturating_add(1);
+                }
             }
         }
 
