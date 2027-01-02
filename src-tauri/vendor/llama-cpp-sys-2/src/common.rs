@@ -132,6 +132,19 @@ extern "C" {
     ) -> llama_rs_status;
 }
 extern "C" {
+    pub fn llama_rs_mtp_speculative_draft_with_probs(
+        spec: *mut llama_rs_mtp_speculative,
+        n_past: llama_pos,
+        id_last: llama_token,
+        prompt_tokens: *const llama_token,
+        prompt_tokens_count: usize,
+        out_tokens: *mut llama_token,
+        out_probs: *mut f32,
+        out_tokens_capacity: usize,
+        out_tokens_count: *mut usize,
+    ) -> llama_rs_status;
+}
+extern "C" {
     pub fn llama_rs_mtp_speculative_accept(
         spec: *mut llama_rs_mtp_speculative,
         n_accepted: u16,

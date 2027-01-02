@@ -480,7 +480,7 @@ impl BlockDraftGate {
             return;
         }
 
-        let is_half = self.half_depth > 0 && (self.using_half || guessed == self.half_depth);
+        let is_half = self.half_depth > 0 && (self.using_half || guessed <= self.half_depth);
         let produced = (1 + right) as f32;
         if let Some(took) = seconds {
             let took = took.max(1e-6);
@@ -512,9 +512,10 @@ impl BlockDraftGate {
             // speedup to snap back ON, and seed `mean_tokens = produced` (never inflating
             // to 4.0) with `on_steps_in_answer = 2` so any lucky one-off probe rests right
             // back down if the next step reverts to plain prose.
+            let probe_s = seconds.unwrap_or(active_step_s).max(1e-6);
             if active_samples > 0
                 && self.off_samples >= Self::BASELINE_SAMPLES
-                && (produced / active_step_s) >= Self::WAKE_UP_RATIO * (1.0 / self.off_step_s)
+                && (produced / probe_s) >= Self::WAKE_UP_RATIO * (1.0 / self.off_step_s)
             {
                 self.resting = false;
                 self.using_half = is_half && right < self.half_depth;

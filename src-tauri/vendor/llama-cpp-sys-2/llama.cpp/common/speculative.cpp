@@ -1410,10 +1410,14 @@ public:
 
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_out = (dp.n_max > 0 && dp.n_max < n_draft) ? dp.n_max : n_draft;
             i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
+            n_block    [seq_id] = n_out + 1;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                // Keep all `block_size` tokens in bidirectional attention, but only compute
+                // the expensive vocab lm_head + top-K on positions `1..n_out` (never on anchor i=0
+                // or tail slots past dp.n_max).
+                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, i > 0 && i <= n_out);
             }
         }
 
@@ -1462,10 +1466,32 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    float prob_t1 = cur_p->data[0].p;
+                    if (cur_p->size > 0) {
+                        float max_l = cur_p->data[0].logit;
+                        for (size_t k = 1; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].logit > max_l) {
+                                max_l = cur_p->data[k].logit;
+                            }
+                        }
+                        double sum = 0.0;
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            sum += std::exp((double) (cur_p->data[k].logit - max_l));
+                        }
+                        if (sum > 0.0) {
+                            prob_t1 = (float) (std::exp((double) (cur_p->data[0].logit - max_l)) / sum);
+                        }
+                    }
+                    dp.result_p->push_back(prob_t1);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
     }
@@ -1735,10 +1761,32 @@ public:
                 common_sampler_accept(smpl, id, true);
 
                 result.push_back(id);
+                if (dp.result_p) {
+                    float prob_t1 = cur_p->data[0].p;
+                    if (cur_p->size > 0) {
+                        float max_l = cur_p->data[0].logit;
+                        for (size_t k = 1; k < cur_p->size; ++k) {
+                            if (cur_p->data[k].logit > max_l) {
+                                max_l = cur_p->data[k].logit;
+                            }
+                        }
+                        double sum = 0.0;
+                        for (size_t k = 0; k < cur_p->size; ++k) {
+                            sum += std::exp((double) (cur_p->data[k].logit - max_l));
+                        }
+                        if (sum > 0.0) {
+                            prob_t1 = (float) (std::exp((double) (cur_p->data[0].logit - max_l)) / sum);
+                        }
+                    }
+                    dp.result_p->push_back(prob_t1);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+                if (dp.result_p) {
+                    dp.result_p->clear();
+                }
             }
         }
     }

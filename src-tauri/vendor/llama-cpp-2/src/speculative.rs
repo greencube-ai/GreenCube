@@ -338,6 +338,48 @@ impl<'model> MtpSpeculative<'model> {
         Ok(raw_out.into_iter().map(LlamaToken).collect())
     }
 
+    /// Draft up to `at_most` speculative tokens along with their T=1.0 top-1 confidence
+    /// probabilities (populated by block drafters such as DFlash / DSpark; `1.0` otherwise).
+    pub fn draft_with_probs(
+        &mut self,
+        n_past: i32,
+        id_last: LlamaToken,
+        prompt: &[LlamaToken],
+        at_most: usize,
+    ) -> Result<(Vec<LlamaToken>, Vec<f32>), MtpSpeculativeError> {
+        if n_past < 0 {
+            return Err(MtpSpeculativeError::InvalidParams);
+        }
+        let cap = self.n_max.min(at_most);
+        if cap == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let raw_prompt = tokens_to_raw(prompt);
+        let mut raw_out = vec![0; cap];
+        let mut raw_probs = vec![1.0_f32; cap];
+        let mut out_len = 0_usize;
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_mtp_speculative_draft_with_probs(
+                self.raw.as_mut_ptr(),
+                n_past,
+                id_last.0,
+                raw_prompt.as_ptr(),
+                raw_prompt.len(),
+                raw_out.as_mut_ptr(),
+                raw_probs.as_mut_ptr(),
+                raw_out.len(),
+                &raw mut out_len,
+            )
+        };
+        if status == llama_cpp_sys_2::LLAMA_RS_STATUS_ALLOCATION_FAILED {
+            return Err(MtpSpeculativeError::DraftOverflow);
+        }
+        status_to_result(status)?;
+        raw_out.truncate(out_len);
+        raw_probs.truncate(out_len);
+        Ok((raw_out.into_iter().map(LlamaToken).collect(), raw_probs))
+    }
+
     /// Notify llama.cpp how many draft tokens the target context accepted.
     ///
     /// # Errors

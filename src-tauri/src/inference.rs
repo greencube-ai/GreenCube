@@ -488,6 +488,9 @@ pub(crate) fn clear_mtp_draft_model() {
     if let Ok(mut gate) = BLOCK_DRAFT_GATE.lock() {
         *gate = None;
     }
+    if let Ok(mut cost) = DFLASH_COST_MODEL.lock() {
+        *cost = None;
+    }
     if let Ok(mut pld) = PURE_PLD_DEPTH.lock() {
         *pld = None;
     }
@@ -499,6 +502,8 @@ pub(crate) fn clear_mtp_draft_model() {
 static DRAFT_DEPTH: Mutex<Option<(DraftDepth, DraftDepth)>> = Mutex::new(None);
 /// Learned `OFF` vs `HALF_BLOCK` vs `FULL_BLOCK` timings for parallel block drafters.
 static BLOCK_DRAFT_GATE: Mutex<Option<BlockDraftGate>> = Mutex::new(None);
+/// Live per-length verify cost model for entropy-sliced DFlash/DSpark verification.
+static DFLASH_COST_MODEL: Mutex<Option<crate::dflash_slice::DFlashCostModel>> = Mutex::new(None);
 /// Learned Prompt Lookup copy depth when no MTP/DFlash helper is loaded.
 static PURE_PLD_DEPTH: Mutex<Option<DraftDepth>> = Mutex::new(None);
 
@@ -6325,6 +6330,18 @@ where
             g.begin_answer();
             g
         });
+        let dflash_slice_on = is_block_drafter && crate::dflash_slice::dflash_slice_enabled();
+        let dflash_slice_alpha = crate::dflash_slice::dflash_slice_alpha();
+        let mut dflash_cost = dflash_slice_on.then(|| {
+            DFLASH_COST_MODEL
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .unwrap_or_default()
+        });
+        let mut dflash_slice_steps = 0usize;
+        let mut dflash_slice_raw_total = 0usize;
+        let mut dflash_slice_kept_total = 0usize;
         // The first step of an answer can include one-off work of the graphics driver.
         let mut first_step = true;
         // When a block drafter (DFlash) is resting, we skip `mtp.process` completely
@@ -6402,6 +6419,7 @@ where
             let mut silent_guess = None;
             let mut target_guesses = deepest;
             let mut tree_draft_timed = false;
+            let mut dflash_step_draft_ms: Option<f32> = None;
             let t_draft = profile_step.then(std::time::Instant::now);
             let raw_draft = if using_pld {
                 pld_draft
@@ -6584,6 +6602,39 @@ where
                         // Safety guard: never draft from a stale draft KV cache; let this
                         // step run `mtp.process` to re-seed `ctx_dft` cleanly first.
                         Vec::new()
+                    } else if is_block_drafter && dflash_slice_on {
+                        let t_df = std::time::Instant::now();
+                        let (mut drafted, probs) = mtp
+                            .draft_with_probs(n_cur, next_token, &read_tokens, guesses.min(rem_after))
+                            .unwrap_or_default();
+                        let df_ms = t_df.elapsed().as_secs_f32() * 1000.0;
+                        dflash_step_draft_ms = Some(df_ms);
+                        // DFlash/DFlash2/DSpark/LiliCorr write their temporary noise block at
+                        // `n_cur..` into `ctx_dft`'s KV cache during `draft()`. Clear those
+                        // noise slots before `process(&verify_batch)` injects real target
+                        // features starting at `n_cur` (otherwise llama_batch_allocr rejects
+                        // non-consecutive positions).
+                        let _ = mtp
+                            .draft_context_mut()
+                            .clear_kv_cache_seq(Some(0), Some(n_cur as u32), None);
+                        if !drafted.is_empty() && probs.len() == drafted.len() {
+                            if let Some(cost) = dflash_cost.as_ref() {
+                                let raw_n = drafted.len();
+                                let (k_star, _) = cost.optimal_prefix(
+                                    &probs,
+                                    1,
+                                    raw_n,
+                                    dflash_slice_alpha,
+                                );
+                                if k_star > 0 && k_star < raw_n {
+                                    drafted.truncate(k_star);
+                                }
+                                dflash_slice_steps += 1;
+                                dflash_slice_raw_total += raw_n;
+                                dflash_slice_kept_total += drafted.len();
+                            }
+                        }
+                        drafted
                     } else {
                         let drafted = mtp
                             .draft(n_cur, next_token, &read_tokens, guesses.min(rem_after))
@@ -6798,6 +6849,15 @@ where
                 copied.learn(draft.len(), n_accepted as usize, seconds);
             } else if let Some(gate) = block_gate.as_mut() {
                 gate.learn(draft.len(), n_accepted as usize, seconds);
+                if let (Some(cost), Some(step_s)) = (dflash_cost.as_mut(), seconds) {
+                    let step_ms = step_s * 1000.0;
+                    if draft.is_empty() {
+                        cost.observe_off(step_ms);
+                    } else if let Some(df_ms) = dflash_step_draft_ms {
+                        let verify_ms = (step_ms - df_ms).max(0.5);
+                        cost.observe_step(df_ms, draft.len(), verify_ms);
+                    }
+                }
                 if draft.is_empty() {
                     copied.learn(0, 0, seconds);
                 }
@@ -6836,6 +6896,21 @@ where
         let (best_depth, step_ms, copy_ms) = (depth.best(), depth.milliseconds(), copied.milliseconds());
         if let Ok(mut learned) = DRAFT_DEPTH.lock() {
             *learned = Some((depth, copied));
+        }
+        if let Some(cost) = dflash_cost {
+            if dflash_slice_steps > 0 {
+                let pruned = dflash_slice_raw_total.saturating_sub(dflash_slice_kept_total);
+                log::info!(
+                    "DFlash entropy slice: steps={dflash_slice_steps}, avg_k={:.2}/{:.2}, pruned={pruned} dead tokens, draft_ms={:.1}, verify_curve={:?}",
+                    dflash_slice_kept_total as f64 / dflash_slice_steps as f64,
+                    dflash_slice_raw_total as f64 / dflash_slice_steps as f64,
+                    cost.effective_draft_ms(),
+                    cost.measured_curve()
+                );
+            }
+            if let Ok(mut slot) = DFLASH_COST_MODEL.lock() {
+                *slot = Some(cost);
+            }
         }
         if let Some(gate) = block_gate {
             let (off_ms, on_ms, mean_toks, rested) = gate.summary();

@@ -1,0 +1,252 @@
+//! Per-step entropy-sliced verification for parallel block drafters (`DFlash`, `DFlash2`, `DSpark`).
+//!
+//! Parallel block drafters generate `m` (up to 15) candidate tokens in a single pass along with
+//! each slot's top-1 confidence probability `p_i`. Verifying all 15 tokens blindly wastes target
+//! compute, KV/recurrent-state rollback work, and MoE expert fanout whenever `p_i` collapses early.
+//!
+//! On every step, [`DFlashCostModel::optimal_prefix`] picks the exact prefix length `k* in [min_k..=m]`
+//! maximizing expected throughput:
+//!
+//!     E[tokens(k)] / (T_draft + T_verify(k))
+//!     where E[tokens(k)] = 1 + sum_{j=1..k} prod_{i=1..j} p_i^alpha
+//!
+//! using live per-length timings measured directly on the user's GPU / iGPU / CPU.
+
+/// Maximum DFlash block length tracked in the per-length verify timing table.
+pub(crate) const MAX_SLICE_K: usize = 16;
+
+/// Default calibration exponent for parallel DFlash slot probabilities (`GREENCUBE_DFLASH_SLICE_ALPHA`).
+/// Slightly > 1.0 accounts for conditional-independence overconfidence across parallel mask slots.
+pub(crate) const DEFAULT_DFLASH_SLICE_ALPHA: f32 = 1.15;
+
+/// Whether per-step entropy-sliced DFlash verification is enabled (`GREENCUBE_DFLASH_SLICE=0|1`).
+pub(crate) fn dflash_slice_enabled() -> bool {
+    match std::env::var("GREENCUBE_DFLASH_SLICE") {
+        Ok(raw) => !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"),
+        Err(_) => true,
+    }
+}
+
+/// Calibration exponent for DFlash probabilities (`GREENCUBE_DFLASH_SLICE_ALPHA`, default `1.15`).
+pub(crate) fn dflash_slice_alpha() -> f32 {
+    std::env::var("GREENCUBE_DFLASH_SLICE_ALPHA")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.5 && *v <= 3.0)
+        .unwrap_or(DEFAULT_DFLASH_SLICE_ALPHA)
+}
+
+/// Live hardware-calibrated cost model for parallel block drafters.
+#[derive(Debug, Clone)]
+pub(crate) struct DFlashCostModel {
+    off_ms: f32,
+    off_samples: u32,
+    draft_ms: f32,
+    draft_samples: u32,
+    verify_ms: [f32; MAX_SLICE_K + 1],
+    verify_samples: [u32; MAX_SLICE_K + 1],
+}
+
+impl Default for DFlashCostModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DFlashCostModel {
+    pub(crate) fn new() -> Self {
+        Self {
+            off_ms: 0.0,
+            off_samples: 0,
+            draft_ms: 0.0,
+            draft_samples: 0,
+            verify_ms: [0.0; MAX_SLICE_K + 1],
+            verify_samples: [0; MAX_SLICE_K + 1],
+        }
+    }
+
+    fn update_ema(cur: &mut f32, count: &mut u32, sample_ms: f32) {
+        let s = sample_ms.max(0.05);
+        *cur = match *count {
+            0 => s,
+            1 => cur.min(s),
+            _ => *cur + 0.25 * (s.min(2.2 * *cur) - *cur),
+        };
+        *count = count.saturating_add(1);
+    }
+
+    /// Record a 0-draft baseline step time (ms).
+    pub(crate) fn observe_off(&mut self, step_ms: f32) {
+        if step_ms.is_finite() && step_ms > 0.05 {
+            Self::update_ema(&mut self.off_ms, &mut self.off_samples, step_ms);
+        }
+    }
+
+    /// Record a completed DFlash step's draft time and verify+process time for `verify_k` draft tokens.
+    pub(crate) fn observe_step(&mut self, draft_ms: f32, verify_k: usize, verify_ms: f32) {
+        if draft_ms.is_finite() && draft_ms > 0.05 {
+            Self::update_ema(&mut self.draft_ms, &mut self.draft_samples, draft_ms);
+        }
+        let k = verify_k.min(MAX_SLICE_K);
+        if k > 0 && verify_ms.is_finite() && verify_ms > 0.05 {
+            Self::update_ema(&mut self.verify_ms[k], &mut self.verify_samples[k], verify_ms);
+        }
+    }
+
+    pub(crate) fn effective_off_ms(&self) -> f32 {
+        if self.off_samples > 0 {
+            self.off_ms
+        } else {
+            50.0
+        }
+    }
+
+    pub(crate) fn effective_draft_ms(&self) -> f32 {
+        if self.draft_samples > 0 {
+            self.draft_ms
+        } else {
+            self.effective_off_ms() * 0.35
+        }
+    }
+
+    /// Expected target-verify + feature-inject time (ms) for verifying `k` draft tokens (`k+1` total).
+    pub(crate) fn expected_verify_ms(&self, k: usize) -> f32 {
+        let k = k.clamp(1, MAX_SLICE_K);
+        if self.verify_samples[k] > 0 {
+            return self.verify_ms[k];
+        }
+        let base = self.effective_off_ms();
+        // Find nearest measured neighbors `lo < k` (treating k=0 as `off_ms`) and `hi > k`.
+        let lo = (1..k)
+            .rev()
+            .find(|&i| self.verify_samples[i] > 0)
+            .map(|i| (i, self.verify_ms[i]))
+            .unwrap_or((0, base));
+        let hi = (k + 1..=MAX_SLICE_K)
+            .find(|&i| self.verify_samples[i] > 0)
+            .map(|i| (i, self.verify_ms[i]));
+
+        match hi {
+            Some((hi_k, hi_ms)) => {
+                let frac = (k - lo.0) as f32 / (hi_k - lo.0) as f32;
+                (lo.1 + frac * (hi_ms - lo.1)).max(base * 0.85)
+            }
+            None => {
+                if lo.0 > 0 {
+                    let slope = ((lo.1 - base) / lo.0 as f32).max(base * 0.04);
+                    (lo.1 + slope * (k - lo.0) as f32).max(base * 0.85)
+                } else {
+                    // Cold-start prior before any verify step has been timed: ~12% of plain step per draft token.
+                    base * (1.0 + 0.12 * k as f32)
+                }
+            }
+        }
+    }
+
+    /// Select the throughput-maximizing verify prefix length `k* in [min_k..=m]` given per-slot
+    /// draft confidence probabilities `probs[0..m]`. Returns `(k_star, expected_tok_per_s)`.
+    pub(crate) fn optimal_prefix(
+        &self,
+        probs: &[f32],
+        min_k: usize,
+        max_k: usize,
+        alpha: f32,
+    ) -> (usize, f32) {
+        let m = probs.len().min(max_k).min(MAX_SLICE_K);
+        if m == 0 {
+            return (0, 0.0);
+        }
+        let min_k = min_k.clamp(1, m);
+        let draft_ms = self.effective_draft_ms();
+
+        let mut surv = 1.0_f32;
+        let mut exp_toks = 1.0_f32; // bonus token from root
+        let mut best_k = min_k;
+        let mut best_tps = -1.0_f32;
+
+        for (idx, &raw_p) in probs[..m].iter().enumerate() {
+            let k = idx + 1;
+            let p = raw_p.clamp(0.0, 1.0).powf(alpha);
+            surv *= p;
+            exp_toks += surv;
+            if k >= min_k {
+                let step_ms = (draft_ms + self.expected_verify_ms(k)).max(0.5);
+                let tps = exp_toks / (step_ms * 0.001);
+                if tps > best_tps {
+                    best_tps = tps;
+                    best_k = k;
+                }
+            }
+        }
+        (best_k, best_tps.max(0.0))
+    }
+
+    /// Compact summary of measured verify timings `[(k, ms), ...]` for diagnostic logging.
+    pub(crate) fn measured_curve(&self) -> Vec<(usize, u32)> {
+        (1..=MAX_SLICE_K)
+            .filter(|&k| self.verify_samples[k] > 0)
+            .map(|k| (k, self.verify_ms[k].round() as u32))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_confidence_code_keeps_full_block() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(112.0);
+        model.observe_step(180.0, 15, 630.0);
+        let probs = [0.98_f32; 15];
+        let (k, tps) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert_eq!(k, 15, "high-confidence code/JSON must keep full 15-token burst");
+        assert!(tps > 14.0);
+    }
+
+    #[test]
+    fn creative_chat_slices_short_on_igpu() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(112.0);
+        model.observe_step(160.0, 15, 630.0);
+        // Typical creative prose: first 2 tokens decent, then sharp entropy collapse.
+        let probs = [0.75, 0.55, 0.30, 0.18, 0.15, 0.12, 0.10, 0.10, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08];
+        let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert!((1..=3).contains(&k), "creative chat should slice sharply to 1..3, got {k}");
+    }
+
+    #[test]
+    fn boundary_cliff_slices_right_before_uncertainty() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(20.0);
+        model.observe_step(5.0, 15, 42.0); // T4-like discrete GPU timing
+        // 4 certain JSON tokens, then uncertain value token at slot 5.
+        let probs = [0.99, 0.98, 0.97, 0.95, 0.20, 0.15, 0.15, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10];
+        let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert!((4..=5).contains(&k), "should cut right at confidence cliff (4..5), got {k}");
+    }
+
+    #[test]
+    fn vulkan_batch9_cliff_avoids_crossing_for_weak_tail() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(112.0);
+        model.observe_step(150.0, 7, 210.0);
+        model.observe_step(150.0, 8, 445.0); // Intel Vulkan batch=9 cliff!
+        model.observe_step(150.0, 15, 630.0);
+        let probs = [0.96, 0.95, 0.94, 0.92, 0.90, 0.88, 0.85, 0.55, 0.40, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20];
+        let (k, _) = model.optimal_prefix(&probs, 1, 15, 1.15);
+        assert_eq!(k, 7, "must stay at k=7 right before the 2.1x Vulkan cliff, got {k}");
+    }
+
+    #[test]
+    fn calibration_alpha_scales_conservatively() {
+        let mut model = DFlashCostModel::new();
+        model.observe_off(20.0);
+        model.observe_step(5.0, 15, 45.0);
+        let probs = [0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40];
+        let (k_raw, _) = model.optimal_prefix(&probs, 1, 10, 1.0);
+        let (k_cal, _) = model.optimal_prefix(&probs, 1, 10, 1.5);
+        assert!(k_cal <= k_raw, "higher alpha must never pick a longer prefix ({k_cal} vs {k_raw})");
+    }
+}

@@ -150,6 +150,7 @@ pub mod embed_router;
 pub mod shortlist;
 pub mod draft_depth;
 pub mod speculative_tree;
+pub mod dflash_slice;
 pub mod cuda_check;
 pub mod engine_backends;
 pub mod engine_tuning;

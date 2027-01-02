@@ -285,6 +285,7 @@ struct llama_rs_mtp_speculative {
     common_batch batch;
     std::vector<llama_token> prompt;
     std::vector<llama_token> draft;
+    std::vector<float> draft_probs;
     size_t last_draft_len = 0;
     bool draft_pending = false;
 };
@@ -473,13 +474,14 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_process(
     }
 }
 
-extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
+extern "C" llama_rs_status llama_rs_mtp_speculative_draft_with_probs(
     struct llama_rs_mtp_speculative * spec,
     llama_pos n_past,
     llama_token id_last,
     const llama_token * prompt_tokens,
     size_t prompt_tokens_count,
     llama_token * out_tokens,
+    float * out_probs,
     size_t out_tokens_capacity,
     size_t * out_tokens_count) {
     if (!spec || !spec->spec || (!prompt_tokens && prompt_tokens_count > 0) ||
@@ -493,6 +495,7 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
         }
         llama_rs_assign_tokens(spec->prompt, prompt_tokens, prompt_tokens_count);
         spec->draft.clear();
+        spec->draft_probs.clear();
         spec->last_draft_len = 0;
 
         auto & params = common_speculative_get_draft_params(spec->spec, LLAMA_RS_MTP_SEQ_ID);
@@ -505,6 +508,7 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
             &spec->prompt,
             &spec->draft,
         };
+        params.result_p = out_probs ? &spec->draft_probs : nullptr;
 
         common_speculative_draft(spec->spec);
 
@@ -517,6 +521,15 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
         }
         if (!spec->draft.empty()) {
             std::memcpy(out_tokens, spec->draft.data(), spec->draft.size() * sizeof(llama_token));
+            if (out_probs) {
+                if (spec->draft_probs.size() == spec->draft.size()) {
+                    std::memcpy(out_probs, spec->draft_probs.data(), spec->draft.size() * sizeof(float));
+                } else {
+                    for (size_t i = 0; i < spec->draft.size(); ++i) {
+                        out_probs[i] = 1.0f;
+                    }
+                }
+            }
         }
         spec->last_draft_len = spec->draft.size();
         spec->draft_pending = !spec->draft.empty();
@@ -524,6 +537,27 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
     } catch (...) {
         return LLAMA_RS_STATUS_EXCEPTION;
     }
+}
+
+extern "C" llama_rs_status llama_rs_mtp_speculative_draft(
+    struct llama_rs_mtp_speculative * spec,
+    llama_pos n_past,
+    llama_token id_last,
+    const llama_token * prompt_tokens,
+    size_t prompt_tokens_count,
+    llama_token * out_tokens,
+    size_t out_tokens_capacity,
+    size_t * out_tokens_count) {
+    return llama_rs_mtp_speculative_draft_with_probs(
+        spec,
+        n_past,
+        id_last,
+        prompt_tokens,
+        prompt_tokens_count,
+        out_tokens,
+        nullptr,
+        out_tokens_capacity,
+        out_tokens_count);
 }
 
 extern "C" llama_rs_status llama_rs_mtp_speculative_accept(

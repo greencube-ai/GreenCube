@@ -120,6 +120,19 @@ llama_rs_status llama_rs_mtp_speculative_draft(
     size_t out_tokens_capacity,
     size_t * out_tokens_count);
 
+/* Like llama_rs_mtp_speculative_draft, also returning per-token T=1.0 draft confidence
+ * probabilities in out_probs (when non-null, filled with 1.0f if the drafter does not emit probs). */
+llama_rs_status llama_rs_mtp_speculative_draft_with_probs(
+    struct llama_rs_mtp_speculative * spec,
+    llama_pos n_past,
+    llama_token id_last,
+    const llama_token * prompt_tokens,
+    size_t prompt_tokens_count,
+    llama_token * out_tokens,
+    float * out_probs,
+    size_t out_tokens_capacity,
+    size_t * out_tokens_count);
+
 llama_rs_status llama_rs_mtp_speculative_accept(
     struct llama_rs_mtp_speculative * spec,
     uint16_t n_accepted);
